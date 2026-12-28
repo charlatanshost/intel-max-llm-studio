@@ -1,0 +1,671 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Local LLM Studio</title>
+<style>
+  :root {
+    color-scheme: dark;
+    --bg: #1b1c1f; --side: #151618; --raise: #26282c; --line: #33353a;
+    --fg: #e7e7e9; --muted: #9b9da5; --accent: #8b7cf6; --onaccent: #14101f;
+    --ok: #4cc38a; --bad: #f07178; --warn: #e0a94a;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }
+  @media (prefers-color-scheme: light) {
+    :root { color-scheme: light;
+      --bg: #ffffff; --side: #f4f4f6; --raise: #ebebef; --line: #dcdce2;
+      --fg: #1c1d21; --muted: #62646d; --accent: #5b48d9; --onaccent: #ffffff;
+      --ok: #18794e; --bad: #c4323b; --warn: #8f5d00; }
+  }
+  * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+  html, body { height: 100%; margin: 0; }
+  body { background: var(--bg); color: var(--fg); font: 14px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif;
+         display: grid; grid-template: 48px minmax(0,1fr) 28px / 60px minmax(0,1fr); }
+  button, input, textarea, select { font: inherit; color: inherit; }
+  button { background: none; border: 1px solid var(--line); border-radius: 6px; padding: 5px 12px; cursor: pointer; white-space: nowrap; }
+  button:hover:not(:disabled) { background: var(--raise); }
+  button:disabled { opacity: .45; cursor: default; }
+  button.pri { background: var(--accent); border-color: var(--accent); color: var(--onaccent); font-weight: 600; }
+  button.pri:hover:not(:disabled) { background: var(--accent); filter: brightness(1.1); }
+  button.bare { border-color: transparent; color: var(--muted); padding: 3px 7px; font-size: 12px; }
+  button.bare:hover { color: var(--fg); }
+  :focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+  input, textarea, select { background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 6px 9px; width: 100%; min-width: 0; }
+  input[type=checkbox] { width: auto; accent-color: var(--accent); }
+  input[type=range] { padding: 0; accent-color: var(--accent); border: 0; }
+  a { color: var(--accent); }
+  .muted { color: var(--muted); } .mono { font-family: var(--mono); font-size: 13px; }
+  .num { font-variant-numeric: tabular-nums; }
+
+  nav { grid-row: 1 / 3; background: var(--side); border-right: 1px solid var(--line);
+        display: flex; flex-direction: column; align-items: center; gap: 4px; padding-top: 8px; }
+  nav button { width: 52px; height: 50px; border: 0; padding: 0; color: var(--muted); font-size: 10px;
+               display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 3px; }
+  nav button[aria-current=page] { background: var(--raise); color: var(--fg); }
+  nav svg { width: 19px; height: 19px; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
+
+  header { border-bottom: 1px solid var(--line); background: var(--side); display: flex; align-items: center; justify-content: center; gap: 8px; padding: 0 12px; position: relative; }
+  #picker { min-width: min(400px, 60vw); display: flex; align-items: center; justify-content: center; gap: 8px; background: var(--bg); overflow: hidden; position: relative; }
+  #picker span { overflow: hidden; text-overflow: ellipsis; }
+  #picker i { position: absolute; left: 0; bottom: 0; height: 2px; background: var(--accent); transition: width .4s; }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); flex: none; }
+  .dot.on { background: var(--ok); } .dot.busy { background: var(--warn); }
+  dialog { background: var(--bg); color: var(--fg); border: 1px solid var(--line); border-radius: 10px; padding: 14px; width: min(560px, 92vw); box-shadow: 0 16px 50px #0007; margin-top: 56px; }
+  dialog::backdrop { background: #0006; }
+  .pick { display: flex; width: 100%; gap: 10px; align-items: center; text-align: left; border-color: transparent; padding: 9px 10px; }
+  .pick > :nth-child(2) { flex: 1; overflow: hidden; text-overflow: ellipsis; }
+
+  main { min-height: 0; min-width: 0; }
+  main > section { height: 100%; }
+  footer { grid-column: 1 / 3; border-top: 1px solid var(--line); background: var(--side); display: flex; align-items: center; gap: 18px; padding: 0 12px; font-size: 12px; color: var(--muted); overflow: hidden; white-space: nowrap; }
+  .bar { height: 5px; background: var(--raise); border-radius: 9px; overflow: hidden; }
+  .bar > i { display: block; height: 100%; background: var(--accent); }
+
+  #chat { display: grid; grid-template-columns: 230px minmax(0,1fr) 280px; }
+  #chat.nochats { grid-template-columns: 0 minmax(0,1fr) 280px; }
+  #chat.noparams { grid-template-columns: 230px minmax(0,1fr) 0; }
+  #chat.nochats.noparams { grid-template-columns: 0 minmax(0,1fr) 0; }
+  aside { background: var(--side); overflow: auto; min-width: 0; }
+  #chats { border-right: 1px solid var(--line); padding: 10px 8px; }
+  #params { border-left: 1px solid var(--line); padding: 14px; }
+  .nochats #chats, .noparams #params { visibility: hidden; padding: 0; border: 0; }
+  .chatrow { display: flex; border-radius: 6px; margin-top: 2px; }
+  .chatrow:hover, .chatrow.sel { background: var(--raise); }
+  .chatrow button { border: 0; background: none !important; }
+  .chatrow > :first-child { flex: 1; text-align: left; overflow: hidden; text-overflow: ellipsis; padding: 6px 9px; }
+  .chatrow > :last-child { opacity: 0; } .chatrow:hover > :last-child, .chatrow > :last-child:focus-visible { opacity: 1; }
+
+  #convo { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
+  #tools { display: flex; justify-content: space-between; padding: 6px 10px; align-items: center; }
+  #log { flex: 1; overflow: auto; scrollbar-width: thin; padding: 4px 20px 20px; }
+  .col { max-width: 780px; margin: 0 auto; }
+  .msg { margin: 18px 0; } .msg .who { font-size: 12px; font-weight: 600; color: var(--muted); margin-bottom: 4px; }
+  .msg.user .body { background: var(--raise); border-radius: 10px; padding: 9px 13px; white-space: pre-wrap; width: fit-content; max-width: 100%; overflow-wrap: anywhere; }
+  .body { overflow-wrap: anywhere; }
+  .acts { display: flex; flex-wrap: wrap; align-items: center; gap: 2px; margin: 4px 0 0 -7px; font-size: 12px; color: var(--muted); }
+  .acts .st { margin-left: 8px; }
+  .note { font-size: 13px; color: var(--warn); margin-top: 6px; } .note.bad { color: var(--bad); }
+  details.think { border: 1px solid var(--line); border-radius: 8px; padding: 7px 12px; margin-bottom: 10px; color: var(--muted); font-size: 13px; }
+  details.think summary { cursor: pointer; } details.think div { white-space: pre-wrap; margin-top: 6px; }
+  .body p { margin: 0 0 10px; white-space: pre-line; } .body h3, .body h4 { margin: 16px 0 6px; line-height: 1.3; }
+  .body ul, .body ol { margin: 0 0 10px; padding-left: 24px; }
+  .body code { font-family: var(--mono); font-size: .9em; background: var(--raise); border-radius: 4px; padding: 1px 5px; }
+  .code { border: 1px solid var(--line); border-radius: 8px; margin: 0 0 12px; overflow: hidden; }
+  .code > div { display: flex; justify-content: space-between; align-items: center; background: var(--raise); padding: 2px 6px 2px 12px; font-size: 12px; color: var(--muted); }
+  .code pre, pre.block { margin: 0; padding: 11px 13px; overflow: auto; font: 13px/1.5 var(--mono); }
+  .code pre code { background: none; padding: 0; font-size: 13px; }
+  .tw { overflow: auto; margin-bottom: 12px; } .tw table { border-collapse: collapse; } .tw th, .tw td { border: 1px solid var(--line); padding: 5px 10px; text-align: left; }
+  blockquote { margin: 0 0 10px; padding-left: 12px; border-left: 2px solid var(--line); color: var(--muted); }
+  #empty { text-align: center; padding-top: 18vh; } #empty h2 { font-weight: 600; margin: 0 0 6px; }
+  #compose { padding: 0 20px 14px; }
+  #box { border: 1px solid var(--line); border-radius: 12px; background: var(--side); padding: 8px; }
+  #box:focus-within { border-color: var(--accent); }
+  #input { border: 0; background: none; resize: none; max-height: 240px; outline: none; display: block; }
+  #box > div { display: flex; justify-content: space-between; align-items: center; gap: 10px; padding: 4px 4px 0 8px; font-size: 12px; color: var(--muted); }
+
+  #params label.f { display: block; margin: 14px 0; font-size: 13px; }
+  #params label.f > span { display: flex; justify-content: space-between; align-items: center; margin-bottom: 5px; }
+  #params label.f > span input { width: 84px; padding: 2px 6px; text-align: right; }
+  #params label.f > span input[type=checkbox] { width: auto; margin: 0; }
+  h1 { font-size: 20px; margin: 0 0 4px; } h2 { font-size: 15px; margin: 28px 0 10px; }
+  .page { overflow: auto; padding: 24px; } .page > div { max-width: 940px; margin: 0 auto; }
+  .item { display: flex; gap: 14px; align-items: center; border-top: 1px solid var(--line); padding: 12px 2px; }
+  .item > :first-child { flex: 1; min-width: 0; overflow-wrap: anywhere; } .item .sub { font-size: 12.5px; color: var(--muted); }
+  .item .go { display: flex; gap: 6px; }
+  .tag { font-size: 11.5px; border: 1px solid var(--line); border-radius: 4px; padding: 0 6px; margin-left: 6px; color: var(--muted); }
+  .tag.ok { color: var(--ok); border-color: currentColor; } .tag.warn { color: var(--warn); border-color: currentColor; }
+  .hw { display: grid; grid-template-columns: repeat(auto-fit, minmax(250px, 1fr)); gap: 22px; } .hw .bar { margin: 6px 0; }
+  pre.block { background: var(--side); border: 1px solid var(--line); border-radius: 8px; }
+  #events { height: 260px; white-space: pre-wrap; }
+  .inline { display: flex; gap: 10px; align-items: end; flex-wrap: wrap; } .inline label { font-size: 13px; width: 120px; }
+  #toast { position: fixed; bottom: 42px; left: 50%; transform: translateX(-50%); background: var(--fg); color: var(--bg); padding: 8px 16px; border-radius: 8px; max-width: 80vw; z-index: 9; }
+  @media (max-width: 900px) {
+    #chat, #chat.nochats, #chat.noparams, #chat.nochats.noparams { grid-template-columns: minmax(0,1fr); position: relative; }
+    #chat aside { position: absolute; top: 40px; bottom: 0; width: 270px; z-index: 2; } #params { right: 0; }
+    footer .opt { display: none; } .item { flex-wrap: wrap; }
+  }
+  @media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
+</style>
+
+<nav aria-label="Sections">
+  <button data-tab="chat"><svg viewBox="0 0 24 24"><path d="M4 5h16v11H9l-5 4z"/></svg>Chat</button>
+  <button data-tab="dev"><svg viewBox="0 0 24 24"><path d="M8 7l-5 5 5 5M16 7l5 5-5 5"/></svg>Developer</button>
+  <button data-tab="models"><svg viewBox="0 0 24 24"><path d="M3 6h7l2 2h9v11H3z"/></svg>Models</button>
+  <button data-tab="card"><svg viewBox="0 0 24 24"><path d="M3 4v16M3 7h18v9H3M7 16v3h7v-3"/><circle cx="14.5" cy="11.5" r="2.3"/></svg>Card</button>
+  <button data-tab="discover"><svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="6"/><path d="M16 16l5 5"/></svg>Discover</button>
+</nav>
+<header>
+  <button id="picker" title="Choose a model (Ctrl+L)"><b class="dot" id="pdot"></b><span id="pname">Connecting…</span><i id="pbar" style="width:0"></i></button>
+  <button id="eject" hidden>Eject</button>
+</header>
+
+<main>
+  <section id="chat">
+    <aside id="chats"><button id="new" style="width:100%">New chat</button><div id="chatlist" style="margin-top:8px"></div></aside>
+    <div id="convo">
+      <div id="tools"><button class="bare" id="tchats">Chats</button><button class="bare" id="tparams">Settings</button></div>
+      <div id="log"><div class="col" id="msgs"></div></div>
+      <div id="compose"><div class="col" id="box">
+        <textarea id="input" rows="2" placeholder="Type a message" aria-label="Message"></textarea>
+        <div><span id="ctx" class="num"></span><button class="pri" id="send">Send</button></div>
+      </div></div>
+    </div>
+    <aside id="params">
+      <b>Chat settings</b>
+      <label class="f"><span>System prompt</span><textarea id="p_system" rows="5" placeholder="Instructions the model follows throughout this chat"></textarea></label>
+      <label class="f" id="thinkrow"><span>Let the model think first <input type="checkbox" id="p_think"></span></label>
+      <div id="sliders"></div>
+      <button id="preset" style="width:100%">Reset to server defaults</button>
+    </aside>
+  </section>
+
+  <section id="card" class="page" hidden><div>
+    <h1 id="c_name">Card</h1>
+    <p class="muted" id="c_state"></p>
+    <div class="hw" id="c_live" style="grid-template-columns:repeat(auto-fit,minmax(190px,1fr))"></div>
+    <h2>Health</h2><div id="c_health"></div>
+    <h2>Details</h2><div id="c_facts" class="muted num"></div>
+    <h2>Computer</h2><div class="hw" id="hw"></div>
+  </div></section>
+  <section id="dev" class="page" hidden><div>
+    <h1>Developer</h1>
+    <p class="muted">OpenAI-compatible server. Point any OpenAI client at the base URL with any API key.</p>
+    <h2>Base URL</h2>
+    <div class="inline"><code class="mono" id="base"></code><button id="copybase">Copy</button></div>
+    <h2>Example request</h2>
+    <pre class="block" id="curl"></pre>
+    <h2>Activity</h2>
+    <pre class="block" id="events" tabindex="0"></pre>
+    <h2>Defaults for requests that set none</h2>
+    <div class="inline">
+      <label>Temperature<input type="number" id="d_temperature" step="0.1" min="0" max="2"></label>
+      <label>Top P<input type="number" id="d_top_p" step="0.05" min="0.01" max="1"></label>
+      <label>Max tokens<input type="number" id="d_max_tokens" step="128" min="16" max="32768"></label>
+      <button id="savedef">Save defaults</button>
+    </div>
+    <p class="muted">These go back to the built-in values when the server restarts.</p>
+    <h2>Runtime</h2><div id="runtime" class="mono muted"></div>
+  </div></section>
+
+  <section id="models" class="page" hidden><div>
+    <h1>My models</h1><p class="muted" id="msum"></p><div id="mlist"></div>
+  </div></section>
+
+  <section id="discover" class="page" hidden><div>
+    <h1>Discover</h1>
+    <p class="muted">Search Hugging Face. Results are checked against this GPU before you download.</p>
+    <form id="sform" class="inline" style="flex-wrap:nowrap"><input id="q" type="search" placeholder="Search models, or paste owner/name" aria-label="Search models"><button class="pri">Search</button></form>
+    <label style="display:block;margin:10px 0"><input type="checkbox" id="onlyok" checked> Only show models that can run here</label>
+    <div id="dl"></div><h2 id="rhead">Suggested</h2><div id="results"></div>
+  </div></section>
+</main>
+
+<footer>
+  <span id="f_state"></span><span class="num" id="f_mem"></span>
+  <span class="num opt" id="f_speed"></span><span class="num opt" id="f_disk"></span>
+</footer>
+<dialog id="pickdlg"><input id="pickq" placeholder="Filter your models" aria-label="Filter your models"><div id="picklist" style="margin-top:8px"></div></dialog>
+<div id="toast" role="status" hidden></div>
+
+<script>
+const $ = id => document.getElementById(id);
+// Every element goes through here, so names and replies are only ever text.
+function h(tag, props = {}, ...kids) {
+  const e = Object.assign(document.createElement(tag), props);
+  e.append(...kids.filter(k => k != null && k !== false));
+  return e;
+}
+const gb = b => (b / 1e9).toFixed(1) + ' GB';
+const big = n => n >= 1e9 ? (n / 1e9).toFixed(1) + 'B' : n >= 1e6 ? (n / 1e6).toFixed(0) + 'M' : n >= 1e3 ? (n / 1e3).toFixed(0) + 'K' : String(n);
+const get = async u => (await fetch(u)).json();
+const post = async (u, q) => { const r = await fetch(u + '?' + new URLSearchParams(q), {method: 'POST'});
+  const d = await r.json(); return r.ok ? d : {ok: false, error: d.detail || r.statusText}; };
+let toastT;
+function toast(t) { $('toast').textContent = t; $('toast').hidden = false; clearTimeout(toastT); toastT = setTimeout(() => $('toast').hidden = true, 5000); }
+async function copy(text) {
+  // navigator.clipboard is missing when the page is opened over plain http on the LAN.
+  try { await navigator.clipboard.writeText(text); }
+  catch { const t = h('textarea', {value: text}); document.body.append(t); t.select(); document.execCommand('copy'); t.remove(); }
+  toast('Copied');
+}
+function store(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch { toast('This browser is not saving chats: its storage is full or blocked.'); } }
+function recall(k, d) { try { return JSON.parse(localStorage.getItem(k)) ?? d; } catch { return d; } }
+
+/* ---------- state ---------- */
+let stats = null, defaults = {temperature: .7, top_p: .9, max_tokens: 1024};
+let chats = recall('studio.chats', []), cur = null, picked = recall('studio.model', null);
+let running = null;            // {chat, msg, ctl} while a reply streams
+let tab = 'chat';
+const save = () => store('studio.chats', chats);
+const isFast = m => !!m && m.engine !== 'pytorch';
+const loadsFast = n => isFast(stats.models.find(m => m.name === n));
+const model = () => stats && stats.models.find(m => m.name === picked);
+
+/* ---------- navigation ---------- */
+function show(t) {
+  if (!['chat', 'dev', 'models', 'card', 'discover'].includes(t)) t = 'chat';
+  tab = t; location.hash = t;
+  for (const s of document.querySelectorAll('main > section')) s.hidden = s.id !== t;
+  for (const b of document.querySelectorAll('nav button')) b.dataset.tab === t ? b.setAttribute('aria-current', 'page') : b.removeAttribute('aria-current');
+  if (t === 'dev') { refreshDev(); refreshHw(); }
+  if (t === 'card') refreshCard();
+  if (t === 'discover' && !$('results').children.length) suggested();
+  if (t === 'models') renderModels();
+}
+document.querySelectorAll('nav button').forEach(b => b.onclick = () => show(b.dataset.tab));
+
+/* ---------- status ---------- */
+async function tick() {
+  try { stats = await get('/stats'); } catch { $('f_state').textContent = 'Server not reachable'; $('pdot').className = 'dot'; return; }
+  if (!model()) picked = null;
+  if (!picked) picked = stats.loaded[0] || null;
+  renderStatus();
+}
+function renderStatus() {
+  const s = stats, l = s.loading, up = s.loaded[0];
+  $('pdot').className = 'dot' + (l ? ' busy' : up && up === picked ? ' on' : '');
+  const times = recall('studio.times', {});
+  $('pname').textContent = l ? `${l.name}: ${l.phase === 'warmup' ? 'warming up' : 'loading weights'}, ${Math.round(l.elapsed)}s`
+    : picked ? picked + (up === picked ? '' : ' (not loaded)') : s.models.length ? 'Select a model to load' : 'No models installed';
+  $('pbar').style.width = l ? Math.min(96, 100 * l.elapsed / (times[l.name] || (loadsFast(l.name) ? 15 : 90))) + '%' : '0';
+  $('eject').hidden = !up || !!l; $('eject').title = up ? 'Unload ' + up : '';
+  $('f_state').textContent = l ? 'Loading' : up ? up + ' ready' : 'No model loaded';
+  $('f_speed').textContent = s.throughput.last ? `Last reply ${s.throughput.last.tok_s} tok/s` : '';
+  $('f_disk').textContent = gb(s.disk_free) + ' disk free';
+  $('thinkrow').hidden = !(model() && model().can_toggle_thinking);
+  renderCtx();
+  if (tab === 'models') renderModels();
+}
+async function load(name) {
+  if (stats.loading) return toast(`${stats.loading.name} is still loading.`);
+  if (running) return toast('Stop the current reply before switching models.');
+  picked = name; store('studio.model', name); $('pickdlg').close();
+  stats.loading = {name, phase: 'weights', elapsed: 0}; renderStatus();
+  try {
+    const d = await post('/admin/load', {name});
+    if (!d.ok) toast('Could not load: ' + d.error);
+    else if (!d.already_loaded) { const t = recall('studio.times', {}); t[name] = d.load_seconds; store('studio.times', t); }
+  } catch (e) { toast('Could not load: ' + e.message); }
+  tick();
+}
+async function eject(name) {
+  if (running) return toast('Stop the current reply before ejecting.');
+  try { const d = await post('/admin/unload', {name}); if (!d.ok) toast(d.error); } catch (e) { toast(e.message); }
+  tick();
+}
+$('eject').onclick = () => eject(stats.loaded[0]);
+function openPicker() { if (!stats) return; $('pickq').value = ''; renderPick(); if (!$('pickdlg').open) $('pickdlg').showModal(); $('pickq').focus(); }
+function renderPick() {
+  const q = $('pickq').value.toLowerCase();
+  const list = stats.models.filter(m => m.name.includes(q));
+  $('picklist').replaceChildren(...list.map(m => h('button', {className: 'pick', onclick: () => load(m.name)},
+    h('b', {className: 'dot' + (m.loaded ? ' on' : '')}), h('span', {textContent: m.name}), isFast(m) && h('span', {className: 'tag ok', textContent: m.engine === 'max' ? 'Full size, fast' : 'Fast'}), h('span', {className: 'muted num', textContent: gb(m.size)}))));
+  if (!list.length) $('picklist').append(h('p', {className: 'muted', textContent: 'No matching models installed.'}));
+  $('picklist').append(h('button', {className: 'bare', textContent: 'Find more models', onclick: () => { $('pickdlg').close(); show('discover'); }}));
+}
+$('picker').onclick = openPicker; $('pickq').oninput = renderPick;
+$('pickq').onkeydown = e => { if (e.key === 'Enter') { const b = $('picklist').querySelector('.pick'); if (b) b.click(); } };
+$('pickdlg').onclick = e => { if (e.target === $('pickdlg')) $('pickdlg').close(); };
+document.addEventListener('keydown', e => {
+  if (!(e.ctrlKey || e.metaKey) || e.shiftKey || e.altKey) return;
+  if (e.key === 'l') { e.preventDefault(); openPicker(); }
+});
+
+/* ---------- markdown (small, offline, builds DOM nodes) ---------- */
+function inline(text) {
+  const out = [], re = /(`+)([\s\S]+?)\1|\*\*([\s\S]+?)\*\*|(?<![\w*])\*(?!\s)([^*\n]+?)\*(?!\w)|\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)/g;
+  let at = 0, m;
+  while ((m = re.exec(text))) {
+    out.push(text.slice(at, m.index)); at = re.lastIndex;
+    if (m[2] != null) out.push(h('code', {textContent: m[2]}));
+    else if (m[3] != null) out.push(h('strong', {}, ...inline(m[3])));
+    else if (m[4] != null) out.push(h('em', {}, ...inline(m[4])));
+    else out.push(h('a', {href: m[6], target: '_blank', rel: 'noopener noreferrer', textContent: m[5]}));
+  }
+  out.push(text.slice(at));
+  return out;
+}
+function markdown(src) {
+  const L = src.split('\n'), out = [];
+  const item = /^(\s*)([-*+]|\d+[.)])\s+(.*)$/, fence = /^\s*(`{3,}|~{3,})\s*([\w+#.-]*)/;
+  const cells = r => r.trim().replace(/^\||\|$/g, '').split('|').map(c => c.trim());
+  const isTable = i => L[i].includes('|') && i + 1 < L.length && /^\s*\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)*\|?\s*$/.test(L[i + 1]) && L[i + 1].includes('-');
+  const starts = i => fence.test(L[i]) || /^#{1,6}\s/.test(L[i]) || item.test(L[i]) || /^\s*>/.test(L[i]) || isTable(i);
+  let i = 0, m;
+  while (i < L.length) {
+    if (!L[i].trim()) { i++; continue; }
+    if ((m = L[i].match(fence))) {
+      const code = []; i++;
+      while (i < L.length && !L[i].trim().startsWith(m[1])) code.push(L[i++]);
+      i++;
+      const text = code.join('\n');
+      out.push(h('div', {className: 'code'}, h('div', {}, h('span', {textContent: m[2] || 'text'}), h('button', {className: 'bare', textContent: 'Copy', onclick: () => copy(text)})), h('pre', {}, h('code', {textContent: text}))));
+    } else if ((m = L[i].match(/^(#{1,6})\s+(.*)/))) { out.push(h(m[1].length < 3 ? 'h3' : 'h4', {}, ...inline(m[2]))); i++; }
+    else if (/^\s*([-*_])(\s*\1){2,}\s*$/.test(L[i])) { out.push(h('hr')); i++; }
+    else if (isTable(i)) {
+      const head = cells(L[i]), rows = []; i += 2;
+      while (i < L.length && L[i].includes('|')) rows.push(cells(L[i++]));
+      out.push(h('div', {className: 'tw'}, h('table', {}, h('tr', {}, ...head.map(c => h('th', {}, ...inline(c)))), ...rows.map(r => h('tr', {}, ...r.map(c => h('td', {}, ...inline(c))))))));
+    } else if ((m = L[i].match(item))) {
+      const stack = [];
+      while (i < L.length && (m = L[i].match(item) || (stack.length && /^\s+\S/.test(L[i]) && !fence.test(L[i]) ? 'more' : null))) {
+        if (m === 'more') { stack.at(-1).el.lastChild.append(' ', ...inline(L[i++].trim())); continue; }
+        const depth = m[1].length;
+        while (stack.length > 1 && depth < stack.at(-1).depth) stack.pop();
+        if (!stack.length || depth > stack.at(-1).depth + 1) {
+          const ord = /\d/.test(m[2]), el = h(ord ? 'ol' : 'ul'); if (ord) el.start = parseInt(m[2]);
+          stack.length ? stack.at(-1).el.lastChild.append(el) : out.push(el);
+          stack.push({el, depth});
+        }
+        stack.at(-1).el.append(h('li', {}, ...inline(m[3]))); i++;
+      }
+    } else if (/^\s*>/.test(L[i])) {
+      const q = []; while (i < L.length && /^\s*>/.test(L[i])) q.push(L[i++].replace(/^\s*>\s?/, ''));
+      out.push(h('blockquote', {}, ...markdown(q.join('\n'))));
+    } else {
+      const p = [L[i++]]; while (i < L.length && L[i].trim() && !starts(i)) p.push(L[i++]);
+      out.push(h('p', {}, ...inline(p.join('\n'))));
+    }
+  }
+  return out;
+}
+// Some templates open the think block in the prompt, so only its end is visible.
+function split(text) {
+  const end = text.indexOf('</think>'), open = text.trimStart().startsWith('<think>');
+  if (end >= 0) return {think: text.slice(0, end).replace('<think>', '').trim(), answer: text.slice(end + 8).trim(), done: true};
+  if (open) return {think: text.replace('<think>', '').trim(), answer: '', done: false};
+  return {think: '', answer: text, done: true};
+}
+
+/* ---------- chats ---------- */
+function newChat() {
+  const blank = chats.find(c => !c.messages.length);
+  cur = blank || {id: Date.now().toString(36) + Math.random().toString(36).slice(2, 6), title: 'New chat', messages: [], system: '', params: {}, think: true};
+  if (!blank) chats.unshift(cur);
+  save(); renderChat(); $('input').focus();
+}
+function renderList() {
+  $('chatlist').replaceChildren(...chats.map(c => h('div', {className: 'chatrow' + (c === cur ? ' sel' : '')},
+    h('button', {textContent: c.title, title: 'Double-click to rename', onclick: () => { if (c !== cur) { cur = c; renderChat(); } },
+      ondblclick: () => { const t = prompt('Rename chat', c.title); if (t && t.trim()) { c.title = t.trim(); save(); renderList(); } }}),
+    h('button', {className: 'bare', textContent: 'Delete', ariaLabel: 'Delete ' + c.title, onclick: () => removeChat(c)}))));
+}
+function removeChat(c) {
+  if (c.messages.length && !confirm(`Delete "${c.title}"?`)) return;
+  if (running && running.chat === c) running.ctl.abort();
+  chats = chats.filter(x => x !== c); save();
+  if (c === cur) { cur = chats[0]; cur ? renderChat() : newChat(); } else renderList();
+}
+function fillBody(el, m, live) {
+  const s = split(m.content), wasOpen = el.querySelector('details')?.open;
+  const kids = [];
+  if (s.think) kids.push(h('details', {className: 'think', open: wasOpen ?? false}, h('summary', {textContent: s.done ? 'Thoughts' : live ? 'Thinking…' : 'Thoughts (cut off)'}), h('div', {textContent: s.think})));
+  if (s.answer) kids.push(...markdown(s.answer));
+  if (live && !m.content) kids.push(h('span', {className: 'muted', textContent: stats.loaded.includes(m.model) ? 'Reading the prompt…' : loadsFast(m.model) ? 'Loading the model first…' : 'Loading the model first. This can take about 90 seconds…'}));
+  el.replaceChildren(...kids);
+}
+function messageEl(m, i) {
+  const live = running && running.msg === m, body = h('div', {className: 'body'});
+  const el = h('div', {className: 'msg ' + m.role}, h('div', {className: 'who', textContent: m.role === 'user' ? 'You' : m.model || 'Assistant'}), body);
+  if (m.role === 'user') body.textContent = m.content; else fillBody(body, m, live);
+  if (live) { running.body = body; return el; }
+  if (m.finish === 'length') el.append(h('div', {className: 'note', textContent: 'Stopped at the max tokens limit. Raise it in Settings and regenerate for a longer reply.'}));
+  if (m.finish === 'stopped') el.append(h('div', {className: 'note', textContent: 'You stopped this reply.'}));
+  if (m.error) el.append(h('div', {className: 'note bad', textContent: m.error}));
+  const b = (t, f) => h('button', {className: 'bare', textContent: t, onclick: f});
+  const acts = h('div', {className: 'acts'}, b('Copy', () => copy(m.role === 'user' ? m.content : split(m.content).answer || m.content)));
+  acts.append(b('Edit', () => edit(m, body)));
+  if (m.role === 'assistant' && i === cur.messages.length - 1) acts.append(b('Regenerate', () => { if (busy()) return; cur.messages.pop(); reply(); }));
+  acts.append(b('Delete', () => { if (busy()) return; cur.messages.splice(cur.messages.indexOf(m), 1); save(); renderChat(true); }));
+  if (m.stats) acts.append(h('span', {className: 'st num', textContent: `${m.stats.tokens_per_second ?? '?'} tok/s, ${m.usage.completion_tokens} tokens, ${m.stats.time_to_first_token ?? '?'}s to first token`}));
+  el.append(acts);
+  return el;
+}
+const busy = () => running ? (toast('Wait for the current reply, or stop it.'), true) : false;
+function edit(m, body) {
+  if (busy()) return;
+  const ta = h('textarea', {value: m.content, rows: Math.min(14, m.content.split('\n').length + 2)});
+  const done = resend => { m.content = ta.value; if (resend) cur.messages.length = cur.messages.indexOf(m) + 1; save(); resend ? reply() : renderChat(true); };
+  const row = h('div', {className: 'acts', style: 'margin:6px 0 0;gap:6px'}, h('button', {textContent: 'Save', onclick: () => done(false)}), m.role === 'user' && h('button', {textContent: 'Save and resend', onclick: () => done(true)}), h('button', {className: 'bare', textContent: 'Cancel', onclick: () => renderChat(true)}));
+  body.replaceWith(h('div', {}, ta, row)); ta.focus();
+}
+function renderChat(keep) {
+  const top = $('log').scrollTop;
+  renderList();
+  $('msgs').replaceChildren(...(cur.messages.length ? cur.messages.map(messageEl)
+    : [h('div', {id: 'empty'}, h('h2', {textContent: 'Start a chat'}), h('div', {className: 'muted', textContent: 'Everything runs on this machine. Chats are saved in this browser.'}))]));
+  $('log').scrollTop = keep ? top : $('log').scrollHeight;
+  $('p_system').value = cur.system; $('p_think').checked = cur.think !== false;
+  renderParams(); renderSend(); renderCtx();
+}
+function renderSend() { $('send').textContent = running ? 'Stop' : 'Send'; }
+function renderCtx() {
+  if (!cur) return;
+  const last = [...cur.messages].reverse().find(m => m.usage), m = model();
+  $('ctx').textContent = last && m && m.context ? `Context: ${last.usage.total_tokens.toLocaleString()} of ${m.context.toLocaleString()} tokens` : 'Enter to send, Shift+Enter for a new line';
+}
+
+function send() {
+  if (running) return running.ctl.abort();
+  const text = $('input').value.trim();
+  if (!text) return;
+  if (!picked) return openPicker();
+  if (!cur.messages.length && cur.title === 'New chat') cur.title = text.slice(0, 48);
+  cur.messages.push({role: 'user', content: text});
+  $('input').value = ''; grow(); reply();
+}
+async function reply() {
+  if (!picked) { renderChat(); return openPicker(); }
+  const chat = cur, m = {role: 'assistant', content: '', model: picked};
+  const history = chat.messages.filter(x => x.content).map(x => ({role: x.role, content: x.role === 'assistant' ? split(x.content).answer : x.content}));
+  if (chat.system.trim()) history.unshift({role: 'system', content: chat.system.trim()});
+  const req = {model: picked, messages: history, stream: true, ...chat.params};
+  if (model() && model().can_toggle_thinking) req.enable_thinking = chat.think !== false;
+  chat.messages.push(m);
+  const run = running = {chat, msg: m, ctl: new AbortController(), body: null};
+  save(); renderChat();
+  let dirty = false;
+  const paint = setInterval(() => {
+    if (!dirty || cur !== chat) return;
+    dirty = false;
+    const log = $('log'), stick = log.scrollHeight - log.scrollTop - log.clientHeight < 80;
+    fillBody(run.body, m, true); if (stick) log.scrollTop = log.scrollHeight;
+  }, 80);
+  try {
+    const r = await fetch('/v1/chat/completions', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(req), signal: run.ctl.signal});
+    if (!r.ok) { const t = await r.text(); let d; try { d = JSON.parse(t).detail; } catch {} throw new Error(typeof d === 'string' ? d : t || r.statusText); }
+    const rd = r.body.pipeThrough(new TextDecoderStream()).getReader();
+    let buf = '';
+    for (;;) {
+      const {value, done} = await rd.read();
+      if (done) break;
+      buf += value;
+      const parts = buf.split('\n\n'); buf = parts.pop();
+      for (const p of parts) {
+        const data = p.replace(/^data: /, '');
+        if (data === '[DONE]') continue;
+        const d = JSON.parse(data);
+        if (d.error) throw new Error(d.error.message);
+        const c = d.choices[0];
+        if (c.delta.content) { m.content += c.delta.content; dirty = true; }
+        if (c.finish_reason) { m.finish = c.finish_reason; m.usage = d.usage; m.stats = d.stats; }
+      }
+    }
+    if (!m.finish) m.error = 'The connection closed before the reply finished.';
+  } catch (e) {
+    if (e.name === 'AbortError') m.finish = 'stopped'; else m.error = 'Reply failed: ' + e.message;
+  }
+  clearInterval(paint); running = null; save();
+  if (cur === chat) { const log = $('log'); renderChat(log.scrollHeight - log.scrollTop - log.clientHeight > 80); } else renderSend();
+  tick();
+}
+$('send').onclick = send; $('new').onclick = newChat;
+function grow() { const t = $('input'); t.style.height = 'auto'; t.style.height = Math.min(240, t.scrollHeight) + 'px'; }
+$('input').oninput = grow;
+$('input').onkeydown = e => { if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); if (!running) send(); } };
+for (const [btn, cls] of [['tchats', 'nochats'], ['tparams', 'noparams']]) {
+  if (recall('studio.' + cls, innerWidth < 900)) $('chat').classList.add(cls);
+  $(btn).onclick = () => store('studio.' + cls, $('chat').classList.toggle(cls));
+}
+
+/* ---------- parameters ---------- */
+const PARAMS = [
+  ['temperature', 'Temperature', 0, 2, .05, () => defaults.temperature],
+  ['max_tokens', 'Max tokens', 64, 32768, 64, () => defaults.max_tokens],
+  ['top_p', 'Top P', .01, 1, .01, () => defaults.top_p],
+  ['top_k', 'Top K', 0, 200, 1, () => null],
+  ['repetition_penalty', 'Repeat penalty', 1, 2, .01, () => null],
+  ['seed', 'Seed', 0, 2147483647, 1, () => null],
+];
+function renderParams() {
+  $('sliders').replaceChildren(...PARAMS.map(([k, label, min, max, step, def]) => {
+    const v = cur.params[k] ?? def(), chat = cur;
+    const num = h('input', {type: 'number', min, max, step: 'any', value: v ?? '', placeholder: k === 'seed' ? 'random' : 'model'});
+    const sl = k !== 'seed' && h('input', {type: 'range', min, max, step, value: v ?? min, ariaLabel: label});
+    const set = x => { if (x === '' || isNaN(x)) delete chat.params[k]; else { x = Math.min(max, Math.max(min, +x)); chat.params[k] = step >= 1 ? Math.round(x) : x; } save(); };
+    num.onchange = () => { set(num.value); num.value = chat.params[k] ?? def() ?? ''; if (sl) sl.value = num.value || min; };
+    if (sl) sl.oninput = () => { set(sl.value); num.value = chat.params[k]; };
+    return h('label', {className: 'f'}, h('span', {}, label, num), sl);
+  }));
+}
+$('p_system').oninput = () => { cur.system = $('p_system').value; save(); };
+$('p_think').onchange = () => { cur.think = $('p_think').checked; save(); };
+$('preset').onclick = () => { cur.params = {}; save(); renderParams(); };
+
+/* ---------- models ---------- */
+let modelsKey = '';
+function renderModels() {
+  if (!stats) return;
+  const key = JSON.stringify([stats.models, stats.loading?.name, stats.disk_free >> 20]);
+  if (key === modelsKey && $('mlist').children.length) return;   // keep focus between polls
+  modelsKey = key;
+  $('msum').textContent = `${stats.models.length} installed, ${gb(stats.models.reduce((a, m) => a + m.size, 0))} on disk, ${gb(stats.disk_free)} free. One model is loaded at a time.`;
+  $('mlist').replaceChildren(...stats.models.map(m => {
+    const facts = [m.engine === 'llama.cpp' ? 'Compressed (GGUF)' + (m.device ? ', on the ' + m.device : '') : m.engine === 'max' ? 'Full size, tuned for the Max 1100' : 'Full size', m.arch, m.context && m.context.toLocaleString() + ' token context', m.layers && m.layers + ' layers', gb(m.size)].filter(Boolean).join(', ');
+    return h('div', {className: 'item'}, h('div', {}, h('b', {textContent: m.name}), m.loaded && h('span', {className: 'tag ok', textContent: 'Loaded'}), m.custom_code && h('span', {className: 'tag warn', textContent: 'Runs its own code', title: 'This model ships Python code that runs on this machine when loaded'}), h('div', {className: 'sub', textContent: facts}), h('div', {className: 'sub mono', textContent: m.path})),
+      h('div', {className: 'go'}, h('button', {className: m.loaded ? '' : 'pri', textContent: m.loaded ? 'Eject' : 'Load', disabled: !!stats.loading, onclick: () => m.loaded ? eject(m.name) : load(m.name)}),
+        h('button', {textContent: 'Delete', disabled: m.loaded || !!stats.loading, onclick: async () => { if (!confirm(`Delete ${m.name} (${gb(m.size)}) from disk? To use it again you would have to download it again.`)) return; const d = await post('/admin/delete', {name: m.name}); toast(d.ok ? m.name + ' deleted' : d.error); tick(); }})));
+  }));
+  if (!stats.models.length) $('mlist').append(h('p', {}, 'Nothing installed yet. ', h('button', {textContent: 'Find a model', onclick: () => show('discover')})));
+}
+
+/* ---------- discover ---------- */
+let found = [], searchNo = 0;
+function resultEl(r) {
+  const facts = [r.params && big(r.params) + ' parameters', r.sizeText || (r.size && gb(r.size) + ' download'), r.arch, r.downloads != null && big(r.downloads) + ' downloads', r.note].filter(Boolean).join(', ');
+  return h('div', {className: 'item'}, h('div', {}, h('b', {textContent: r.repo}), r.gated && h('span', {className: 'tag warn', textContent: 'Needs Hugging Face access'}), r.custom_code && h('span', {className: 'tag warn', textContent: 'Runs its own code'}), h('div', {className: 'sub', textContent: facts}), r.problem && h('div', {className: 'sub', style: 'color:var(--warn)', textContent: r.problem})),
+    h('div', {className: 'go'}, h('a', {href: 'https://huggingface.co/' + r.repo, target: '_blank', rel: 'noopener noreferrer', textContent: 'Model card', style: 'align-self:center;margin-right:6px'}),
+      h('button', {className: r.installed || r.problem ? '' : 'pri', textContent: r.installed ? 'Installed' : 'Download', disabled: r.installed || !!r.problem, onclick: () => install(r)})));
+}
+function renderResults() {
+  const list = $('onlyok').checked ? found.filter(r => !r.problem) : found, hidden = found.length - list.length;
+  $('results').replaceChildren(...list.map(resultEl));
+  if (!list.length) $('results').append(h('p', {className: 'muted', textContent: found.length ? 'None of the matches can run here.' : 'No models found. Try a shorter search.'}));
+  if (hidden) $('results').append(h('p', {className: 'muted', textContent: `${hidden} hidden because they cannot run on this server.`}));
+}
+async function suggested() {
+  try { found = (await get('/admin/catalog')).suggested.map(s => ({...s, size: 0, sizeText: s.size + ' download'})); $('rhead').textContent = 'Suggested'; renderResults(); } catch {}
+}
+$('sform').onsubmit = async e => {
+  e.preventDefault();
+  const q = $('q').value.trim(), no = ++searchNo;
+  if (!q) return suggested();
+  $('rhead').textContent = 'Searching…'; $('results').replaceChildren();
+  let d; try { d = await get('/admin/search?q=' + encodeURIComponent(q)); } catch (err) { d = {ok: false, error: err.message}; }
+  if (no !== searchNo) return;
+  $('rhead').textContent = d.ok ? 'Results' : 'Search failed';
+  if (!d.ok) return $('results').replaceChildren(h('p', {className: 'muted', textContent: d.error}));
+  found = d.results; renderResults();
+};
+$('onlyok').onchange = renderResults;
+async function install(r) {
+  if (r.custom_code && !confirm(`${r.repo} includes its own Python code, which will run on this machine when you load it. Only continue if you trust the publisher.`)) return;
+  const d = await post('/admin/install', {repo: r.repo});
+  if (!d.ok) return toast(d.error);
+  pollDl();
+}
+let dlT, watching = false;
+async function pollDl() {
+  clearTimeout(dlT);
+  let d; try { d = (await get('/admin/downloads')).downloads; } catch { dlT = setTimeout(pollDl, 4000); return; }
+  const last = d.at(-1), active = last && ['starting', 'downloading'].includes(last.status);
+  $('dl').replaceChildren();
+  if (active) {
+    watching = true;
+    $('dl').append(h('div', {className: 'item'}, h('div', {}, h('b', {textContent: 'Downloading ' + last.repo}), h('div', {className: 'sub num', textContent: last.total ? `${gb(last.downloaded)} of ${gb(last.total)}` : 'Starting…'}), h('div', {className: 'bar', style: 'margin-top:6px'}, h('i', {style: `width:${Math.min(100, last.percent || 0)}%`})))));
+    dlT = setTimeout(pollDl, 2000);
+  } else if (last && last.status === 'error') $('dl').append(h('div', {className: 'note bad', textContent: `${last.repo} failed to download: ${last.error}`}));
+  if (!active && watching) {
+    watching = false;
+    if (last.status === 'done') { toast(last.repo + ' is installed'); for (const r of found) if (r.repo === last.repo) r.installed = true; renderResults(); }
+    tick();
+  }
+}
+
+/* ---------- developer ---------- */
+const base = location.origin + '/v1';
+$('base').textContent = base; $('copybase').onclick = () => copy(base);
+async function refreshDev() {
+  $('curl').textContent = `curl ${base}/chat/completions \\\n  -H "Content-Type: application/json" \\\n  -d '{"model": "${picked || 'MODEL_NAME'}", "messages": [{"role": "user", "content": "Hello"}]}'`;
+  try {
+    const ev = (await get('/admin/events')).events, el = $('events'), stick = el.scrollHeight - el.scrollTop - el.clientHeight < 30;
+    el.textContent = ev.map(e => `${new Date(e.at * 1000).toLocaleTimeString()}  ${e.kind.padEnd(8)}  ${e.text}`).join('\n') || 'Nothing yet. Loads, downloads and requests appear here.';
+    if (stick) el.scrollTop = el.scrollHeight;
+  } catch {}
+}
+let defTouched = false;
+const block = (name, pct, lines) => h('div', {}, h('b', {textContent: name}), h('div', {className: 'bar'}, h('i', {style: `width:${Math.min(100, pct || 0)}%`})), ...lines.filter(Boolean).map(t => h('div', {className: 'muted num', style: 'font-size:12.5px', textContent: t})));
+// Memory is sold in units of 1024 (a 48 GB card has 48 x 1024^3 bytes); disks and downloads use 1000.
+const mem = b => (b / 2 ** 30).toFixed(1) + ' GB';
+async function refreshCard() {
+  let c; try { c = await get('/card'); } catch { return; }
+  const has = c.memory_total != null, hot = Math.max(c.temp_core ?? 0, c.temp_memory ?? 0);
+  $('f_mem').textContent = has ? [`Max: ${mem(c.memory_used)} of ${mem(c.memory_total)}`, c.power_w != null && c.power_w + ' W', hot && Math.round(hot) + ' °C'].filter(Boolean).join(', ') : 'Intel Max not found';
+  if (tab !== 'card') return;
+  $('hw').replaceChildren(block('Processor', c.cpu.usage_percent, [`${c.cpu.usage_percent ?? '?'}% of ${c.cpu.cores} threads` + (c.cpu.temp_package != null ? `, ${c.cpu.temp_package} °C` : '')]),
+    block('System memory', c.cpu.ram_percent, [`${mem(c.cpu.ram_used)} of ${mem(c.cpu.ram_total)}`]));
+  if (!has) { $('c_state').textContent = 'No Intel Max card was found on this computer.'; return; }
+  if (stats) { $('c_name').textContent = stats.device.replace('(R)', ''); $('c_state').textContent = stats.loading ? 'Loading ' + stats.loading.name : stats.loaded[0] ? 'Running ' + stats.loaded[0] : 'No model loaded'; }
+  $('c_live').replaceChildren(
+    block('Memory', 100 * c.memory_used / c.memory_total, [`${mem(c.memory_used)} used, ${mem(c.memory_total - c.memory_used)} free`]),
+    block('Power', 100 * c.power_w / (c.power_limit_w || 300), [c.power_w != null ? `${c.power_w} W of ${c.power_limit_w ?? '?'} W` : 'Measuring']),
+    block('Temperature', hot, [c.temp_core != null ? `Core ${c.temp_core} °C` : 'Core not reported', c.temp_memory != null && `Memory ${c.temp_memory} °C`]),
+    block('Clock', 100 * c.clock_mhz / c.clock_max_mhz, [c.clock_mhz ? `${c.clock_mhz} of ${c.clock_max_mhz} MHz` : `Idle (up to ${c.clock_max_mhz} MHz)`]));
+  const errs = c.errors && Object.entries(c.errors), row = (ok, t) => h('div', {}, h('b', {className: 'dot' + (ok == null ? '' : ok ? ' on' : ' busy'), style: 'display:inline-block;margin-right:9px'}), t);
+  $('c_health').replaceChildren(
+    row(errs ? !errs.length : null, !errs ? 'Hardware error counters are not available' : errs.length ? 'Hardware errors since startup: ' + errs.map(([k, v]) => `${k.replaceAll('_', ' ')} (${v})`).join(', ') : 'No hardware errors since startup'),
+    row(!c.throttled.length, c.throttled.length ? 'The card is slowing itself down: ' + c.throttled.join(', ').replaceAll('_', ' ') : 'Running at full speed, not throttled'));
+  const gen = s => ({'2.5': 1, '5.0': 2, '8.0': 3, '16.0': 4, '32.0': 5})[(s || '').split(' ')[0]], l = c.link;
+  $('c_facts').replaceChildren(...[l && `PCIe Gen ${gen(l.speed)} x${l.width}` + (l.speed !== l.max_speed ? ` (the card supports Gen ${gen(l.max_speed)} x${l.max_width})` : ''), `Slot address ${c.pci}`, `Driver ${c.driver}`].filter(Boolean).map(t => h('div', {textContent: t})));
+}
+async function refreshHw() {
+  let d; try { d = await get('/system'); } catch { return; }
+  defaults = d.defaults;
+  if (!defTouched) for (const k in defaults) $('d_' + k).value = defaults[k];
+  const r = d.runtime;
+  $('runtime').replaceChildren(...[`PyTorch ${r.torch}`, `Transformers ${r.transformers}`, `${r.dtype} on ${r.device}, ${r.attn_implementation} attention`, r.models_dir].map(t => h('div', {textContent: t})));
+}
+for (const k of ['temperature', 'top_p', 'max_tokens']) $('d_' + k).oninput = () => defTouched = true;
+$('savedef').onclick = async () => {
+  const q = {}; for (const k of ['temperature', 'top_p', 'max_tokens']) if ($('d_' + k).value !== '') q[k] = $('d_' + k).value;
+  const d = await post('/admin/defaults', q);
+  if (!d.ok) return toast('Those values were not accepted.');
+  defTouched = false; defaults = d.defaults; for (const k in defaults) $('d_' + k).value = defaults[k];
+  renderParams(); toast('Defaults saved');
+};
+
+/* ---------- start ---------- */
+(async () => {
+  for (const c of chats) for (const m of c.messages) if (m.role === 'assistant' && !m.finish && !m.error) m.error = 'This reply was interrupted.';
+  cur = chats[0]; cur ? renderChat() : newChat();
+  show(location.hash.slice(1) || 'chat');
+  await tick(); pollDl();
+  try { defaults = (await get('/system')).defaults; renderParams(); } catch {}
+  (function poll() { setTimeout(async () => { if (!document.hidden) { await tick(); if (tab === 'dev') refreshDev(); } poll(); }, stats?.loading ? 1000 : 3000); })();
+  setInterval(() => { if (tab === 'dev' && !document.hidden) refreshHw(); }, 10000);
+  refreshCard();
+  setInterval(() => { if (!document.hidden) refreshCard(); }, 3000);
+})();
+</script>
+</html>

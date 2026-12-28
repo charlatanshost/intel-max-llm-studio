@@ -1,0 +1,279 @@
+"""
+Runs GGUF models through llama.cpp's llama-server, as a child process bound to
+localhost. server.py proxies chat requests to it.
+
+Why: single-stream decode in PyTorch on the Max 1100 is limited by the CPU
+launching many small kernels (about 38 of 40 ms per token). Measured on
+Qwen3-8B on the Max, 2026-12-27: PyTorch 23 tok/s; llama.cpp Q4_K_M 73, Q8_0 58.
+
+Ouro needs the local llama.cpp patch kept in ouro-llama.cpp.patch (24.8 tok/s at
+Q8_0, against 5.8 in PyTorch).
+
+Everything runs on the Max 1100 by the owner's choice. Do not route models to the
+NVIDIA card in this machine, even though it is faster for a single chat.
+"""
+
+import http.client
+import json
+import os
+import socket
+import struct
+import subprocess
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+GGUF_DIR = Path(os.environ.get("GGUF_DIR", ROOT / "gguf"))
+# build-det: small-multiply kernel, combined loop controllers, layer mixing and short convolutions, repeatable oneDNN.
+# Fallbacks, newest first: build-conv (results vary slightly per run), build-mix (no convolutions), build-dev (no layer
+# mixing), build-next (small-multiply kernel only), build-sycl (none of them)
+SYCL_BIN = ROOT / "llama.cpp/build-det/bin/llama-server"
+SETVARS = "/opt/intel/oneapi/setvars.sh"
+LABEL = "Max 1100"
+# Ouro caches every loop separately, about 1.6 MB per token of context, so its
+# full 65536 would need over 100 GB. This cap takes about 26 GB.
+CONTEXT_CAP = {"ouro": 16384}
+
+
+def discover() -> dict[str, Path]:
+    if not GGUF_DIR.is_dir():
+        return {}
+    return {p.stem.lower(): p for p in sorted(GGUF_DIR.glob("*.gguf"))}
+
+
+_info_cache: dict[tuple, dict] = {}
+
+
+def describe(path: Path) -> dict:
+    """Facts from the GGUF header. Cached: the vocabulary has to be skipped
+    entry by entry, and /stats asks every few seconds."""
+    st = path.stat()
+    key = (str(path), st.st_mtime_ns, st.st_size)
+    if key not in _info_cache:
+        try:
+            meta = _header(path)
+        except Exception:                                        # noqa: BLE001
+            meta = {}
+        arch = meta.get("general.architecture")
+        _info_cache[key] = {
+            "arch": arch,
+            "context": meta.get(f"{arch}.context_length"),
+            "layers": meta.get(f"{arch}.block_count"),
+            "custom_code": False,
+            "can_toggle_thinking": any(
+                k in str(meta.get("tokenizer.chat_template", ""))
+                for k in ("enable_thinking", "reasoning_effort")),
+        }
+    return dict(_info_cache[key])
+
+
+def _header(path: Path) -> dict:
+    sizes = {0: "B", 1: "b", 2: "H", 3: "h", 4: "I", 5: "i", 6: "f",
+             7: "?", 10: "Q", 11: "q", 12: "d"}
+    with open(path, "rb") as f:
+        def num(fmt):
+            return struct.unpack("<" + fmt, f.read(struct.calcsize("<" + fmt)))[0]
+
+        def value(kind):
+            if kind == 8:
+                return f.read(num("Q")).decode("utf-8", "replace")
+            if kind == 9:
+                inner, count = num("I"), num("Q")
+                if inner in sizes:
+                    f.seek(count * struct.calcsize("<" + sizes[inner]), 1)
+                else:
+                    for _ in range(count):
+                        value(inner)
+                return None
+            return num(sizes[kind])
+
+        if f.read(4) != b"GGUF":
+            raise ValueError("not a GGUF file")
+        num("I"), num("Q")
+        return {value(8): value(num("I")) for _ in range(num("Q"))}
+
+
+class _InklingThoughts:
+    """Inkling marks its thinking with its own tokens. Turn those into the
+    <think> tags every other model uses."""
+    START, END = "<|content_thinking|>", "<|end_message|>"
+    OTHER = ("<|message_model|>", "<|content_text|>")
+
+    def __init__(self):
+        self.held = ""
+        self.thinking = False
+
+    def feed(self, text: str, last: bool = False) -> str:
+        self.held += text
+        out = ""
+        while self.held:
+            at = self.held.find("<|")
+            if at < 0:
+                # A tag may be split across pieces; hold back a trailing "<".
+                keep = 1 if self.held.endswith("<") and not last else 0
+                out += self.held[:len(self.held) - keep]
+                self.held = self.held[len(self.held) - keep:]
+                break
+            out, self.held = out + self.held[:at], self.held[at:]
+            tag = next((t for t in (self.START, self.END, *self.OTHER)
+                        if self.held.startswith(t)), None)
+            if tag is None:
+                if not last and any(t.startswith(self.held)
+                                    for t in (self.START, self.END, *self.OTHER)):
+                    break
+                out, self.held = out + "<|", self.held[2:]
+                continue
+            self.held = self.held[len(tag):]
+            if tag == self.START and not self.thinking:
+                out, self.thinking = out + "<think>\n", True
+            elif tag == self.END and self.thinking:
+                out, self.thinking = out + "\n</think>\n\n", False
+        return out
+
+
+class Engine:
+    """One running llama-server."""
+
+    def __init__(self, path: Path, log_path: Path):
+        self.path = path
+        self.log_path = log_path
+        self.arch = describe(path)["arch"]
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            self.port = s.getsockname()[1]
+
+        # -ngl counts Ouro as 192 layers (48 x 4 loops). Anything lower leaves its
+        # shared weights in system memory and runs the matmuls on the CPU.
+        # --fit-target keeps 4 GB of the card free: asking for more than it has can hang
+        # the driver for minutes.
+        # Without -c, llama-server shrinks the context to fit the card.
+        args = ["-m", str(path), "--host", "127.0.0.1", "--port", str(self.port),
+                "-np", "1", "-ngl", "999", "--reasoning-format", "none",
+                "--fit-target", "4096"]
+        if self.arch in CONTEXT_CAP:
+            args += ["-c", str(CONTEXT_CAP[self.arch])]
+        env = dict(os.environ)
+        env["ZES_ENABLE_SYSMAN"] = "1"          # lets it read free GPU memory
+        env["ONEAPI_DEVICE_SELECTOR"] = "level_zero:gpu"
+        cmd = ["bash", "-c", f'source {SETVARS} >/dev/null 2>&1; exec "$0" "$@"',
+               str(SYCL_BIN), *args]
+        with open(log_path, "w") as log:
+            self.proc = subprocess.Popen(cmd, env=env, stdout=log,
+                                         stderr=subprocess.STDOUT,
+                                         stdin=subprocess.DEVNULL)
+        try:
+            self._wait_ready()
+            self.context = self._get("/props")["default_generation_settings"]["n_ctx"]
+        except BaseException:
+            self.close()
+            raise
+
+    def alive(self) -> bool:
+        return self.proc.poll() is None
+
+    def _get(self, path: str) -> dict:
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        try:
+            conn.request("GET", path)
+            r = conn.getresponse()
+            body = r.read()
+            if r.status != 200:
+                raise RuntimeError(f"HTTP {r.status}")
+            return json.loads(body)
+        finally:
+            conn.close()
+
+    def _drop_file_cache(self) -> None:
+        """Drop the model file from system RAM; the card has its own copy. Left alone,
+        a 28 GB model fills RAM, and on 2026-12-27 the kernel (6.8.0-146, the newest
+        that supports this card) crashed while reclaiming it. --load-mode dio does not
+        help: it cannot read into the SYCL upload buffers and falls back."""
+        fd = os.open(self.path, os.O_RDONLY)
+        try:
+            os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+        finally:
+            os.close(fd)
+
+    def _wait_ready(self, limit: int = 300) -> None:
+        end = time.time() + limit
+        dropped = 0.0
+        while time.time() < end:
+            if time.time() - dropped > 1:
+                self._drop_file_cache()
+                dropped = time.time()
+            if not self.alive():
+                lines = self.log_path.read_text(errors="replace").splitlines()
+                errors = [x for x in lines if "error" in x.lower()] or lines
+                raise RuntimeError("llama-server exited: " + " ".join(errors[-2:])[:300])
+            try:
+                self._get("/health")
+                self._drop_file_cache()
+                return
+            except (OSError, RuntimeError, http.client.HTTPException):
+                time.sleep(0.25)
+        raise RuntimeError("llama-server did not become ready in time")
+
+    def chat(self, body: dict):
+        """Yield ("text", piece) items, then one ("done", {...}). Closing the
+        generator drops the connection, which makes llama-server stop."""
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=600)
+        tags = _InklingThoughts() if (self.arch or "").startswith("inkling") else None
+        if tags:
+            # Inkling has effort levels rather than an on/off switch.
+            kwargs = dict(body.get("chat_template_kwargs") or {})
+            if kwargs.pop("enable_thinking", None) is False:
+                kwargs["reasoning_effort"] = "none"
+            body = {**body, "chat_template_kwargs": kwargs}
+        try:
+            conn.request("POST", "/v1/chat/completions",
+                         json.dumps({**body, "stream": True,
+                                     "stream_options": {"include_usage": True}}),
+                         {"Content-Type": "application/json"})
+            r = conn.getresponse()
+            if r.status != 200:
+                raise RuntimeError(_message(r.read()))
+            if self.arch == "ouro" and \
+                    (body.get("chat_template_kwargs") or {}).get("enable_thinking"):
+                yield "text", "<think>\n"   # its template puts the opening tag in the prompt
+            done = {"reason": None, "usage": {}, "timings": {}}
+            for raw in r:
+                if not raw.startswith(b"data: "):
+                    continue
+                data = raw[6:].strip()
+                if data == b"[DONE]":
+                    break
+                d = json.loads(data)
+                if d.get("error"):
+                    raise RuntimeError(_message(data))
+                for c in d.get("choices") or []:
+                    text = c.get("delta", {}).get("content")
+                    if text and tags:
+                        text = tags.feed(text)
+                    if text:
+                        yield "text", text
+                    done["reason"] = c.get("finish_reason") or done["reason"]
+                done["usage"] = d.get("usage") or done["usage"]
+                done["timings"] = d.get("timings") or done["timings"]
+            if done["reason"] is None:
+                raise RuntimeError("llama-server stopped before the reply finished")
+            if tags and (text := tags.feed("", last=True)):
+                yield "text", text
+            yield "done", done
+        finally:
+            conn.close()
+
+    def close(self) -> None:
+        if self.alive():
+            self.proc.terminate()
+            try:
+                self.proc.wait(20)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+                self.proc.wait()
+
+
+def _message(body: bytes) -> str:
+    try:
+        return str(json.loads(body)["error"]["message"])
+    except Exception:                                            # noqa: BLE001
+        return body[:300].decode("utf-8", "replace")

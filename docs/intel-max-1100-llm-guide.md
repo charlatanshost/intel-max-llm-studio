@@ -1,0 +1,186 @@
+# Running LLMs fast on the Intel Data Center GPU Max 1100
+
+Status: working draft, 2026-12-28. Results come from one machine and have not been reproduced elsewhere.
+
+This guide is for people who own an Intel Max (Ponte Vecchio) card and want good chat speed from it, and for
+developers working on llama.cpp's SYCL backend. It covers what was slow, what fixed it, how each fix was checked,
+and what went wrong on the way.
+
+## Summary
+
+- Out of the box, single-user chat on this card is held back by software, not by the card's memory speed. Models run
+  as thousands of very small GPU jobs ("kernels") per token.
+- Combining those jobs made Inkling 2 Mini (26B mixture-of-experts, 8-bit) about 45% faster, from about 22 to
+  32 tokens per second, with unmodified weights and all of its loops.
+- llama.cpp already had most of these optimizations for Inkling, but only in its CUDA backend.
+- oneDNN gives slightly different results from run to run unless its deterministic mode is on. llama.cpp does not turn
+  it on. With it on, all three models tested repeat exactly, with prompt reading at most about 5% slower.
+
+## Test system
+
+| Part | Version |
+|---|---|
+| GPU | Intel Data Center GPU Max 1100, 48 GB, PCIe Gen 4 x16 link |
+| CPU | Intel Xeon (Sapphire Rapids), 56 cores, 64 GB RAM |
+| OS | Ubuntu 24.04.5, kernel 6.8.0-146 |
+| GPU driver | intel-i915-dkms 1.25.2.57.250224.65 (out of tree) |
+| Compute runtime | libze-intel-gpu1 25.18.33578.77, Level Zero loader 1.24.0 |
+| Compiler | oneAPI DPC++ 2026.1.0 |
+| llama.cpp | commit `aa16847d7c49`, plus the patch described below |
+| PyTorch | 2.13.0+xpu |
+
+## Results
+
+Single user, one reply at a time, temperature 0.
+
+### Compressed models (llama.cpp, SYCL backend)
+
+| Model | Format | Reply speed |
+|---|---|---|
+| Qwen3-8B | Q4_K_M | 70 tok/s |
+| Qwen3-8B | Q8_0 | 56 tok/s |
+| Inkling 2 Mini | Q8_0 | 32 tok/s (22 before the patch) |
+| Ouro 2.6B Thinking | Q8_0 | 24.5 tok/s |
+
+Ouro needed new architecture support in llama.cpp, which is part of the patch. It runs its 48 layers four times per
+token, so it is slow for its size on any hardware.
+
+### Full-size models (PyTorch, bf16)
+
+| Model | Stock Hugging Face code | [max_engine.py](../server/max_engine.py) |
+|---|---|---|
+| Qwen3-8B | 23 tok/s | 31-37 tok/s |
+| Ouro 2.6B Thinking | 6 tok/s | 19-20 tok/s |
+
+The PyTorch engine joins the q/k/v and gate/up weights so each group is one launch, uses fused attention over a
+preallocated cache, and lets `torch.compile` fuse the norms and residuals.
+
+## What was slow, and the fixes
+
+VTune showed about 7,000 kernels per Inkling token, averaging under 7 microseconds each. The card was busy for almost
+the whole token, but mostly with tiny steps. After the first three fixes this fell to about 5,800 kernels.
+
+Each fix was compared with itself switched off in the same build:
+
+| Fix | Before | After | Off switch |
+|---|---|---|---|
+| Kernel for small f32 products | 22 tok/s | 25 tok/s | `GGML_SYCL_F32_DOT=0` |
+| Loop controllers combined | 25 tok/s | 28 tok/s | `GGML_SYCL_FUSE_LOOP_CONTROL=0` |
+| Layer mixing combined | 28 tok/s | 29 tok/s | `GGML_SYCL_FUSE_LAYER_MIX=0` |
+| Short convolutions combined | 29 tok/s | 32 tok/s | `GGML_SYCL_FUSE_SHORT_CONV=0` |
+
+**Small f32 products.** For products with few rows and long dot products, oneMKL used only 512-1,024 work-items and took
+about 27 microseconds each. The replacement gives every dot product its own work-group. It applies to any model with
+f32 products of this shape.
+
+**Loop controllers.** Each controller was a chain of about 12 kernels, run 96 times per token. It is now two kernels.
+
+**Layer mixing.** Attention over earlier layers' outputs, about six kernels each. It is now two. Single-token only.
+
+**Short convolutions.** 192 per token, each a chain of about six kernels that also stores state for the next token. Each
+is now one kernel. This is a port of the CUDA backend's version.
+
+Every combined kernel checks tensor shapes and memory overlap first, and falls back to the original steps if anything
+does not fit.
+
+### Repeatable results
+
+With default settings, the same prompt at temperature 0 gave slightly different probabilities on every run. The text
+usually stayed the same, but sometimes changed. The cause was oneDNN's matrix multiply, used while reading prompts.
+Calling `primitive_attr.set_deterministic(true)` fixes it.
+
+| Reading a prompt of 2,100-2,400 tokens | Default | Deterministic | oneDNN off |
+|---|---|---|---|
+| Ouro 2.6B, Q8_0 | 760 tok/s, varies | 759 tok/s, identical | 735 tok/s, identical |
+| Qwen3-8B, Q8_0 | 1,250 tok/s, varies | 1,219 tok/s, identical | 1,165 tok/s, identical |
+| Inkling 2 Mini, Q8_0 | 242-304 tok/s, varies | 286-290 tok/s, identical | not tested |
+
+Inkling 2 Mini was not tested with oneDNN off. With the deterministic mode, six runs across two fresh loads were
+identical; without it, all three runs differed.
+
+### Things that did not help
+
+- **SYCL graph replay** (`GGML_SYCL_ENABLE_GRAPH=1`): 20.8-20.9 tok/s against 21.5-21.9 without it. Replay makes launches
+  cheaper for the CPU, but the card still has to run every kernel.
+- **Driver and CPU thread settings:** no gain.
+- **Drafting with a smaller model or skipping loops:** not used, by choice. The aim is to run each model as its authors
+  designed it.
+
+## How changes are checked
+
+1. **Unit tests.** `test-backend-ops` compares the GPU with the CPU: 146 small-product cases, 10 loop-controller,
+   15 layer-mixing, 82 short-convolution (77 used the combined kernel, 5 fell back) and 459 general matrix cases, all
+   passing. The loop-controller, layer-mixing and most of the small-product cases are new; the convolution tests were
+   already in llama.cpp.
+2. **Long-reply check.** [long_reply_check.cpp](../server/tests/long_reply_check.cpp) feeds the same 600 tokens one at a
+   time with a change off, off again, and on, then compares the model's output at every step. Two runs of the same code
+   matched exactly. With the convolutions combined, the top word matched at 593 of 600 steps, and at 595 with the layer
+   mixing combined. The differences did not grow over time, which points to rounding rather than a bug in saved state.
+3. **Speed.** Same build, change off and on, two 150-token replies and one after a 1,466-token prompt.
+4. **Other models.** Qwen3 and Ouro are rerun on every new build.
+
+## Building the patched llama.cpp
+
+The patch is [ouro-llama.cpp.patch](../server/ouro-llama.cpp.patch). It contains Ouro support as well as the speed work.
+
+```bash
+git clone https://github.com/ggml-org/llama.cpp && cd llama.cpp
+git checkout aa16847d7c49c1094d076dc8e1cdd2413b485a98
+git apply /path/to/ouro-llama.cpp.patch
+source /opt/intel/oneapi/setvars.sh
+cmake -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=icx -DCMAKE_CXX_COMPILER=icpx \
+      -DGGML_SYCL=ON -DGGML_SYCL_TARGET=INTEL -DLLAMA_BUILD_TESTS=ON
+cmake --build build -j --target llama-server test-backend-ops
+ONEAPI_DEVICE_SELECTOR=level_zero:gpu build/bin/test-backend-ops test -b SYCL0 -o SHORT_CONV
+```
+
+The first reply on a new build can pause for several seconds, most likely while the GPU code compiles.
+
+## Profiling
+
+```bash
+/opt/intel/oneapi/vtune/latest/bin64/vtune -collect xpu-offload \
+    -knob enable-characterization-insights=false -r result -- <your program>
+/opt/intel/oneapi/vtune/latest/bin64/vtune -report hotspots -r result -group-by computing-task
+```
+
+This needs no root access. Look at the number of kernels and their average time: many kernels of a few microseconds
+mean the graph needs combining. Profile again after each round. Here the biggest item changed every time.
+
+## Problems to know about
+
+- **Leave memory free on the card.** A run with a very large batch setting over-allocated and hung in the driver for
+  several minutes. The server now keeps about 4 GB free (`--fit-target 4096`).
+- **Large files can fill system RAM.** Loading a 28 GB model repeatedly was followed by a kernel crash in Linux's page
+  reclaim code (`lru_gen_eviction`). The workaround is to drop the file from the page cache while loading and to turn off
+  MGLRU: `echo n | sudo tee /sys/kernel/mm/lru_gen/enabled`. This resets at every reboot. It has not crashed since, but
+  the cause is not proven.
+- **Direct I/O does not work** for loading to this card. `--load-mode dio` falls back to normal reads.
+- **One unexplained PCIe crash.** The machine rebooted once during testing with a fatal PCIe error, and one model weight
+  had reached the card damaged earlier that evening. The PyTorch engine now verifies its weights after upload.
+- **CPU clock drops.** The CPU sometimes fell from 3.7 GHz to 800 MHz under load, which slows the PyTorch engine 2-4x.
+  Cause unknown.
+
+## Why new models start slow on Intel
+
+llama.cpp's AMD backend is built from the CUDA source, so it inherits most CUDA optimizations. The SYCL backend is
+separate, and each optimization has to be ported. The plan for closing that gap:
+
+1. Port the combined kernels that `ggml-cuda` has and `ggml-sycl` lacks, starting with those that help the most models.
+   See [the list](cuda-shortcuts-missing-on-intel.md).
+2. Combine chains of small element-wise steps automatically, so new models benefit without hand-written kernels.
+3. Compile GPU code and test safe settings the first time a model is loaded.
+4. Offer the general fixes to llama.cpp: the small-product kernel and deterministic oneDNN first, since they are not
+   tied to one model.
+
+## Before sharing this
+
+- [ ] Have someone else reproduce the results on another Max card.
+- [ ] Split the patch into Ouro support, general fixes and Inkling kernels.
+- [ ] Rename the patch, which now covers much more than Ouro.
+- [ ] Add a license for the parts of this project outside llama.cpp.
+
+## Credits
+
+The short-convolution kernel is ported from llama.cpp's CUDA backend (MIT License, the ggml authors). Much of the
+diagnosis was done with an AI coding assistant, Claude Code, on the project owner's hardware.

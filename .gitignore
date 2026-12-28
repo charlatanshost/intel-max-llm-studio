@@ -1,0 +1,12 @@
+# Only listed paths are tracked: models, environments, keys and logs must never be committed.
+/*
+!/.gitignore
+!/README.md
+!/requirements.txt
+!/deploy/
+!/docs/
+!/server/
+*.bak*
+*.log
+__pycache__/
+.webui_secret_key

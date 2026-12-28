@@ -1,0 +1,1140 @@
+"""
+OpenAI-compatible server running local models on the Intel Data Center GPU Max 1100.
+
+Why PyTorch rather than OpenVINO: OpenVINO's GPU plugin does not support Ponte
+Vecchio (Max series). On this box it silently enumerated the NVIDIA card instead
+and ran there through generic OpenCL at ~4 tok/s. PyTorch's native XPU backend
+does target the Max 1100, so everything here runs on the intended GPU.
+
+Two XPU-specific requirements, learned from the MythOuro project:
+  * attn_implementation="eager" — Intel's SDPA kernel segfaults inside HF models
+  * pad_token_id backfill      — some configs (e.g. OuroConfig) omit it
+
+Three ways to run a model, all on the Max 1100:
+  * gguf_engine.py  compressed GGUF models, through llama.cpp
+  * max_engine.py   full-size Ouro and Qwen3, in PyTorch with far fewer launches
+  * transformers    everything else
+
+One model is resident at a time. Loading warms the kernels up front, because the
+first generation after a load is otherwise ~20x slower while XPU JITs them.
+"""
+
+import atexit
+import json
+import os
+import re
+import shutil
+import threading
+import time
+import uuid
+from collections import deque
+from pathlib import Path
+
+import torch
+import uvicorn
+from fastapi import FastAPI, HTTPException
+from fastapi.responses import HTMLResponse, StreamingResponse
+from starlette.concurrency import iterate_in_threadpool
+from pydantic import BaseModel
+
+import gguf_engine
+import max_card
+import max_engine
+from transformers import (
+    AutoConfig,
+    AutoModelForCausalLM,
+    AutoTokenizer,
+    StoppingCriteria,
+    StoppingCriteriaList,
+    TextIteratorStreamer,
+)
+
+DEVICE = "xpu"
+ENGINES = (gguf_engine.Engine, max_engine.MaxEngine)     # same interface
+
+
+def _models_dir() -> Path:
+    """
+    Where installed models live.
+
+    MODELS_DIR wins when set; otherwise take the first path that exists, so the
+    server works both before and after the move to the shared /srv location.
+    """
+    env = os.environ.get("MODELS_DIR")
+    if env:
+        return Path(env)
+    for p in (Path("/srv/local-llm/models"),
+              Path.home() / "models-pytorch"):
+        if p.is_dir():
+            return p
+    return Path("/srv/local-llm/models")
+
+
+MODELS_DIR = _models_dir()
+
+# Offered in the installer. Sizes are approximate download sizes.
+SUGGESTED = [
+    {"repo": "Qwen/Qwen3-8B",              "size": "16 GB", "note": "General purpose, thinking model"},
+    {"repo": "Qwen/Qwen3-14B",             "size": "28 GB", "note": "Stronger reasoning, slower"},
+    {"repo": "Qwen/Qwen3-4B",              "size": "8 GB",  "note": "Fast, lighter quality"},
+    {"repo": "Qwen/Qwen2.5-Coder-7B-Instruct", "size": "15 GB", "note": "Coding focused"},
+    {"repo": "ByteDance/Ouro-2.6B-Thinking",   "size": "5 GB",  "note": "Looped recurrent-depth LM"},
+    {"repo": "microsoft/Phi-4-mini-instruct",  "size": "8 GB",  "note": "Small and capable"},
+]
+
+app = FastAPI()
+
+_loaded: dict[str, tuple] = {}      # name -> (tokenizer, model)
+_load_lock = threading.Lock()
+_gen_lock = threading.Lock()
+_recent = deque(maxlen=20)          # recent generation metrics
+_downloads: dict[str, dict] = {}    # repo -> progress record
+_started_at = time.time()
+_loading: dict = {}                 # {name, phase, started} while a load runs
+_events = deque(maxlen=300)         # activity log for the Developer tab
+
+# A directory holding this file is a download that has not finished.
+INCOMPLETE = ".incomplete"
+REPO_RE = re.compile(r"[A-Za-z0-9][\w.-]*/[A-Za-z0-9][\w.-]*")
+
+
+def log(kind: str, text: str) -> None:
+    """Record an event for the Developer tab. Never pass prompt or reply text:
+    the endpoint that serves these has no authentication."""
+    _events.append({"at": time.time(), "kind": kind, "text": text})
+    print(f"[{kind}] {text}", flush=True)
+
+# Applied when a chat request leaves them unset.
+DEFAULTS = {"temperature": 0.7, "top_p": 0.9, "max_tokens": 1024}
+
+
+def discover() -> dict[str, Path]:
+    """Every directory under MODELS_DIR holding a config.json is a model, and so
+    is every .gguf file in the GGUF directory."""
+    found = gguf_engine.discover()
+    if MODELS_DIR.is_dir():
+        for d in sorted(MODELS_DIR.iterdir()):
+            if d.is_dir() and (d / "config.json").exists() \
+                    and not (d / INCOMPLETE).exists():
+                found[d.name.lower()] = d
+    return found
+
+
+def describe(path: Path) -> dict:
+    """Facts about an installed model, read from its own config files."""
+    if path.suffix == ".gguf":
+        return {**gguf_engine.describe(path), "engine": "llama.cpp"}
+
+    def read(name):
+        try:
+            return json.loads((path / name).read_text())
+        except (OSError, ValueError):
+            return {}
+
+    cfg, tok = read("config.json"), read("tokenizer_config.json")
+    text = cfg.get("text_config") or cfg
+    template = tok.get("chat_template") or ""
+    if not isinstance(template, str):
+        template = json.dumps(template)
+    jinja = path / "chat_template.jinja"
+    if jinja.exists():
+        template += jinja.read_text(errors="ignore")
+    context, tuned = text.get("max_position_embeddings"), max_engine.supports(path)
+    if tuned:
+        context = min(context, max_engine.MAX_CONTEXT[cfg["model_type"]])
+    return {
+        "arch": cfg.get("model_type"),
+        "context": context,
+        "layers": text.get("num_hidden_layers"),
+        "engine": "max" if tuned else "pytorch",
+        "custom_code": bool(cfg.get("auto_map")),
+        "can_toggle_thinking": "enable_thinking" in template,
+    }
+
+
+def dir_size(path: Path) -> int:
+    if path.is_file():
+        return path.stat().st_size
+    total = 0
+    for root, _dirs, files in os.walk(path):
+        for f in files:
+            try:
+                total += os.path.getsize(os.path.join(root, f))
+            except OSError:
+                pass
+    return total
+
+
+# uvicorn re-raises SIGTERM once it has shut down, which skips atexit; the
+# shutdown event covers that case and atexit covers the rest.
+@app.on_event("shutdown")
+@atexit.register
+def _stop_engines() -> None:
+    for entry in list(_loaded.values()):
+        if isinstance(entry, ENGINES):
+            entry.close()
+
+
+_mem_cache = {"at": 0.0, "used": 0}
+
+
+def _engine_memory() -> tuple[int, int]:
+    """(used, total) bytes on the card while llama-server runs. It is another
+    process, so torch's own counters do not see it."""
+    if time.time() - _mem_cache["at"] > 5:
+        _mem_cache.update(at=time.time(),
+                          used=int((_xpu_smi()["mem_used_mb"] or 0) * 1048576))
+    return _mem_cache["used"], torch.xpu.get_device_properties(0).total_memory
+
+
+def _unload_locked(name: str) -> None:
+    if name in _loaded:
+        entry = _loaded.pop(name)
+        if isinstance(entry, ENGINES):
+            entry.close()
+        del entry
+        torch.xpu.empty_cache()
+        log("model", f"unloaded {name}")
+
+
+def get_model(name: str):
+    """Load `name`, keeping exactly one model resident (switching evicts)."""
+    def current():
+        entry = _loaded.get(name)
+        # A llama-server that died is started again rather than reused.
+        if isinstance(entry, gguf_engine.Engine) and not entry.alive():
+            return None
+        return entry
+
+    if (entry := current()) is not None:
+        return entry
+
+    with _load_lock:
+        if (entry := current()) is not None:
+            return entry
+
+        models = discover()
+        if name not in models:
+            raise HTTPException(status_code=404, detail=f"unknown model {name!r}")
+        path = str(models[name])
+        t_load = time.time()
+        _loading.update(name=name, phase="weights", started=t_load)
+        try:
+            _loaded[name] = _load(name, path)
+        except Exception as exc:
+            torch.xpu.empty_cache()
+            log("error", f"loading {name} failed: {exc}")
+            raise HTTPException(status_code=500,
+                                detail=f"could not load {name}: {exc}") from exc
+        finally:
+            _loading.clear()
+        log("model", f"loaded {name} in {time.time() - t_load:.0f}s")
+        return _loaded[name]
+
+
+def _load(name: str, path: str):
+    """Read, place and warm one model. Caller holds _load_lock."""
+    for other in list(_loaded):
+        _unload_locked(other)
+
+    if path.endswith(".gguf"):
+        return gguf_engine.Engine(Path(path), Path(__file__).parent / "llama-server.log")
+
+    if max_engine.supports(Path(path)):
+        return max_engine.MaxEngine(Path(path))
+
+    cfg = AutoConfig.from_pretrained(path, trust_remote_code=True)
+    if getattr(cfg, "pad_token_id", None) is None:
+        eos = getattr(cfg, "eos_token_id", None)
+        if isinstance(eos, (list, tuple)):
+            eos = eos[0] if eos else None
+        cfg.pad_token_id = eos if eos is not None else 0
+
+    tok = AutoTokenizer.from_pretrained(path, trust_remote_code=True)
+    model = AutoModelForCausalLM.from_pretrained(
+        path,
+        config=cfg,
+        dtype=torch.bfloat16,
+        trust_remote_code=True,
+        attn_implementation="eager",
+    ).to(DEVICE).eval()
+
+    # Warm the kernels through the same chat-template + sampling path real
+    # requests use, so the JIT cost lands here and not on the first prompt.
+    _loading["phase"] = "warmup"
+    try:
+        t0 = time.time()
+        text = tok.apply_chat_template(
+            [{"role": "user", "content": "Write one short sentence about the sea."}],
+            tokenize=False, add_generation_prompt=True,
+        )
+        warm = tok(text, return_tensors="pt").to(DEVICE)
+        with torch.no_grad():
+            for _ in range(2):
+                model.generate(
+                    **warm, max_new_tokens=48,
+                    do_sample=True, temperature=0.7, top_p=0.9,
+                    pad_token_id=model.config.pad_token_id,
+                )
+        torch.xpu.synchronize()
+        print(f"[xpu] warmed {name} in {time.time() - t0:.0f}s", flush=True)
+    except Exception as exc:                                 # noqa: BLE001
+        print(f"[xpu] warmup skipped for {name}: {exc}", flush=True)
+
+    return tok, model
+
+
+class Message(BaseModel):
+    role: str
+    content: str = ""
+
+
+class ChatRequest(BaseModel):
+    model: str
+    messages: list[Message]
+    # None means "use the configured default" rather than a hardcoded value.
+    max_tokens: int | None = None
+    temperature: float | None = None
+    top_p: float | None = None
+    stream: bool = False
+    top_k: int | None = None
+    repetition_penalty: float | None = None
+    seed: int | None = None
+    # Only templates that know the switch (Qwen3 and similar) react to it.
+    enable_thinking: bool | None = None
+
+
+@app.get("/v1/models")
+def list_models():
+    return {
+        "object": "list",
+        "data": [
+            {"id": n, "object": "model", "created": int(time.time()),
+             "owned_by": "intel-max-1100"}
+            for n in discover()
+        ],
+    }
+
+
+@app.get("/health")
+def health():
+    return {"status": True, "loaded": sorted(_loaded), "available": sorted(discover())}
+
+
+@app.get("/stats")
+def stats():
+    """Everything the manager page displays: GPU, models, throughput."""
+    models = discover()
+    try:
+        props = torch.xpu.get_device_properties(0)
+        total = props.total_memory
+        device_name = props.name
+    except Exception:                                            # noqa: BLE001
+        total, device_name = 0, "unknown"
+
+    try:
+        allocated = torch.xpu.memory_allocated(0)
+        reserved = torch.xpu.memory_reserved(0)
+    except Exception:                                            # noqa: BLE001
+        allocated = reserved = 0
+
+    engine = next((e for e in list(_loaded.values())
+                   if isinstance(e, gguf_engine.Engine)), None)
+    if engine:
+        allocated, total = _engine_memory()
+        reserved = allocated
+
+    rates = [r["tok_s"] for r in _recent if r.get("tok_s")]
+    return {
+        "device": device_name,
+        "memory": {
+            "allocated": allocated,
+            "reserved": reserved,
+            "total": total,
+            "percent": round(100 * reserved / total, 1) if total else 0,
+        },
+        "loaded": sorted(_loaded),
+        "loading": ({"name": _loading.get("name"), "phase": _loading.get("phase"),
+                     "elapsed": round(time.time() - _loading.get("started", time.time()), 1)}
+                    if _loading else None),
+        "uptime_seconds": int(time.time() - _started_at),
+        "throughput": {
+            "last": _recent[-1] if _recent else None,
+            "average": round(sum(rates) / len(rates), 1) if rates else None,
+            "best": round(max(rates), 1) if rates else None,
+            "samples": len(rates),
+        },
+        "recent": list(_recent),
+        "models": [
+            {
+                "name": n,
+                "size": dir_size(p),
+                "loaded": n in _loaded,
+                "path": str(p),
+                **describe(p),
+                # A loaded GGUF reports the context that actually fitted.
+                **({"context": e.context, "device": gguf_engine.LABEL}
+                   if isinstance(e := _loaded.get(n), gguf_engine.Engine) else {}),
+            }
+            for n, p in models.items()
+        ],
+        "disk_free": shutil.disk_usage(MODELS_DIR).free if MODELS_DIR.exists() else 0,
+    }
+
+
+def _run(cmd: list[str], timeout: int = 5) -> str:
+    import subprocess
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True,
+                              timeout=timeout).stdout
+    except Exception:                                            # noqa: BLE001
+        return ""
+
+
+def _xpu_smi() -> dict:
+    """Power/frequency/memory from xpu-smi. Utilisation and temperature read
+    N/A on this card under the stock driver, so they are reported as None."""
+    out = _run(["xpu-smi", "stats", "-d", "0"])
+    fields = {}
+    for line in out.splitlines():
+        parts = [p.strip() for p in line.split("|") if p.strip()]
+        if len(parts) == 2:
+            fields[parts[0]] = parts[1]
+
+    def num(key):
+        v = fields.get(key, "N/A")
+        try:
+            return float(v)
+        except ValueError:
+            return None
+
+    return {
+        "power_w": num("GPU Power (W)"),
+        "freq_mhz": num("GPU Frequency (MHz)"),
+        "temp_c": num("GPU Core Temperature (C)"),
+        "util_percent": num("GPU Utilization (%)"),
+        "mem_used_mb": num("GPU Memory Used (MiB)"),
+        "mem_util_percent": num("GPU Memory Util (%)"),
+    }
+
+
+_temp_cache = {"at": 0.0, "core": None, "mem": None}
+
+
+def _xpu_temps() -> dict:
+    """
+    Core and memory temperature for the Max 1100.
+
+    xpu-smi only reports these as root — as a normal user both read N/A, which
+    is why `stats` and an unprivileged `dump` look like the card has no sensor.
+    A pinned NOPASSWD sudoers rule (see deploy/README.md)
+    allows exactly this one read-only argument vector and nothing else.
+
+    Cached briefly: each call spawns xpu-smi, and the page polls every 3s.
+    """
+    now = time.time()
+    if now - _temp_cache["at"] < 4:
+        return {"core": _temp_cache["core"], "mem": _temp_cache["mem"]}
+
+    out = _run(["sudo", "-n", "/usr/bin/xpu-smi", "dump",
+                "-d", "0", "-m", "3,4", "-n", "1"], timeout=8)
+
+    core = mem = None
+    for line in out.strip().splitlines():
+        if "Timestamp" in line or not line.strip():
+            continue
+        parts = [p.strip() for p in line.split(",")]
+        if len(parts) >= 4:
+            def n(v):
+                try:
+                    return round(float(v), 1)
+                except ValueError:
+                    return None
+            core, mem = n(parts[2]), n(parts[3])
+
+    _temp_cache.update(at=now, core=core, mem=mem)
+    return {"core": core, "mem": mem}
+
+
+def _nvidia_smi() -> list[dict]:
+    out = _run([
+        "nvidia-smi",
+        "--query-gpu=name,memory.used,memory.total,utilization.gpu,temperature.gpu,power.draw",
+        "--format=csv,noheader,nounits",
+    ])
+    gpus = []
+    for line in out.strip().splitlines():
+        f = [x.strip() for x in line.split(",")]
+        if len(f) < 6:
+            continue
+
+        def n(v):
+            try:
+                return float(v)
+            except ValueError:
+                return None
+
+        gpus.append({
+            "vendor": "NVIDIA", "name": f[0],
+            "mem_used_mb": n(f[1]), "mem_total_mb": n(f[2]),
+            "util_percent": n(f[3]), "temp_c": n(f[4]), "power_w": n(f[5]),
+        })
+    return gpus
+
+
+def _hwmon_temps() -> dict:
+    """
+    Temperatures from sysfs hwmon.
+
+    Note on the Max 1100: the i915 hwmon nodes on this card expose energy and
+    power but *no* temp*_input at all, and xpu-smi reports N/A for both core and
+    memory temperature (its `health` output omits the temperature sections
+    entirely). So there is no GPU temperature to read here — only the CPU
+    package/cores (coretemp), the NVMe drives, and wifi.
+    """
+    out = {"cpu_package": None, "cpu_max_core": None, "nvme": None, "gpu": None}
+    cores = []
+    for name_file in Path("/sys/class/hwmon").glob("hwmon*/name"):
+        try:
+            kind = name_file.read_text().strip()
+            d = name_file.parent
+        except OSError:
+            continue
+
+        for t in sorted(d.glob("temp*_input")):
+            try:
+                val = int(t.read_text().strip()) / 1000.0
+            except (OSError, ValueError):
+                continue
+            label_file = Path(str(t).replace("_input", "_label"))
+            label = label_file.read_text().strip() if label_file.exists() else ""
+
+            if kind == "coretemp":
+                if label.startswith("Package"):
+                    out["cpu_package"] = round(val, 1)
+                elif label.startswith("Core"):
+                    cores.append(val)
+            elif kind == "nvme" and label == "Composite" and out["nvme"] is None:
+                out["nvme"] = round(val, 1)
+            elif kind.startswith(("i915", "xe")):
+                out["gpu"] = round(val, 1)
+
+    if cores:
+        out["cpu_max_core"] = round(max(cores), 1)
+    return out
+
+
+def _cpu() -> dict:
+    model, cores = "unknown", os.cpu_count() or 0
+    try:
+        for line in Path("/proc/cpuinfo").read_text().splitlines():
+            if line.startswith("model name"):
+                model = line.split(":", 1)[1].strip()
+                break
+    except Exception:                                            # noqa: BLE001
+        pass
+
+    def sample():
+        parts = Path("/proc/stat").read_text().split("\n")[0].split()[1:]
+        vals = [float(x) for x in parts[:8]]
+        return sum(vals), vals[3]        # total, idle
+
+    usage = None
+    try:
+        t1, i1 = sample()
+        time.sleep(0.12)
+        t2, i2 = sample()
+        dt, di = t2 - t1, i2 - i1
+        if dt > 0:
+            usage = round(100 * (1 - di / dt), 1)
+    except Exception:                                            # noqa: BLE001
+        pass
+
+    mem = {}
+    try:
+        for line in Path("/proc/meminfo").read_text().splitlines():
+            k, v = line.split(":", 1)
+            mem[k] = int(v.strip().split()[0]) * 1024
+    except Exception:                                            # noqa: BLE001
+        pass
+
+    total = mem.get("MemTotal", 0)
+    avail = mem.get("MemAvailable", 0)
+    try:
+        load = os.getloadavg()
+    except OSError:
+        load = (0, 0, 0)
+
+    temps = _hwmon_temps()
+    return {
+        "model": model, "cores": cores, "usage_percent": usage,
+        "load": [round(x, 2) for x in load],
+        "ram_used": total - avail, "ram_total": total,
+        "ram_percent": round(100 * (total - avail) / total, 1) if total else 0,
+        "temp_package": temps["cpu_package"],
+        "temp_max_core": temps["cpu_max_core"],
+        "temp_nvme": temps["nvme"],
+    }
+
+
+@app.get("/card")
+def card():
+    """Live readings from the Max. Cheap enough to poll every few seconds."""
+    return {**(max_card.read(_xpu_temps) or {}), "cpu": _cpu()}
+
+
+@app.get("/system")
+def system():
+    """Hardware inventory and runtime configuration."""
+    gpus = []
+
+    # The Intel card — the one this server actually runs on.
+    smi = _xpu_smi()
+    hw = _hwmon_temps()
+    xt = _xpu_temps()
+    try:
+        props = torch.xpu.get_device_properties(0)
+        name, total = props.name, props.total_memory
+    except Exception:                                            # noqa: BLE001
+        name, total = "Intel GPU", 0
+    gpus.append({
+        "vendor": "Intel", "name": name,
+        "mem_used_mb": smi["mem_used_mb"],
+        "mem_total_mb": round(total / 1048576) if total else None,
+        "util_percent": smi["util_percent"],
+        "temp_c": xt["core"] if xt["core"] is not None else (smi["temp_c"] or hw["gpu"]),
+        "mem_temp_c": xt["mem"],
+        "power_w": smi["power_w"], "freq_mhz": smi["freq_mhz"],
+        "in_use": True,
+        "note": "Serving models via PyTorch XPU",
+        "temp_note": None if (xt["core"] is not None) else
+                     "Temperature needs root: run "
+                     "local-llm-systemwide/enable-gpu-temps.sh to allow the "
+                     "one read-only xpu-smi call that reports it.",
+    })
+
+    # Any NVIDIA cards are visible but unusable: this is a torch+xpu build with
+    # no CUDA runtime, and OpenVINO's GPU plugin does not support Ponte Vecchio,
+    # which is why we are on PyTorch XPU in the first place.
+    for g in _nvidia_smi():
+        g["in_use"] = False
+        g["note"] = ("Detected but not used — this PyTorch build is XPU-only "
+                     "(torch.cuda unavailable)")
+        gpus.append(g)
+
+    try:
+        import transformers
+        tv = transformers.__version__
+    except Exception:                                            # noqa: BLE001
+        tv = "unknown"
+
+    return {
+        "gpus": gpus,
+        "cpu": _cpu(),
+        "runtime": {
+            "device": DEVICE,
+            "dtype": "bfloat16",
+            "attn_implementation": "eager",
+            "residency": "one model at a time",
+            "preload": os.environ.get("PRELOAD", "") or "none",
+            "torch": torch.__version__,
+            "transformers": tv,
+            "cuda_available": torch.cuda.is_available(),
+            "xpu_available": torch.xpu.is_available(),
+            "models_dir": str(MODELS_DIR),
+        },
+        "defaults": DEFAULTS,
+    }
+
+
+@app.post("/admin/defaults")
+def set_defaults(temperature: float | None = None, top_p: float | None = None,
+                 max_tokens: int | None = None):
+    """Values applied when a chat request does not specify its own."""
+    if temperature is not None:
+        DEFAULTS["temperature"] = max(0.0, min(2.0, temperature))
+    if top_p is not None:
+        DEFAULTS["top_p"] = max(0.01, min(1.0, top_p))
+    if max_tokens is not None:
+        DEFAULTS["max_tokens"] = max(16, min(32768, max_tokens))
+    return {"ok": True, "defaults": DEFAULTS}
+
+
+@app.post("/admin/load")
+def admin_load(name: str):
+    if name not in discover():
+        return {"ok": False, "error": f"unknown model {name!r}"}
+    t0 = time.time()
+    already = name in _loaded
+    try:
+        get_model(name)
+    except HTTPException as exc:
+        return {"ok": False, "error": exc.detail}
+    return {"ok": True, "model": name, "already_loaded": already,
+            "load_seconds": round(time.time() - t0, 1), "loaded": sorted(_loaded)}
+
+
+@app.post("/admin/unload")
+def admin_unload(name: str):
+    if name not in _loaded:
+        return {"ok": False, "error": f"{name!r} is not loaded"}
+    with _gen_lock, _load_lock:
+        _unload_locked(name)
+    return {"ok": True, "model": name, "loaded": sorted(_loaded)}
+
+
+@app.get("/admin/catalog")
+def catalog():
+    installed = set(discover())
+    return {
+        "suggested": [
+            {**s, "installed": s["repo"].split("/")[-1].lower() in installed}
+            for s in SUGGESTED
+        ],
+    }
+
+
+@app.get("/admin/events")
+def events():
+    return {"events": list(_events)}
+
+
+@app.get("/admin/search")
+def search(q: str = "", limit: int = 30):
+    """Search Hugging Face, judging each result against what this server can run:
+    unquantised safetensors, an architecture this transformers knows, and a
+    bfloat16 footprint that fits the card."""
+    from huggingface_hub import HfApi
+    from transformers.models.auto.configuration_auto import CONFIG_MAPPING_NAMES
+
+    try:
+        found = list(HfApi().list_models(
+            search=q.strip() or None, pipeline_tag="text-generation",
+            sort="downloads", direction=-1, limit=max(1, min(60, limit)),
+            expand=["downloads", "likes", "tags", "gated", "safetensors",
+                    "config", "lastModified"],
+        ))
+    except Exception as exc:                                     # noqa: BLE001
+        return {"ok": False, "error": f"Hugging Face search failed: {str(exc)[:200]}"}
+
+    try:
+        vram = torch.xpu.get_device_properties(0).total_memory
+    except Exception:                                            # noqa: BLE001
+        vram = 0
+    disk = shutil.disk_usage(MODELS_DIR).free if MODELS_DIR.exists() else 0
+    installed = set(discover())
+    width = {"F64": 8, "I64": 8, "F32": 4, "I32": 4, "U32": 4, "F16": 2, "BF16": 2}
+
+    results = []
+    for m in found:
+        tags, cfg = set(m.tags or []), m.config or {}
+        st = m.safetensors
+        counts = (st.parameters if st else None) or {}
+        # Some repos publish a wrong total, so trust whichever is larger.
+        params = max((st.total if st else 0) or 0, sum(counts.values()))
+        size = int(sum(n * width.get(k, 1) for k, n in counts.items()))
+        arch, custom = cfg.get("model_type"), "custom_code" in tags
+        problem = None
+        if not counts:
+            problem = f"No safetensors weights. To use a GGUF model, copy its file into {gguf_engine.GGUF_DIR}"
+        elif cfg.get("quantization_config") or "mlx" in tags:
+            problem = "Quantised build; this server needs the original weights"
+        elif arch and arch not in CONFIG_MAPPING_NAMES and not custom:
+            problem = f"Architecture {arch} is not supported by the installed transformers"
+        elif vram and params * 2 * 1.1 > vram:
+            problem = "Too large for this GPU"
+        elif size > disk:
+            problem = "Not enough free disk space"
+        results.append({
+            "repo": m.id, "downloads": m.downloads, "likes": m.likes,
+            "params": params, "size": size, "arch": arch,
+            "gated": bool(m.gated), "custom_code": custom, "problem": problem,
+            "installed": m.id.split("/")[-1].lower() in installed,
+        })
+    return {"ok": True, "results": results}
+
+
+def _download_worker(repo: str, dest: Path) -> None:
+    rec = _downloads[repo]
+    try:
+        from huggingface_hub import HfApi, snapshot_download
+        from huggingface_hub.utils import filter_repo_objects
+
+        # Ask for the repo first. snapshot_download returns quietly when the
+        # lookup fails but the target directory exists, which would report a
+        # mistyped repo as installed. Sizes also give the page real progress.
+        ignore = ["*.gguf", "*.onnx", "original/*", "*.pth"]
+        info = HfApi().model_info(repo, files_metadata=True)
+        names = set(filter_repo_objects([f.rfilename for f in info.siblings],
+                                        ignore_patterns=ignore))
+        rec["total"] = sum(f.size or 0 for f in info.siblings if f.rfilename in names)
+
+        rec["status"] = "downloading"
+        snapshot_download(
+            repo_id=repo,
+            local_dir=str(dest),
+            ignore_patterns=ignore,
+        )
+        if not (dest / "config.json").exists():
+            raise RuntimeError("this repo has no config.json, so it cannot be loaded here")
+        (dest / INCOMPLETE).unlink(missing_ok=True)
+        rec["status"] = "done"
+        log("download", f"{repo} installed")
+        rec["downloaded"] = dir_size(dest)
+    except Exception as exc:                                     # noqa: BLE001
+        rec["status"] = "error"
+        rec["error"] = str(exc)[:300]
+        log("error", f"download of {repo} failed: {rec['error']}")
+        # Leave a half-written directory out of the model list.
+        if dest.exists() and not (dest / "config.json").exists():
+            shutil.rmtree(dest, ignore_errors=True)
+
+
+@app.post("/admin/install")
+def admin_install(repo: str):
+    """Download a Hugging Face model into the models directory."""
+    # Strict on purpose: the last segment becomes a directory name, and a failed
+    # download removes that directory. "Qwen/" would name MODELS_DIR itself.
+    if not REPO_RE.fullmatch(repo):
+        return {"ok": False, "error": "expected a repo id like Qwen/Qwen3-8B"}
+    active = [r for r, d in _downloads.items() if d["status"] in ("starting", "downloading")]
+    if active:
+        return {"ok": False, "error": f"already downloading {active[0]}"}
+
+    dest = MODELS_DIR / repo.split("/")[-1]
+    if dest.exists() and not (dest / INCOMPLETE).exists():
+        return {"ok": False, "error": f"{dest.name} is already installed"}
+
+    dest.mkdir(parents=True, exist_ok=True)
+    (dest / INCOMPLETE).touch()
+    log("download", f"starting {repo}")
+    _downloads.pop(repo, None)      # keep the newest attempt last
+    _downloads[repo] = {"repo": repo, "status": "starting", "total": 0,
+                        "downloaded": 0, "dest": str(dest), "started": time.time()}
+    threading.Thread(target=_download_worker, args=(repo, dest), daemon=True).start()
+    return {"ok": True, "repo": repo}
+
+
+@app.get("/admin/downloads")
+def admin_downloads():
+    out = []
+    for repo, rec in _downloads.items():
+        d = dict(rec)
+        if rec["status"] == "downloading":
+            p = Path(rec["dest"])
+            d["downloaded"] = dir_size(p) if p.exists() else 0
+        if d.get("total"):
+            d["percent"] = round(100 * d["downloaded"] / d["total"], 1)
+        out.append(d)
+    return {"downloads": out}
+
+
+@app.post("/admin/delete")
+def admin_delete(name: str):
+    """Remove an installed model from disk."""
+    models = discover()
+    if name not in models:
+        return {"ok": False, "error": f"unknown model {name!r}"}
+    if name in _loaded:
+        return {"ok": False, "error": "unload it before deleting"}
+    if models[name].is_file():
+        models[name].unlink()
+    else:
+        shutil.rmtree(models[name], ignore_errors=True)
+    log("model", f"deleted {name} from disk")
+    return {"ok": True, "deleted": name}
+
+
+def _prepare(req: ChatRequest, tok, model):
+    msgs = [{"role": m.role, "content": m.content} for m in req.messages]
+    extra = {} if req.enable_thinking is None else {"enable_thinking": req.enable_thinking}
+    text = tok.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True, **extra)
+    inputs = tok(text, return_tensors="pt").to(DEVICE)
+    temp = req.temperature if req.temperature is not None else DEFAULTS["temperature"]
+    top_p = req.top_p if req.top_p is not None else DEFAULTS["top_p"]
+    max_new = req.max_tokens if req.max_tokens is not None else DEFAULTS["max_tokens"]
+
+    kwargs = dict(
+        **inputs,
+        max_new_tokens=max_new,
+        pad_token_id=model.config.pad_token_id,
+    )
+    # temperature 0 means greedy; HF errors on do_sample=True with temperature=0
+    if temp and temp > 0:
+        kwargs.update(do_sample=True, temperature=temp, top_p=top_p)
+        if req.top_k is not None:
+            kwargs["top_k"] = max(0, req.top_k)
+    else:
+        kwargs.update(do_sample=False)
+    if req.repetition_penalty is not None and req.repetition_penalty > 0:
+        kwargs["repetition_penalty"] = req.repetition_penalty
+    if req.seed is not None:
+        torch.manual_seed(req.seed)
+    return inputs, kwargs
+
+
+class _Monitor(StoppingCriteria):
+    """Counts real tokens, and ends generation once the client has gone."""
+
+    def __init__(self, prompt_len: int):
+        self.prompt_len = prompt_len
+        self.tokens = 0
+        self.stop = threading.Event()
+
+    def __call__(self, input_ids, scores, **_):
+        self.tokens = int(input_ids.shape[1]) - self.prompt_len
+        return torch.full((input_ids.shape[0],), self.stop.is_set(),
+                          dtype=torch.bool, device=input_ids.device)
+
+
+def _record(name: str, tokens: int, seconds: float, ttft: float | None = None) -> None:
+    _recent.append({
+        "model": name,
+        "tokens": tokens,
+        "seconds": round(seconds, 2),
+        "tok_s": round(tokens / seconds, 2) if seconds > 0 else None,
+        "ttft": round(ttft, 2) if ttft else None,
+        "at": int(time.time()),
+    })
+
+
+def _engine_body(req: ChatRequest) -> dict:
+    def pick(name):
+        v = getattr(req, name)
+        return DEFAULTS[name] if v is None else v
+
+    body = {"messages": [{"role": m.role, "content": m.content} for m in req.messages],
+            **{k: pick(k) for k in ("temperature", "top_p", "max_tokens")}}
+    if req.top_k is not None:
+        body["top_k"] = max(0, req.top_k)
+    if req.repetition_penalty is not None and req.repetition_penalty > 0:
+        body["repeat_penalty"] = req.repetition_penalty
+    if req.seed is not None:
+        body["seed"] = req.seed
+    if req.enable_thinking is not None:
+        body["chat_template_kwargs"] = {"enable_thinking": req.enable_thinking}
+    return body
+
+
+def _engine_finish(name: str, done: dict, seconds: float) -> tuple[dict, dict]:
+    """Record a finished engine reply; return (usage, stats) for the client."""
+    usage, t = done["usage"], done["timings"]
+    n = usage.get("completion_tokens", 0)
+    ttft = (t.get("prompt_ms") or 0) / 1000
+    _record(name, n, seconds, ttft)
+    log("chat", f"{name}: {usage.get('prompt_tokens', 0)} prompt + {n} generated "
+                f"tokens in {seconds:.1f}s")
+    return ({k: usage.get(k, 0) for k in
+             ("prompt_tokens", "completion_tokens", "total_tokens")},
+            {"tokens_per_second": round(n / seconds, 2) if seconds else None,
+             "time_to_first_token": round(ttft, 3),
+             "generation_time": round(seconds, 2)})
+
+
+@app.post("/v1/chat/completions")
+def chat(req: ChatRequest):
+    # Reject unknown model ids rather than silently substituting one. Only one
+    # model is resident at a time, so a stray request (Open WebUI fires
+    # background title/tag generations) must not evict the loaded model.
+    if req.model not in discover():
+        raise HTTPException(
+            status_code=404,
+            detail=f"unknown model {req.model!r}; available: {sorted(discover())}",
+        )
+
+    name = req.model
+    entry = get_model(name)
+    cid = f"xpu-{uuid.uuid4().hex[:20]}"
+    created = int(time.time())
+
+    engine = entry if isinstance(entry, ENGINES) else None
+    tok, model = (None, None) if engine else entry
+
+    if engine and not req.stream:
+        parts, done = [], {}
+        with _gen_lock:
+            t0 = time.time()
+            try:
+                for kind, item in engine.chat(_engine_body(req)):
+                    if kind == "text":
+                        parts.append(item)
+                    else:
+                        done = item
+            except Exception as exc:                             # noqa: BLE001
+                log("error", f"{name}: {exc}")
+                raise HTTPException(status_code=500, detail=str(exc)) from exc
+            dt = time.time() - t0
+        usage, stats_ = _engine_finish(name, done, dt)
+        return {
+            "id": cid, "object": "chat.completion", "created": created, "model": name,
+            "choices": [{"index": 0,
+                         "message": {"role": "assistant", "content": "".join(parts)},
+                         "finish_reason": done["reason"]}],
+            "usage": usage,
+            "metrics": {"decode_throughput (tokens/s)": stats_["tokens_per_second"],
+                        "duration (s)": round(dt, 2)},
+        }
+
+    if req.stream:
+        def event(delta, finish=None, **extra):
+            return "data: " + json.dumps({
+                "id": cid, "object": "chat.completion.chunk",
+                "created": created, "model": name,
+                "choices": [{"index": 0, "delta": delta, "finish_reason": finish}],
+                **extra,
+            }) + "\n\n"
+
+        def gen_engine():
+            with _gen_lock:
+                t0, pieces, upstream = time.time(), 0, engine.chat(_engine_body(req))
+                finished = False
+                try:
+                    for kind, item in upstream:
+                        if kind == "text":
+                            pieces += 1
+                            yield event({"content": item})
+                        else:
+                            finished = True
+                            usage, stats_ = _engine_finish(name, item, time.time() - t0)
+                            yield event({}, item["reason"], usage=usage, stats=stats_)
+                            yield "data: [DONE]\n\n"
+                except Exception as exc:                         # noqa: BLE001
+                    finished = True
+                    log("error", f"{name}: {exc}")
+                    yield f"data: {json.dumps({'error': {'message': str(exc)}})}\n\n"
+                finally:
+                    upstream.close()
+                    if not finished:
+                        log("chat", f"{name}: about {pieces} generated tokens in "
+                                    f"{time.time() - t0:.1f}s (stopped by client)")
+
+        def gen():
+            with _gen_lock:
+                try:
+                    inputs, kwargs = _prepare(req, tok, model)
+                except Exception as exc:                         # noqa: BLE001
+                    log("error", f"{name}: {exc}")
+                    yield f"data: {json.dumps({'error': {'message': str(exc)}})}\n\n"
+                    return
+                prompt_n = int(inputs["input_ids"].shape[1])
+                mon = _Monitor(prompt_n)
+                streamer = TextIteratorStreamer(tok, skip_prompt=True,
+                                                skip_special_tokens=True)
+                kwargs["streamer"] = streamer
+                kwargs["stopping_criteria"] = StoppingCriteriaList([mon])
+                failure = []
+
+                def work():
+                    # Without end() a crash here would leave the reader waiting
+                    # forever while holding _gen_lock.
+                    try:
+                        model.generate(**kwargs)
+                    except Exception as exc:                     # noqa: BLE001
+                        failure.append(str(exc))
+                        streamer.end()
+
+                thread = threading.Thread(target=work, daemon=True)
+                t0 = time.time()
+                ttft = None
+                finished = False
+                thread.start()
+                try:
+                    for piece in streamer:
+                        if not piece:
+                            continue
+                        if ttft is None:
+                            ttft = time.time() - t0
+                        yield event({"content": piece})
+                    finished = True
+                finally:
+                    # Also reached when the client disconnects mid-stream: stop
+                    # the GPU work before the lock is released.
+                    mon.stop.set()
+                    thread.join()
+                    dt = time.time() - t0
+                    n = mon.tokens
+                    if n:
+                        _record(name, n, dt, ttft)
+                    log("chat", f"{name}: {prompt_n} prompt + {n} generated tokens in {dt:.1f}s"
+                                + ("" if finished else " (stopped by client)"))
+
+                if failure:
+                    log("error", f"{name}: {failure[0]}")
+                    yield f"data: {json.dumps({'error': {'message': failure[0]}})}\n\n"
+                    return
+                reason = "length" if n >= kwargs["max_new_tokens"] else "stop"
+                yield event({}, reason, usage={
+                    "prompt_tokens": prompt_n, "completion_tokens": n,
+                    "total_tokens": prompt_n + n,
+                }, stats={
+                    "tokens_per_second": round(n / dt, 2) if dt else None,
+                    "time_to_first_token": round(ttft, 3) if ttft else None,
+                    "generation_time": round(dt, 2),
+                })
+                yield "data: [DONE]\n\n"
+
+        async def guarded():
+            # Close the generator explicitly so a disconnect stops it now rather
+            # than whenever it is garbage collected.
+            it = gen_engine() if engine else gen()
+            try:
+                async for chunk in iterate_in_threadpool(it):
+                    yield chunk
+            finally:
+                it.close()
+
+        return StreamingResponse(guarded(), media_type="text/event-stream")
+
+    with _gen_lock:
+        inputs, kwargs = _prepare(req, tok, model)
+        t0 = time.time()
+        with torch.no_grad():
+            out = model.generate(**kwargs)
+        dt = time.time() - t0
+        new = out[0][inputs["input_ids"].shape[1]:]
+        text = tok.decode(new, skip_special_tokens=True)
+        prompt_n = int(inputs["input_ids"].shape[1])
+        _record(name, int(len(new)), dt)
+        log("chat", f"{name}: {prompt_n} prompt + {len(new)} generated tokens in {dt:.1f}s")
+        reason = "length" if len(new) >= kwargs["max_new_tokens"] else "stop"
+
+    return {
+        "id": cid, "object": "chat.completion", "created": created, "model": name,
+        "choices": [{"index": 0,
+                     "message": {"role": "assistant", "content": text},
+                     "finish_reason": reason}],
+        "usage": {"prompt_tokens": prompt_n, "completion_tokens": int(len(new)),
+                  "total_tokens": prompt_n + int(len(new))},
+        "metrics": {"decode_throughput (tokens/s)": round(len(new) / dt, 2) if dt else None,
+                    "duration (s)": round(dt, 2)},
+    }
+
+
+@app.get("/loader", response_class=HTMLResponse)
+def loader():
+    """The older model-loading console."""
+    return (Path(__file__).parent / "loader.html").read_text()
+
+
+@app.get("/", response_class=HTMLResponse)
+def studio():
+    """The main app: chat, model discovery, installed models, developer tools."""
+    return (Path(__file__).parent / "studio.html").read_text()
+
+
+@app.get("/dashboard", response_class=HTMLResponse)
+def manager():
+    """The original single-page manager."""
+    return (Path(__file__).parent / "manager.html").read_text()
+
+
+if __name__ == "__main__":
+    name = os.environ.get("PRELOAD", "").strip()
+    if name and name in discover():
+        t0 = time.time()
+        get_model(name)
+        print(f"[xpu] {name} ready in {time.time() - t0:.0f}s", flush=True)
+    elif name:
+        print(f"[xpu] unknown PRELOAD model {name!r}; starting empty", flush=True)
+
+    uvicorn.run(app, host="0.0.0.0", port=int(os.environ.get("PORT", "8001")), log_level="info")

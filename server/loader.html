@@ -1,0 +1,433 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Model Loader — Intel Max 1100</title>
+<style>
+  :root {
+    color-scheme: light dark;
+    --bg: #ffffff; --fg: #16181d; --muted: #61656e;
+    --card: #f7f8fa; --line: #e3e5ea; --accent: #0284c7; --ok: #16a34a;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #0f1216; --fg: #e8eaed; --muted: #9aa0aa;
+            --card: #171b21; --line: #262c35; --accent: #38bdf8; --ok: #22c55e; }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--fg); line-height: 1.5;
+         font-family: system-ui, -apple-system, "Segoe UI", sans-serif; }
+  .wrap { max-width: 60rem; margin: 0 auto; padding: 2rem 1.25rem 4rem; }
+  h1 { font-size: 1.35rem; margin: 0 0 .2rem; font-weight: 600; }
+  .sub { color: var(--muted); font-size: .9rem; margin: 0 0 1.5rem; }
+  h2 { font-size: 1rem; margin: 2rem 0 .75rem; font-weight: 600; }
+  .stat { background: var(--card); border-radius: 10px; padding: .85rem 1rem; }
+  .stat .k { font-size: .75rem; color: var(--muted); text-transform: uppercase;
+             letter-spacing: .04em; }
+  .stat .v { font-size: 1.4rem; font-weight: 600; margin-top: .15rem;
+             font-variant-numeric: tabular-nums; }
+  .stat .n { font-size: .78rem; color: var(--muted); }
+  .bar { height: 6px; background: var(--line); border-radius: 99px; overflow: hidden; margin-top: .5rem; }
+  .bar > i { display: block; height: 100%; background: var(--accent); width: 0; transition: width .4s; }
+  /* Striped means "no measurable progress, just wait" — used for the phases a
+     percentage would have to invent, so the bar never reads as stalled. */
+  .bar.indet > i { width: 100% !important; transition: none;
+    background: repeating-linear-gradient(115deg, var(--accent) 0 12px,
+                transparent 12px 24px) var(--line);
+    animation: slide 1s linear infinite; }
+  @keyframes slide { to { background-position: 24px 0; } }
+  table { width: 100%; border-collapse: collapse; }
+  th { text-align: left; font-size: .75rem; color: var(--muted); font-weight: 500;
+       text-transform: uppercase; letter-spacing: .04em; padding: .4rem .5rem; }
+  td { padding: .6rem .5rem; border-top: 1px solid var(--line); vertical-align: middle; }
+  .name { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: .88rem; }
+  .pill { font-size: .72rem; padding: .12rem .5rem; border-radius: 99px;
+          border: 1px solid var(--line); color: var(--muted); white-space: nowrap; }
+  .pill.on { background: var(--ok); border-color: var(--ok); color: #fff; }
+  button { font: inherit; font-size: .85rem; padding: .3rem .8rem; border-radius: 6px;
+           cursor: pointer; border: 1px solid var(--line); background: transparent;
+           color: inherit; white-space: nowrap; }
+  button:hover:not(:disabled) { border-color: var(--accent); color: var(--accent); }
+  button:disabled { opacity: .4; cursor: default; }
+  button.danger:hover:not(:disabled) { border-color: #dc2626; color: #dc2626; }
+  button.go { border-color: var(--accent); color: var(--accent); }
+  input[type=text] { font: inherit; font-size: .88rem; padding: .4rem .6rem; flex: 1;
+                     border-radius: 6px; border: 1px solid var(--line);
+                     background: var(--bg); color: inherit; min-width: 0; }
+  .row { display: flex; gap: .5rem; align-items: center; }
+  .right { text-align: right; }
+  a { color: var(--accent); }
+  .foot { margin-top: 2.5rem; font-size: .85rem; color: var(--muted); }
+  .hero { background: var(--card); border-radius: 10px; padding: 1.1rem 1.25rem;
+          border-left: 3px solid var(--line); }
+  .hero.live { border-left-color: var(--ok); }
+  .hero.work { border-left-color: var(--accent); }
+  .hero .who { font-size: 1.25rem; font-weight: 600; margin: .1rem 0 .35rem;
+               font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+  .hero .n { font-size: .82rem; color: var(--muted); }
+  .hero .acts { margin-top: .9rem; display: flex; gap: .5rem; flex-wrap: wrap; }
+  .clock { font-variant-numeric: tabular-nums; }
+  #msg { margin-top: .75rem; font-size: .85rem; color: var(--muted); min-height: 1.3rem; }
+  .strip { display: flex; gap: 1.25rem; flex-wrap: wrap; margin-top: .9rem;
+           font-size: .78rem; color: var(--muted); }
+  .strip b { font-weight: 600; color: var(--fg); font-variant-numeric: tabular-nums; }
+  .reply { margin-top: .6rem; font-size: .85rem; padding: .6rem .75rem;
+           background: var(--bg); border: 1px solid var(--line); border-radius: 6px;
+           white-space: pre-wrap; display: none; }
+</style>
+<div class="wrap">
+  <h1>Model loader</h1>
+  <p class="sub" id="device">Intel Data Center GPU Max 1100</p>
+
+  <div class="hero" id="hero">
+    <div class="k" style="font-size:.75rem;color:var(--muted);text-transform:uppercase;letter-spacing:.04em">Resident model</div>
+    <div class="who" id="who">—</div>
+    <div class="n" id="note">&nbsp;</div>
+    <div class="bar" id="herobarwrap"><i id="herobar"></i></div>
+    <div class="acts" id="acts"></div>
+    <div class="reply" id="reply"></div>
+    <div class="strip" id="strip"></div>
+  </div>
+  <div id="msg"></div>
+
+  <h2>Installed models</h2>
+  <table>
+    <thead><tr><th>Model</th><th>Size</th><th>Load time</th><th>Status</th>
+               <th class="right">Actions</th></tr></thead>
+    <tbody id="models"></tbody>
+  </table>
+
+  <h2>Install from Hugging Face</h2>
+  <div class="row">
+    <input type="text" id="repo" placeholder="Repo id, e.g. Qwen/Qwen3-14B">
+    <button id="installbtn">Install</button>
+  </div>
+  <table style="margin-top:.5rem"><tbody id="suggested"></tbody></table>
+
+  <p class="foot">
+    <a href="/">Home</a> · <a id="chatlink" href="#">Chat UI</a> ·
+    One model is resident at a time, so loading a second one unloads the first.
+    Load times are the slowest measured here: the first load after a server
+    restart pays kernel compilation, around 90 seconds, while later loads in the
+    same process take around 20. Until a model has been loaded once on this
+    page, the figure is an estimate from its size.
+  </p>
+</div>
+<script>
+const $ = id => document.getElementById(id);
+const gb = b => (b / 1e9).toFixed(1) + ' GB';
+const esc = s => String(s).replace(/[&<>"]/g, c =>
+  ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;'}[c]));
+
+function dur(s) {
+  s = Math.round(s);
+  if (s < 60) return s + 's';
+  const m = Math.floor(s / 60), r = s % 60;
+  return r ? `${m}m ${r}s` : `${m}m`;
+}
+
+// Loads measured here, so the table shows this machine's real times rather than
+// an estimate. localStorage is per-browser and may be unavailable.
+let times = {};
+try { times = JSON.parse(localStorage.getItem('loadTimes') || '{}'); } catch {}
+// Kernels are JIT-compiled once per server process, so the first load after a
+// restart takes about 90s and later ones about 20s. Keeping the slowest seen
+// makes the bar under-promise rather than finish early and then sit waiting.
+const remember = (name, secs) => {
+  times[name] = Math.max(secs, times[name] || 0);
+  try { localStorage.setItem('loadTimes', JSON.stringify(times)); } catch {}
+};
+// Extrapolated from a 5 GB model taking ~90s: mostly fixed warmup, plus
+// read time that scales with size.
+const estimate = size => 30 + (size / 1e9) * 12;
+
+let stats = null, loading = null, startedAt = 0, expect = 0, busy = false;
+
+async function tick() {
+  try { stats = await (await fetch('/stats')).json(); } catch { return; }
+  render();
+}
+
+// Where a load's time actually goes, measured on this box: the weights reach
+// the card in a couple of seconds, and the remaining ~75s is kernel warmup,
+// which has no observable progress of its own. So memory drives the bar while
+// the weights arrive, and after that the bar runs on the clock against how
+// long this model took last time.
+function phase() {
+  const reserved = stats ? stats.memory.reserved : 0;
+  const elapsed = (Date.now() - startedAt) / 1000;
+  if (!expect || reserved < expect * 0.02)
+    return {label: 'reading weights from disk', indet: true, pct: 0};
+
+  const arrived = Math.min(100, 100 * reserved / expect);
+  if (arrived < 97)
+    return {label: `moving weights onto the GPU — ${gb(reserved)} of about ${gb(expect)}`,
+            indet: false, pct: arrived};
+
+  const total = times[loading] || estimate(expect);
+  const left = total - elapsed;
+  if (left > 1)
+    return {label: `warming kernels — about ${dur(left)} left`
+                   + (times[loading] ? '' : ', estimated from its size'),
+            indet: false, pct: Math.min(95, 100 * elapsed / total)};
+  return {label: 'warming kernels — any moment now', indet: true, pct: 100};
+}
+
+function render() {
+  if (!stats) return;
+  const d = stats;
+  $('device').textContent = `${d.device} · ${gb(d.memory.total)} total · ${gb(d.disk_free)} disk free`;
+
+  const resident = d.loaded[0] || null;
+  // A load started from the CLI or another tab: memory is filling but this
+  // page did not ask for it.
+  const elsewhere = !resident && !loading && d.memory.reserved > 0;
+  const hero = $('hero');
+  const acts = $('acts');
+  acts.innerHTML = '';
+  $('herobarwrap').className = 'bar';
+
+  if (loading) {
+    const p = phase();
+    hero.className = 'hero work';
+    $('who').textContent = loading;
+    $('note').innerHTML = `${esc(p.label)} · <span class="clock">`
+      + `${dur((Date.now() - startedAt) / 1000)}</span> elapsed`;
+    $('herobarwrap').className = 'bar' + (p.indet ? ' indet' : '');
+    $('herobar').style.width = p.pct + '%';
+  } else if (elsewhere) {
+    hero.className = 'hero work';
+    $('who').textContent = 'loading…';
+    $('note').textContent = `A load is in progress from somewhere else — ${gb(d.memory.reserved)} on the card so far.`;
+    $('herobarwrap').className = 'bar indet';
+  } else if (resident) {
+    hero.className = 'hero live';
+    $('who').textContent = resident;
+    const m = d.models.find(x => x.name === resident);
+    const mine = d.recent.filter(r => r.model === resident);
+    const last = mine.length ? mine[mine.length - 1] : null;
+    $('note').textContent = [
+      m ? gb(m.size) + ' on disk' : null,
+      gb(d.memory.reserved) + ' reserved on the GPU',
+      last && last.tok_s ? `last generation ${last.tok_s} tok/s` : 'no generations yet',
+    ].filter(Boolean).join(' · ');
+    $('herobar').style.width = Math.min(100, d.memory.percent) + '%';
+
+    const test = document.createElement('button');
+    test.textContent = 'Send a test prompt';
+    test.className = 'go';
+    test.disabled = busy;
+    test.onclick = () => probe(resident);
+
+    const un = document.createElement('button');
+    un.textContent = 'Unload';
+    un.disabled = busy;
+    un.onclick = () => unload(resident);
+    acts.append(test, un);
+  } else {
+    hero.className = 'hero';
+    $('who').textContent = 'none';
+    $('note').textContent = 'The GPU is idle. Load a model here and the first chat message answers straight away;'
+      + ' otherwise that message pays the load itself.';
+    $('herobar').style.width = '0%';
+  }
+
+  const strip = [];
+  if (d.throughput.average) strip.push(`<span>average <b>${d.throughput.average}</b> tok/s</span>`);
+  if (d.throughput.best) strip.push(`<span>best <b>${d.throughput.best}</b> tok/s</span>`);
+  strip.push(`<span>GPU memory <b>${d.memory.percent}%</b></span>`);
+  strip.push(`<span>server up <b>${dur(d.uptime_seconds)}</b></span>`);
+  $('strip').innerHTML = strip.join('');
+
+  const tb = $('models');
+  tb.innerHTML = '';
+  for (const m of d.models) {
+    const tr = document.createElement('tr');
+    const known = times[m.name];
+    const fits = !d.memory.total || m.size < d.memory.total;
+
+    const act = document.createElement('td');
+    act.className = 'right';
+    if (!m.loaded) {
+      const b = document.createElement('button');
+      b.textContent = resident ? 'Switch to this' : 'Load';
+      b.className = 'go';
+      b.disabled = busy || !fits;
+      b.title = resident ? `Unloads ${resident} first` : '';
+      b.onclick = () => load(m.name, m.size);
+      act.append(b);
+    } else {
+      const b = document.createElement('button');
+      b.textContent = 'Unload';
+      b.disabled = busy;
+      b.onclick = () => unload(m.name);
+      act.append(b);
+    }
+    const del = document.createElement('button');
+    del.textContent = 'Delete';
+    del.className = 'danger';
+    del.disabled = busy || m.loaded;
+    del.style.marginLeft = '.4rem';
+    del.onclick = () => remove(m.name);
+    act.append(del);
+
+    const status = m.loaded ? 'resident'
+      : (loading === m.name ? 'loading' : (fits ? 'on disk' : 'too large for this GPU'));
+    tr.innerHTML = `<td class="name">${esc(m.name)}</td><td>${gb(m.size)}</td>`
+      + `<td style="color:var(--muted)">${known ? dur(known) : '~' + dur(estimate(m.size)) + ' est.'}</td>`
+      + `<td><span class="pill${m.loaded ? ' on' : ''}">${status}</span></td>`;
+    tr.append(act);
+    tb.append(tr);
+  }
+  if (!d.models.length) {
+    tb.innerHTML = '<tr><td colspan="5" style="color:var(--muted)">Nothing installed yet — install one below.</td></tr>';
+  }
+}
+
+async function load(name, size) {
+  busy = true; loading = name; startedAt = Date.now(); expect = size;
+  $('msg').textContent = '';
+  $('reply').style.display = 'none';
+  render();
+  try {
+    const d = await (await fetch(`/admin/load?name=${encodeURIComponent(name)}`,
+                                 {method: 'POST'})).json();
+    if (d.ok) {
+      remember(name, d.load_seconds);
+      $('msg').textContent = d.already_loaded
+        ? `${name} was already resident.`
+        : `${name} is ready — loaded in ${dur(d.load_seconds)}.`;
+    } else {
+      $('msg').textContent = 'Error: ' + (d.error || 'unknown');
+    }
+  } catch (e) {
+    $('msg').textContent = 'Request failed: ' + e;
+  }
+  busy = false; loading = null; expect = 0;
+  tick(); loadSuggested();
+}
+
+async function unload(name) {
+  busy = true;
+  $('msg').textContent = `Unloading ${name}…`;
+  render();
+  try {
+    const d = await (await fetch(`/admin/unload?name=${encodeURIComponent(name)}`,
+                                 {method: 'POST'})).json();
+    $('msg').textContent = d.ok ? `${name} unloaded, GPU memory freed.`
+                                : 'Error: ' + (d.error || 'unknown');
+  } catch (e) {
+    $('msg').textContent = 'Request failed: ' + e;
+  }
+  busy = false;
+  tick();
+}
+
+async function remove(name) {
+  if (!confirm(`Delete ${name} from disk? This cannot be undone.`)) return;
+  busy = true; render();
+  const d = await (await fetch(`/admin/delete?name=${encodeURIComponent(name)}`,
+                               {method: 'POST'})).json();
+  $('msg').textContent = d.ok ? `${name} deleted.` : 'Error: ' + d.error;
+  busy = false;
+  tick(); loadSuggested();
+}
+
+// Proof the resident model actually answers, with the real decode rate.
+async function probe(name) {
+  busy = true;
+  $('msg').textContent = `Asking ${name} for one sentence…`;
+  $('reply').style.display = 'none';
+  render();
+  try {
+    const r = await fetch('/v1/chat/completions', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({
+        model: name,
+        messages: [{role: 'user', content: 'Say hello in five words.'}],
+        max_tokens: 40,
+      }),
+    });
+    const d = await r.json();
+    if (d.choices) {
+      const m = d.metrics || {};
+      $('reply').textContent = d.choices[0].message.content.trim();
+      $('reply').style.display = 'block';
+      $('msg').textContent = `Answered in ${m['duration (s)']}s`
+        + (m['decode_throughput (tokens/s)'] ? ` at ${m['decode_throughput (tokens/s)']} tok/s.` : '.');
+    } else {
+      $('msg').textContent = 'Error: ' + (d.detail || 'no reply');
+    }
+  } catch (e) {
+    $('msg').textContent = 'Request failed: ' + e;
+  }
+  busy = false;
+  tick();
+}
+
+async function loadSuggested() {
+  let d;
+  try { d = await (await fetch('/admin/catalog')).json(); } catch { return; }
+  const sb = $('suggested');
+  sb.innerHTML = '';
+  for (const s of d.suggested) {
+    const tr = document.createElement('tr');
+    const td = document.createElement('td');
+    td.className = 'right';
+    const b = document.createElement('button');
+    b.textContent = s.installed ? 'Installed' : 'Install';
+    b.disabled = s.installed || busy;
+    b.onclick = () => install(s.repo);
+    td.append(b);
+    tr.innerHTML = `<td class="name">${esc(s.repo)}</td>`
+      + `<td style="color:var(--muted)">${esc(s.size)}</td>`
+      + `<td style="color:var(--muted)">${esc(s.note)}</td>`;
+    tr.append(td);
+    sb.append(tr);
+  }
+}
+
+async function install(repo) {
+  if (!repo) return;
+  const d = await (await fetch(`/admin/install?repo=${encodeURIComponent(repo)}`,
+                               {method: 'POST'})).json();
+  if (!d.ok) { $('msg').textContent = 'Error: ' + d.error; return; }
+  $('msg').textContent = `Starting download of ${repo}…`;
+  pollDownloads();
+}
+
+async function pollDownloads() {
+  let d;
+  try { d = await (await fetch('/admin/downloads')).json(); } catch { return; }
+  const active = d.downloads.filter(x => ['starting', 'downloading'].includes(x.status));
+  if (active.length) {
+    const a = active[0];
+    const pct = a.percent != null ? ` — ${a.percent}%` : '';
+    const of = a.total ? ` (${gb(a.downloaded)} of ${gb(a.total)})` : '';
+    $('msg').textContent = `Downloading ${a.repo}${pct}${of}`;
+    setTimeout(pollDownloads, 2000);
+    return;
+  }
+  const last = d.downloads[d.downloads.length - 1];
+  if (last) {
+    $('msg').textContent = last.status === 'done'
+      ? `${last.repo} installed.` : `Download failed: ${last.error || last.status}`;
+  }
+  tick(); loadSuggested();
+}
+
+$('installbtn').onclick = () => install($('repo').value.trim());
+$('repo').addEventListener('keydown', e => { if (e.key === 'Enter') $('installbtn').click(); });
+// Keeps working when the page is opened over the LAN rather than on the box.
+$('chatlink').href = `http://${location.hostname}:8080`;
+
+tick(); loadSuggested(); pollDownloads();
+// Every /stats walks the models directory, so poll at the dashboard's 3s and
+// only speed up during a load, where the numbers are the progress signal.
+(function poll() {
+  setTimeout(() => { tick(); poll(); }, loading ? 1000 : 3000);
+})();
+// Keeps the elapsed clock moving between polls.
+setInterval(() => { if (loading) render(); }, 250);
+</script>
+</html>

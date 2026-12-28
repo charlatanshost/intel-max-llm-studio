@@ -1,0 +1,9 @@
+# Install PyTorch for Intel GPUs first:
+#   pip install torch==2.13.0 --index-url https://download.pytorch.org/whl/xpu
+accelerate==1.14.0
+fastapi==0.141.1
+huggingface_hub==0.36.2
+numpy==2.5.2
+safetensors==0.8.0
+transformers==4.57.6
+uvicorn==0.52.3

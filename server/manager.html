@@ -1,0 +1,368 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Model Manager — Intel Max 1100</title>
+<style>
+  :root {
+    color-scheme: light dark;
+    --bg: #ffffff; --fg: #16181d; --muted: #61656e;
+    --card: #f7f8fa; --line: #e3e5ea; --accent: #0284c7; --ok: #16a34a;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #0f1216; --fg: #e8eaed; --muted: #9aa0aa;
+            --card: #171b21; --line: #262c35; --accent: #38bdf8; --ok: #22c55e; }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--fg); line-height: 1.5;
+         font-family: system-ui, -apple-system, "Segoe UI", sans-serif; }
+  .wrap { max-width: 60rem; margin: 0 auto; padding: 2rem 1.25rem 4rem; }
+  h1 { font-size: 1.35rem; margin: 0 0 .2rem; font-weight: 600; }
+  .sub { color: var(--muted); font-size: .9rem; margin: 0 0 1.5rem; }
+  h2 { font-size: 1rem; margin: 2rem 0 .75rem; font-weight: 600; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: .75rem; }
+  .stat { background: var(--card); border-radius: 10px; padding: .85rem 1rem; }
+  .stat .k { font-size: .75rem; color: var(--muted); text-transform: uppercase;
+             letter-spacing: .04em; }
+  .stat .v { font-size: 1.4rem; font-weight: 600; margin-top: .15rem;
+             font-variant-numeric: tabular-nums; }
+  .stat .n { font-size: .78rem; color: var(--muted); }
+  .bar { height: 6px; background: var(--line); border-radius: 99px; overflow: hidden; margin-top: .5rem; }
+  .bar > i { display: block; height: 100%; background: var(--accent); width: 0; transition: width .4s; }
+  table { width: 100%; border-collapse: collapse; }
+  th { text-align: left; font-size: .75rem; color: var(--muted); font-weight: 500;
+       text-transform: uppercase; letter-spacing: .04em; padding: .4rem .5rem; }
+  td { padding: .6rem .5rem; border-top: 1px solid var(--line); vertical-align: middle; }
+  .name { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: .88rem; }
+  .pill { font-size: .72rem; padding: .12rem .5rem; border-radius: 99px;
+          border: 1px solid var(--line); color: var(--muted); white-space: nowrap; }
+  .pill.on { background: var(--ok); border-color: var(--ok); color: #fff; }
+  button { font: inherit; font-size: .85rem; padding: .3rem .8rem; border-radius: 6px;
+           cursor: pointer; border: 1px solid var(--line); background: transparent;
+           color: inherit; white-space: nowrap; }
+  button:hover:not(:disabled) { border-color: var(--accent); color: var(--accent); }
+  button:disabled { opacity: .4; cursor: default; }
+  button.danger:hover:not(:disabled) { border-color: #dc2626; color: #dc2626; }
+  input[type=text] { font: inherit; font-size: .88rem; padding: .4rem .6rem; flex: 1;
+                     border-radius: 6px; border: 1px solid var(--line);
+                     background: var(--bg); color: inherit; min-width: 0; }
+  .row { display: flex; gap: .5rem; align-items: center; }
+  #msg { margin-top: .75rem; font-size: .85rem; color: var(--muted); min-height: 1.3rem; }
+  .right { text-align: right; }
+  a { color: var(--accent); }
+  .foot { margin-top: 2.5rem; font-size: .85rem; color: var(--muted); }
+</style>
+<div class="wrap">
+  <h1>Model manager</h1>
+  <p class="sub" id="device">Intel Data Center GPU Max 1100</p>
+
+  <div class="grid">
+    <div class="stat">
+      <div class="k">GPU memory</div>
+      <div class="v" id="mem">—</div>
+      <div class="n" id="memnote">&nbsp;</div>
+      <div class="bar"><i id="membar"></i></div>
+    </div>
+    <div class="stat">
+      <div class="k">Last speed</div>
+      <div class="v" id="last">—</div>
+      <div class="n" id="lastnote">no generations yet</div>
+    </div>
+    <div class="stat">
+      <div class="k">Average</div>
+      <div class="v" id="avg">—</div>
+      <div class="n" id="avgnote">&nbsp;</div>
+    </div>
+    <div class="stat">
+      <div class="k">Loaded</div>
+      <div class="v" id="loaded" style="font-size:1rem">none</div>
+      <div class="n" id="uptime">&nbsp;</div>
+    </div>
+  </div>
+
+  <h2>Installed models</h2>
+  <table>
+    <thead><tr><th>Model</th><th>Size</th><th>Status</th><th class="right">Actions</th></tr></thead>
+    <tbody id="models"></tbody>
+  </table>
+
+  <h2>Install a model</h2>
+  <div class="row">
+    <input type="text" id="repo" placeholder="Hugging Face repo, e.g. Qwen/Qwen3-14B">
+    <button id="installbtn">Install</button>
+  </div>
+  <div id="msg"></div>
+  <table style="margin-top:.5rem">
+    <tbody id="suggested"></tbody>
+  </table>
+
+  <h2>Hardware</h2>
+  <div id="gpus"></div>
+  <div class="stat" style="margin-top:.75rem">
+    <div class="k">CPU</div>
+    <div class="v" id="cpuuse" style="font-size:1.1rem">—</div>
+    <div class="n" id="cpuname">&nbsp;</div>
+    <div class="bar"><i id="cpubar"></i></div>
+    <div class="n" style="margin-top:.5rem" id="raminfo">&nbsp;</div>
+    <div class="bar"><i id="rambar"></i></div>
+  </div>
+
+  <h2>Configuration</h2>
+  <table><tbody id="runtime"></tbody></table>
+  <div class="row" style="margin-top:.9rem; flex-wrap:wrap; gap:.75rem">
+    <label class="pill" style="border:none;padding:0">Temperature
+      <input type="number" id="d_temp" step="0.1" min="0" max="2"
+             style="width:5rem;margin-left:.4rem"></label>
+    <label class="pill" style="border:none;padding:0">Top&nbsp;p
+      <input type="number" id="d_top" step="0.05" min="0.01" max="1"
+             style="width:5rem;margin-left:.4rem"></label>
+    <label class="pill" style="border:none;padding:0">Max tokens
+      <input type="number" id="d_max" step="128" min="16" max="32768"
+             style="width:7rem;margin-left:.4rem"></label>
+    <button id="savedefaults">Save defaults</button>
+  </div>
+  <div id="cfgmsg" style="font-size:.85rem;color:var(--muted);min-height:1.2rem;margin-top:.5rem"></div>
+
+  <h2>Recent generations</h2>
+  <table>
+    <thead><tr><th>Model</th><th>Tokens</th><th>Time</th><th class="right">Speed</th></tr></thead>
+    <tbody id="recent"></tbody>
+  </table>
+
+  <p class="foot"><a href="/loader">Model loader</a> · Chat UI: <a href="http://localhost:8080">localhost:8080</a> ·
+     One model is resident at a time; loading takes about 90 seconds including warmup.</p>
+</div>
+<script>
+const $ = id => document.getElementById(id);
+let busy = false;
+
+const gb = b => (b / 1e9).toFixed(1) + ' GB';
+const dur = s => s < 90 ? s + 's' : Math.floor(s / 60) + 'm';
+
+async function refresh() {
+  let d;
+  try { d = await (await fetch('/stats')).json(); } catch { return; }
+
+  $('device').textContent = d.device + ' · ' + gb(d.memory.total) + ' total · '
+                          + gb(d.disk_free) + ' disk free';
+  $('mem').textContent = gb(d.memory.reserved);
+  $('memnote').textContent = d.memory.percent + '% of ' + gb(d.memory.total);
+  $('membar').style.width = Math.min(100, d.memory.percent) + '%';
+
+  const t = d.throughput;
+  $('last').textContent = t.last && t.last.tok_s ? t.last.tok_s + ' tok/s' : '—';
+  $('lastnote').textContent = t.last
+    ? `${t.last.tokens} tokens in ${t.last.seconds}s` : 'no generations yet';
+  $('avg').textContent = t.average ? t.average + ' tok/s' : '—';
+  $('avgnote').textContent = t.samples
+    ? `over ${t.samples} runs · best ${t.best}` : ' ';
+  $('loaded').textContent = d.loaded.length ? d.loaded.join(', ') : 'none';
+  $('uptime').textContent = 'server up ' + dur(d.uptime_seconds);
+
+  const mb = $('models');
+  mb.innerHTML = '';
+  for (const m of d.models) {
+    const tr = document.createElement('tr');
+    const act = document.createElement('td');
+    act.className = 'right';
+
+    const b = document.createElement('button');
+    b.textContent = m.loaded ? 'Unload' : 'Load';
+    b.disabled = busy;
+    b.onclick = () => act2(m.loaded ? 'unload' : 'load', m.name);
+
+    const del = document.createElement('button');
+    del.textContent = 'Delete';
+    del.className = 'danger';
+    del.disabled = busy || m.loaded;
+    del.style.marginLeft = '.4rem';
+    del.onclick = () => remove(m.name);
+
+    act.append(b, del);
+    tr.innerHTML = `<td class="name">${m.name}</td><td>${gb(m.size)}</td>`
+      + `<td><span class="pill${m.loaded ? ' on' : ''}">${m.loaded ? 'loaded' : 'on disk'}</span></td>`;
+    tr.append(act);
+    mb.append(tr);
+  }
+
+  const rb = $('recent');
+  rb.innerHTML = '';
+  for (const r of [...d.recent].reverse().slice(0, 8)) {
+    const tr = document.createElement('tr');
+    tr.innerHTML = `<td class="name">${r.model}</td><td>${r.tokens}</td>`
+      + `<td>${r.seconds}s</td><td class="right">${r.tok_s ?? '—'} tok/s</td>`;
+    rb.append(tr);
+  }
+  if (!d.recent.length) {
+    rb.innerHTML = '<tr><td colspan="4" style="color:var(--muted)">Nothing yet — send a message in the chat UI.</td></tr>';
+  }
+}
+
+async function loadSuggested() {
+  const d = await (await fetch('/admin/catalog')).json();
+  const sb = $('suggested');
+  sb.innerHTML = '';
+  for (const s of d.suggested) {
+    const tr = document.createElement('tr');
+    const td = document.createElement('td');
+    td.className = 'right';
+    const b = document.createElement('button');
+    b.textContent = s.installed ? 'Installed' : 'Install';
+    b.disabled = s.installed || busy;
+    b.onclick = () => install(s.repo);
+    td.append(b);
+    tr.innerHTML = `<td class="name">${s.repo}</td>`
+      + `<td style="color:var(--muted)">${s.size}</td>`
+      + `<td style="color:var(--muted)">${s.note}</td>`;
+    tr.append(td);
+    sb.append(tr);
+  }
+}
+
+async function act2(what, name) {
+  busy = true;
+  $('msg').textContent = what === 'load'
+    ? `Loading ${name} — about 90 seconds, including kernel warmup…`
+    : `Unloading ${name}…`;
+  refresh();
+  try {
+    const d = await (await fetch(`/admin/${what}?name=${encodeURIComponent(name)}`,
+                                {method: 'POST'})).json();
+    $('msg').textContent = d.ok
+      ? (what === 'load' ? `${name} is ready.` : `${name} unloaded.`)
+      : 'Error: ' + (d.error || 'unknown');
+  } catch (e) { $('msg').textContent = 'Request failed: ' + e; }
+  busy = false;
+  refresh(); loadSuggested();
+}
+
+async function remove(name) {
+  if (!confirm(`Delete ${name} from disk? This cannot be undone.`)) return;
+  const d = await (await fetch(`/admin/delete?name=${encodeURIComponent(name)}`,
+                               {method: 'POST'})).json();
+  $('msg').textContent = d.ok ? `${name} deleted.` : 'Error: ' + d.error;
+  refresh(); loadSuggested();
+}
+
+async function install(repo) {
+  if (!repo) return;
+  const d = await (await fetch(`/admin/install?repo=${encodeURIComponent(repo)}`,
+                               {method: 'POST'})).json();
+  if (!d.ok) { $('msg').textContent = 'Error: ' + d.error; return; }
+  $('msg').textContent = `Starting download of ${repo}…`;
+  pollDownloads();
+}
+
+async function pollDownloads() {
+  const d = await (await fetch('/admin/downloads')).json();
+  const active = d.downloads.filter(x => ['starting', 'downloading'].includes(x.status));
+  if (active.length) {
+    const a = active[0];
+    const pct = a.percent != null ? ` — ${a.percent}%` : '';
+    const of = a.total ? ` (${gb(a.downloaded)} of ${gb(a.total)})` : '';
+    $('msg').textContent = `Downloading ${a.repo}${pct}${of}`;
+    setTimeout(pollDownloads, 2000);
+    return;
+  }
+  const last = d.downloads[d.downloads.length - 1];
+  if (last) {
+    $('msg').textContent = last.status === 'done'
+      ? `${last.repo} installed.` : `Download failed: ${last.error || last.status}`;
+  }
+  refresh(); loadSuggested();
+}
+
+let cfgTouched = false;
+['d_temp', 'd_top', 'd_max'].forEach(id =>
+  $(id).addEventListener('input', () => { cfgTouched = true; }));
+
+async function refreshSystem() {
+  let d;
+  try { d = await (await fetch('/system')).json(); } catch { return; }
+
+  const box = $('gpus');
+  box.innerHTML = '';
+  for (const g of d.gpus) {
+    const el = document.createElement('div');
+    el.className = 'stat';
+    el.style.marginBottom = '.75rem';
+    if (g.in_use) el.style.borderLeft = '3px solid var(--ok)';
+
+    const bits = [];
+    if (g.mem_used_mb != null && g.mem_total_mb)
+      bits.push(`${(g.mem_used_mb/1024).toFixed(1)} / ${(g.mem_total_mb/1024).toFixed(1)} GB`);
+    else if (g.mem_used_mb != null) bits.push(`${(g.mem_used_mb/1024).toFixed(1)} GB used`);
+    if (g.util_percent != null) bits.push(`${g.util_percent}% util`);
+    if (g.power_w != null) bits.push(`${g.power_w} W`);
+    if (g.freq_mhz != null) bits.push(`${g.freq_mhz} MHz`);
+    if (g.temp_c != null) bits.push(`${g.temp_c} °C`);
+
+    const pct = (g.mem_used_mb != null && g.mem_total_mb)
+      ? Math.min(100, 100 * g.mem_used_mb / g.mem_total_mb) : 0;
+
+    el.innerHTML =
+      `<div class="k">${g.vendor}${g.in_use ? ' · in use' : ' · idle'}</div>`
+      + `<div class="v" style="font-size:1rem">${g.name}</div>`
+      + `<div class="n">${bits.join(' · ') || 'no telemetry'}</div>`
+      + `<div class="bar"><i style="width:${pct}%"></i></div>`
+      + `<div class="n" style="margin-top:.4rem">${g.note}</div>`
+      + (g.temp_note ? `<div class="n" style="margin-top:.2rem">${g.temp_note}</div>` : '');
+    box.append(el);
+  }
+
+  const c = d.cpu;
+  $('cpuuse').textContent = c.usage_percent != null ? c.usage_percent + '%' : '—';
+  const ct = [];
+  if (c.temp_package != null) ct.push(`${c.temp_package} °C package`);
+  if (c.temp_max_core != null) ct.push(`${c.temp_max_core} °C hottest core`);
+  if (c.temp_nvme != null) ct.push(`${c.temp_nvme} °C nvme`);
+  $('cpuname').textContent = `${c.model} · ${c.cores} threads · load ${c.load.join(' ')}`
+    + (ct.length ? ' · ' + ct.join(' · ') : '');
+  $('cpubar').style.width = (c.usage_percent || 0) + '%';
+  $('raminfo').textContent =
+    `RAM ${(c.ram_used/1e9).toFixed(1)} / ${(c.ram_total/1e9).toFixed(1)} GB (${c.ram_percent}%)`;
+  $('rambar').style.width = c.ram_percent + '%';
+
+  const r = d.runtime;
+  const rows = [
+    ['Inference device', r.device + (r.xpu_available ? ' (available)' : ' (unavailable)')],
+    ['Precision', r.dtype],
+    ['Attention', r.attn_implementation + ' — Intel SDPA segfaults in HF models on XPU'],
+    ['Residency', r.residency],
+    ['Preload at boot', r.preload],
+    ['CUDA available to server', r.cuda_available ? 'yes' : 'no — XPU-only PyTorch build'],
+    ['PyTorch', r.torch],
+    ['Transformers', r.transformers],
+    ['Models directory', r.models_dir],
+  ];
+  $('runtime').innerHTML = rows.map(
+    ([k, v]) => `<tr><td style="color:var(--muted);width:14rem">${k}</td>`
+              + `<td class="name">${v}</td></tr>`).join('');
+
+  if (!cfgTouched) {
+    $('d_temp').value = d.defaults.temperature;
+    $('d_top').value = d.defaults.top_p;
+    $('d_max').value = d.defaults.max_tokens;
+  }
+}
+
+$('savedefaults').onclick = async () => {
+  const q = new URLSearchParams({
+    temperature: $('d_temp').value,
+    top_p: $('d_top').value,
+    max_tokens: $('d_max').value,
+  });
+  const d = await (await fetch('/admin/defaults?' + q, {method: 'POST'})).json();
+  cfgTouched = false;
+  $('cfgmsg').textContent = d.ok
+    ? `Saved — applied when a request doesn't set its own (temp ${d.defaults.temperature}, top p ${d.defaults.top_p}, max ${d.defaults.max_tokens}).`
+    : 'Could not save.';
+};
+
+$('installbtn').onclick = () => install($('repo').value.trim());
+$('repo').addEventListener('keydown', e => { if (e.key === 'Enter') $('installbtn').click(); });
+
+refresh(); refreshSystem(); loadSuggested(); pollDownloads();
+setInterval(() => { if (!busy) { refresh(); refreshSystem(); } }, 3000);
+</script>
+</html>

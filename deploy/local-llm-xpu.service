@@ -1,0 +1,19 @@
+[Unit]
+Description=Local LLM model server (Intel Data Center GPU Max)
+After=network.target
+
+[Service]
+Type=simple
+# A user in the render and video groups, for GPU access.
+User=CHANGE_ME
+WorkingDirectory=/srv/local-llm/server
+Environment=MODELS_DIR=/srv/local-llm/models
+# Empty: start with no model loaded.
+Environment=PRELOAD=
+ExecStart=/srv/local-llm/xpu-env/bin/python /srv/local-llm/server/server.py
+Restart=on-failure
+RestartSec=10
+TimeoutStartSec=600
+
+[Install]
+WantedBy=multi-user.target

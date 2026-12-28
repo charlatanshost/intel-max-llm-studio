@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+# Open Local LLM Studio in its own window, starting the server first if needed.
+URL=http://localhost:8001
+SVC=local-llm-xpu
+
+fail() { zenity --error --title="Local LLM Studio" --text="$1" 2>/dev/null || echo "$1" >&2; exit 1; }
+up() { curl -sf --max-time 3 "$URL/health" >/dev/null 2>&1; }
+
+if ! up; then
+    if ! systemctl is-active --quiet "$SVC"; then
+        # Shows the desktop's own password prompt.
+        systemctl start "$SVC" || fail "The server was not started."
+    fi
+    notify-send "Local LLM Studio" "Starting the server…" 2>/dev/null
+    for _ in $(seq 60); do up && break; sleep 1; done
+    up || fail "The server did not respond within a minute. Details: journalctl -u $SVC"
+fi
+
+if command -v google-chrome >/dev/null; then
+    exec google-chrome --app="$URL"
+fi
+exec xdg-open "$URL"
