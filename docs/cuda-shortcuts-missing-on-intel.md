@@ -17,7 +17,7 @@ files where the shortcut is certain to apply.
 | 1 | Expert output sum | Multiply by weights, then add all experts | 78 (all MoE) | **Done in this project's patch.** About 2% faster replies on Inkling. |
 | 2 | Expert selection with a routing bias | Gate, bias, sort, pick, normalize, scale | 47 | **Done in this project's patch.** About 5% faster replies on Inkling. DeepSeek, GLM, Kimi, MiniMax and Inkling files use a bias. |
 | 3 | Expert gate + up + activation | Two expert multiplies and the GLU | up to 78 (MoE) | The Intel backend has this for dense layers only. Models that store gate and up as one tensor gain less. Largest porting job here. |
-| 4 | Rotary position + cache write | RoPE, view, write to the KV cache | 157 | Saves one job per layer. The combined kernel, `ggml_sycl_rope_fused()`, is already in `rope.cpp`, but nothing calls it. |
+| 4 | Rotary position + cache write | RoPE, view, write to the KV cache | 157 | **Done in this project's patch.** No measurable gain on Qwen3-8B or Ouro. The backend had the kernel, but nothing called it. |
 | 5 | Norm + scale + rotary position | RMS norm, multiply, RoPE | part of 157 | Only for models that normalize queries and keys, such as Qwen3. |
 | 6 | Matrix multiply + bias | Multiply, add | 60 | Also gate/up/GLU with biases. |
 | 7 | LayerNorm + scale + bias | Norm, multiply, add | 38 | The Intel backend has the RMS norm version only. |
@@ -45,12 +45,13 @@ CUDA also combines runs of more than two adds, and runs of multiplies.
 Rows 1 and 2 cover many current mixture-of-experts models, which are also the best match for a 48 GB card. In our last profile
 of Inkling, simple adds alone were about 700 of its 5,800 jobs per token, and up to 336 of those can come from summing experts.
 
-Row 4 reaches the most models but saves only one job per layer. Since the kernel is already written, it is worth testing
-early. It may have been left disconnected for a reason, so check its history first.
+Row 4 reaches the most models but saves only one job per layer. It turned out to make no measurable difference. Its history
+shows no reason for leaving it disconnected: it came over with a port of the CUDA code and was never hooked up.
 
 ## Next steps
 
 1. Row 1 is ported and measured on Inkling. Measure it on a standard mixture-of-experts model.
 2. Row 2 is ported and measured on Inkling. Measure it on another model that uses a bias. Row 12 is done as well.
-3. Connect and test the existing rotary position kernel (row 4).
+3. Row 4 is connected and measured, with no gain. A profile of Qwen3-8B then showed that attention in long chats and the
+   weight multiplies matter far more there than small steps. The attention part is fixed, see the guide.
 4. Use what is left to decide how far automatic combining needs to go.

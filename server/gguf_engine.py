@@ -24,12 +24,12 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 GGUF_DIR = Path(os.environ.get("GGUF_DIR", ROOT / "gguf"))
-# build-situ: small-multiply kernel, combined loop controllers, layer mixing, short convolutions, expert sum and
-# expert selection, faster single-token attention, a softmax fix, the experts' activation, repeatable oneDNN. build-attn is
-# the same without the activation.
+# build-one: small-multiply kernel, combined loop controllers, layer mixing, short convolutions, expert sum and
+# expert selection, faster single-token attention, a softmax fix, the experts' activation, long-chat flash attention, rotary
+# position into the cache, repeatable oneDNN. build-situ is the same without the last two speedups.
 # Fallbacks, newest first: build-conv (results vary slightly per run), build-mix (no convolutions), build-dev (no layer
 # mixing), build-next (small-multiply kernel only), build-sycl (none of them)
-SYCL_BIN = ROOT / "llama.cpp/build-situ/bin/llama-server"
+SYCL_BIN = ROOT / "llama.cpp/build-one/bin/llama-server"
 SETVARS = "/opt/intel/oneapi/setvars.sh"
 LABEL = "Max 1100"
 # Ouro caches every loop separately, about 1.6 MB per token of context, so its

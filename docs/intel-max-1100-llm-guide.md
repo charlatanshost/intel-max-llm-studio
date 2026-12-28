@@ -13,10 +13,12 @@ and what went wrong on the way.
 - Combining those jobs made Inkling 2 Mini (26B mixture-of-experts, 8-bit) about 66% faster, from about 22 to
   36.5 tokens per second, with unmodified weights and all of its loops.
 - llama.cpp already had most of these optimizations for Inkling, but only in its CUDA backend.
+- Replies in long chats were slow for every model tested, because the attention step for a single new token used only a
+  small part of the card. Splitting it differently made Qwen3-8B 70-85% faster in an 8,000-token chat, and Ouro 42%.
 - oneDNN gives slightly different results from run to run unless its deterministic mode is on. llama.cpp does not turn
   it on. With it on, all three models tested repeat exactly, with prompt reading at most about 5% slower.
-- llama.cpp's SYCL softmax gives wrong results for rows of 481-496 and 961-1008 values. The patch fixes it. Normal chats
-  do not reach those sizes.
+- The llama.cpp version used here gives wrong SYCL softmax results for rows of 481-496 and 961-1008 values. The patch fixes
+  it, and so does newer llama.cpp. Normal chats do not reach those sizes.
 
 ## Test system
 
@@ -39,10 +41,10 @@ Single user, one reply at a time, temperature 0.
 
 | Model | Format | Reply speed |
 |---|---|---|
-| Qwen3-8B | Q4_K_M | 70 tok/s |
-| Qwen3-8B | Q8_0 | 56 tok/s |
+| Qwen3-8B | Q4_K_M | 74 tok/s (71 before the attention change) |
+| Qwen3-8B | Q8_0 | 58 tok/s (56 before) |
 | Inkling 2 Mini | Q8_0 | 36.5 tok/s (22 before the patch) |
-| Ouro 2.6B Thinking | Q8_0 | 24.5 tok/s |
+| Ouro 2.6B Thinking | Q8_0 | 27.6 tok/s (24.5 before) |
 
 Ouro needed new architecture support in llama.cpp, which is part of the patch. It runs its 48 layers four times per
 token, so it is slow for its size on any hardware.
@@ -116,6 +118,31 @@ kernels per layer and is now one, ported from the CUDA backend. The gain was 3-4
 8,000 tokens. The table row above is from the test program at 150 tokens; through the server's own engine code, replies
 went from 35.1 to 36.5 tok/s.
 
+**Flash attention in long chats.** This is the path most models use. For a single new token, llama.cpp's kernels start one
+work-group per query head. On Qwen3-8B that is 32 small work-groups per layer, on a card with about 3,500 hardware threads,
+so the time per token grew quickly with the chat. The new kernel (`fattn-one.cpp`, in the
+patch) gives each hardware thread its own chunk of 16 or 32 cells, chosen automatically. A thread computes the scores, a
+softmax relative to its own maximum, and the weighted sum in one pass, for up to four query heads that share a cache head.
+A second, short kernel combines the chunks. The result is exact apart from rounding.
+
+| Tokens in the chat | Qwen3-8B Q8_0 | Qwen3-8B Q4_K_M | Ouro 2.6B Q8_0 |
+|---|---|---|---|
+| 150 | 57.7 -> 59.9 tok/s | 73.2 -> 76.0 tok/s | 24.6 -> 27.0 tok/s |
+| 700 | 53.0 -> 59.2 tok/s | 65.7 -> 75.1 tok/s | 21.6 -> 25.4 tok/s |
+| 1,500 | 50.0 -> 57.3 tok/s | 60.9 -> 71.8 tok/s | 21.4 -> 23.8 tok/s |
+| 3,000 | 43.1 -> 55.8 tok/s | 51.3 -> 69.9 tok/s | 17.7 -> 21.2 tok/s |
+| 6,000 | 34.8 -> 53.9 tok/s | 39.7 -> 65.9 tok/s | 13.7 -> 18.1 tok/s |
+| 8,000 | 30.3 -> 51.4 tok/s | 34.0 -> 62.9 tok/s | 11.3 -> 16.1 tok/s |
+
+These are medians of 60 tokens per setting from a test program, alternating token by token in one chat. Through the server's
+own engine code, short replies are slightly slower (see Results). The kernel needs an f16 cache, a head size of 64, 128 or
+256, and no attention sinks, ALiBi or logit softcap; other cases use the original kernels. It is only on by default on Max
+cards. `GGML_SYCL_FA_ONE=0` turns it off, and `GGML_SYCL_FA_ONE=2` allows it on other Intel GPUs, where it is untested.
+
+**Rotary position into the cache.** The backend had a combined kernel for this that nothing called. The patch connects it
+and adds the multi-section variants (M-RoPE). It is correct, but made no measurable difference on Qwen3-8B or Ouro.
+`GGML_SYCL_FUSE_ROPE_CACHE=0` turns it off.
+
 Every combined kernel checks tensor shapes and memory overlap first, and falls back to the original steps if anything
 does not fit.
 
@@ -142,8 +169,8 @@ the problem except for rows of 481-496 and 961-1008 values, where the end of the
 error was 3-5% at the sizes measured.
 
 llama.cpp grows its chat cache in steps of 256 cells, so normal chats skip those sizes. Other uses of softmax might not.
-With the fix, every row size from 1 to 2,100 is correct, as are the larger sizes tested up to about 9,000. The bug is in
-the llama.cpp commit listed above, has not been reported yet, and newer versions have not been checked.
+With the fix, every row size from 1 to 2,100 is correct, as are the larger sizes tested up to about 9,000. llama.cpp fixed
+the same bug on 2026-12-25 (#35708), after the commit listed above.
 
 ### Things that did not help
 
@@ -158,14 +185,16 @@ the llama.cpp commit listed above, has not been reported yet, and newer versions
 1. **Unit tests.** `test-backend-ops` compares the GPU with the CPU: 146 small-product cases, 10 loop-controller,
    15 layer-mixing, 82 short-convolution (77 used the combined kernel, 5 fell back) and 459 general matrix cases, all
    passing. The 8 expert-sum cases pass as well (7 combined, 1 fell back because it has too many experts), and so do all 694
-   expert-selection cases (404 combined, the rest fell back), all 28 attention cases, all 255 softmax cases and all 8 activation cases (7 combined, 1 correctly not). The attention, loop-controller,
+   expert-selection cases (404 combined, the rest fell back), all 28 attention cases, all 255 softmax cases and all 8 activation cases (7 combined, 1 correctly not). For the
+   flash attention kernel, 105 new cases cover chats of 32 to 8,192 cells, and more than 4,400 other flash attention cases pass. The attention, loop-controller,
    layer-mixing and most of the small-product cases are new; the convolution tests were
    already in llama.cpp.
 2. **Long-reply check.** [long_reply_check.cpp](../server/tests/long_reply_check.cpp) feeds the same 600 tokens one at a
    time with a change off, off again, and on, then compares the model's output at every step. Two runs of the same code
    matched exactly. With the convolutions combined, the top word matched at 593 of 600 steps, and at 595 with the layer
    mixing combined. The expert sum also gave 593, expert selection 590 and the attention change 592 (measured just before its
-   key-query step was limited to longer chats). The combined activation matched at all 600. The other differences did not grow over time, which points to rounding rather than a bug in saved state.
+   key-query step was limited to longer chats). The combined activation matched at all 600, and so did the flash attention kernel on
+   Qwen3-8B and Ouro. The other differences did not grow over time, which points to rounding rather than a bug in saved state.
 3. **Speed.** Same build, change off and on, two 150-token replies and one after a 1,466-token prompt.
 4. **Other models.** Qwen3 and Ouro are rerun on every new build.
 
@@ -205,6 +234,8 @@ mean the graph needs combining. Profile again after each round. Here the biggest
   reclaim code (`lru_gen_eviction`). The workaround is to drop the file from the page cache while loading and to turn off
   MGLRU: `echo n | sudo tee /sys/kernel/mm/lru_gen/enabled`. This resets at every reboot. It has not crashed since, but
   the cause is not proven.
+- **GLM-4.7 Flash attention can crash.** `test-backend-ops` aborts in `fattn-tile.hpp` for its layout (head size 576) with
+  attention sinks. The crash is in the original code and is not fixed here. The model itself has not been tried.
 - **Direct I/O does not work** for loading to this card. `--load-mode dio` falls back to normal reads.
 - **One unexplained PCIe crash.** The machine rebooted once during testing with a fatal PCIe error, and one model weight
   had reached the card damaged earlier that evening. The PyTorch engine now verifies its weights after upload.
@@ -224,7 +255,7 @@ separate, and each optimization has to be ported. The plan for closing that gap:
    See [the list](cuda-shortcuts-missing-on-intel.md).
 2. Combine chains of small element-wise steps automatically, so new models benefit without hand-written kernels.
 3. Compile GPU code and test safe settings the first time a model is loaded.
-4. Offer the general fixes to llama.cpp: the softmax fix, the small-product kernel and deterministic oneDNN first, since they
+4. Offer the general fixes to llama.cpp: the single-token attention kernel, the small-product kernel and deterministic oneDNN first, since they
    are not tied to one model.
 
 ## Before sharing this

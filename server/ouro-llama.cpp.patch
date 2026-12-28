@@ -67,7 +67,7 @@ index 0000000..7e3b2c5
 +            return
 +        yield from super().modify_tensors(data_torch, name, bid)
 diff --git a/ggml/src/ggml-sycl/common.hpp b/ggml/src/ggml-sycl/common.hpp
-index 236f538..4409799 100644
+index 236f538..63a5c54 100644
 --- a/ggml/src/ggml-sycl/common.hpp
 +++ b/ggml/src/ggml-sycl/common.hpp
 @@ -71,6 +71,7 @@ void ggml_sycl_host_free(void* ptr);
@@ -78,6 +78,416 @@ index 236f538..4409799 100644
  extern int g_ggml_sycl_fuse_conv_window;
  extern int g_ggml_sycl_enable_esimd;
  extern int g_ggml_sycl_mmid_esimd;
+@@ -153,6 +154,8 @@ static inline bool ggml_sycl_src1_f16_ok(const ggml_tensor * dst) {
+ extern int g_ggml_sycl_enable_flash_attention;
+ extern int g_ggml_sycl_dev2dev_memcpy;
+ extern int g_ggml_sycl_fa_onednn;
++extern int g_ggml_sycl_fa_one;
++extern int g_ggml_sycl_fa_one_chunk;
+ extern int g_ggml_sycl_fa_onednn_max_kv;
+ extern int g_ggml_sycl_enable_mkl_fa;
+ extern int g_ggml_sycl_fa_dpas;
+diff --git a/ggml/src/ggml-sycl/fattn-one.cpp b/ggml/src/ggml-sycl/fattn-one.cpp
+new file mode 100644
+index 0000000..9500cb0
+--- /dev/null
++++ b/ggml/src/ggml-sycl/fattn-one.cpp
+@@ -0,0 +1,332 @@
++// Flash attention of one query token, for decode on Xe-HPC (Data Center GPU Max).
++//
++// The TILE and VEC kernels run one work-group per query head for a single token, which leaves most of a large GPU idle and
++// makes long chats slow. Here every sub-group takes its own chunk of cells. It computes K*q, a softmax relative to the
++// maximum of its chunk, and the weighted sum of V in one pass over the cache, and writes D sums, the maximum and the sum of
++// the weights to scratch memory. A second kernel combines the chunks of each query head. Up to 4 query heads that share a
++// cache head are done together, so the cache is read once for them.
++
++#include "fattn-one.hpp"
++#include "fattn.hpp"
++
++#include <algorithm>
++#include <cfloat>
++
++static constexpr int     FA_ONE_SG         = 16;
++static constexpr int     FA_ONE_BLOCK      = 16;          // cells that share one mask load and one softmax update
++static constexpr int     FA_ONE_META       = 16;          // floats per chunk after the D sums: maximum, sum, padding
++static constexpr int64_t FA_ONE_MIN_CHUNK  = 16;          // cells
++static constexpr int64_t FA_ONE_MAX_THREADS = 3584;       // sub-groups in flight on a Max 1100
++
++int g_ggml_sycl_fa_one       = 1;
++int g_ggml_sycl_fa_one_chunk = 0; // cells per chunk, 0 = automatic
++
++// chunks per query head that always fit the reservation
++static int64_t fa_one_max_chunks(int64_t cells, int64_t n_head_q) {
++    return std::min((cells + FA_ONE_MIN_CHUNK - 1) / FA_ONE_MIN_CHUNK, std::max<int64_t>(1, 4 * FA_ONE_MAX_THREADS / n_head_q));
++}
++
++size_t ggml_sycl_flash_attn_ext_one_scratch(const ggml_tensor * dst) {
++    const ggml_tensor * Q = dst->src[0];
++    const ggml_tensor * K = dst->src[1];
++    const ggml_tensor * V = dst->src[2];
++    // does not depend on g_ggml_sycl_fa_one, so that the switch cannot change after the memory was reserved
++    if (Q->ne[1] != 1 || Q->ne[3] != 1 || K->type != GGML_TYPE_F16 || V->type != GGML_TYPE_F16) {
++        return 0;
++    }
++    return (size_t) (Q->ne[2] * fa_one_max_chunks(K->ne[1], Q->ne[2]) * (Q->ne[0] + FA_ONE_META));
++}
++
++template <int B> static inline sycl::vec<sycl::half, B> fa_one_load(const sycl::sub_group & sg, const sycl::half * p) {
++    // block read of 16*B consecutive values: element b of lane l is p[b*16 + l]
++    return sg.load<B>(sycl::address_space_cast<sycl::access::address_space::global_space, sycl::access::decorated::yes>(
++        const_cast<sycl::half *>(p)));
++}
++
++struct fa_one_args {
++    const char *       q;
++    const char *       k;
++    const char *       v;
++    const sycl::half * mask;
++    float *            part; // [D + FA_ONE_META, n_chunk, n_head_q]
++    size_t             q_head, k_cell, k_head, v_cell, v_head;
++    int64_t            cells, chunk, n_chunk;
++    float              scale;
++};
++
++// R query heads per sub-group, head size D = B*16
++template <int R, int B>
++static void fa_one_chunks(queue_ptr stream, const fa_one_args a, const int64_t n_head_kv, const int64_t groups_per_head) {
++    constexpr int D      = B * FA_ONE_SG;
++    constexpr int UNROLL = R * B <= 16 ? 4 : 2; // cells loaded together
++    stream->parallel_for(
++        sycl::nd_range<2>({ (size_t) (n_head_kv * groups_per_head), (size_t) (a.n_chunk * FA_ONE_SG) }, { 1, FA_ONE_SG }),
++        [=](sycl::nd_item<2> it) [[sycl::reqd_sub_group_size(FA_ONE_SG)]] {
++            const sycl::sub_group sg      = it.get_sub_group();
++            const int             lane    = sg.get_local_id()[0];
++            const int64_t         head_kv = it.get_group(0) / groups_per_head;
++            const int64_t         head_q  = it.get_group(0) * R;
++            const int64_t         i_chunk = it.get_group(1);
++            const int64_t         c0      = i_chunk * a.chunk;
++            const int64_t         c1      = sycl::min(c0 + a.chunk, a.cells);
++            const char *          k       = a.k + head_kv * a.k_head;
++            const char *          v       = a.v + head_kv * a.v_head;
++
++            float q[R][B];
++            float acc[R][B];
++            float max_s[R];
++            float sum_w[R];
++#pragma unroll
++            for (int r = 0; r < R; ++r) {
++                const float * qr = (const float *) (a.q + (head_q + r) * a.q_head);
++#pragma unroll
++                for (int b = 0; b < B; ++b) {
++                    q[r][b]   = qr[b * FA_ONE_SG + lane] * a.scale;
++                    acc[r][b] = 0.0f;
++                }
++                max_s[r] = -FLT_MAX / 2.0f;
++                sum_w[r] = 0.0f;
++            }
++
++            for (int64_t cb = c0; cb < c1; cb += FA_ONE_BLOCK) {
++                // the lanes hold the mask, score and weight of one cell each
++                float m    = 0.0f;
++                bool  live = true;
++                if (a.mask) {
++                    const sycl::half mh = a.mask[cb + lane];
++                    live = sycl::bit_cast<uint16_t>(mh) != 0xFC00; // -inf
++                    m    = live ? (float) mh : 0.0f;
++                    if (!sycl::any_of_group(sg, live)) {
++                        continue;
++                    }
++                }
++
++                float s[R];
++#pragma unroll
++                for (int r = 0; r < R; ++r) {
++                    s[r] = 0.0f;
++                }
++                for (int i0 = 0; i0 < FA_ONE_BLOCK; i0 += UNROLL) {
++                    sycl::vec<sycl::half, B> x[UNROLL];
++#pragma unroll
++                    for (int u = 0; u < UNROLL; ++u) {
++                        x[u] = fa_one_load<B>(sg, (const sycl::half *) (k + (cb + i0 + u) * a.k_cell));
++                    }
++#pragma unroll
++                    for (int u = 0; u < UNROLL; ++u) {
++                        float dot[R] = {};
++#pragma unroll
++                        for (int b = 0; b < B; ++b) {
++                            const float xb = (float) x[u][b];
++#pragma unroll
++                            for (int r = 0; r < R; ++r) {
++                                dot[r] += xb * q[r][b];
++                            }
++                        }
++#pragma unroll
++                        for (int r = 0; r < R; ++r) {
++                            const float d = sycl::reduce_over_group(sg, dot[r], sycl::plus<float>());
++                            s[r] = lane == i0 + u ? d : s[r];
++                        }
++                    }
++                }
++
++                float w[R];
++#pragma unroll
++                for (int r = 0; r < R; ++r) {
++                    const float sr      = live ? s[r] + m : -FLT_MAX / 2.0f;
++                    const float new_max = sycl::max(max_s[r], sycl::reduce_over_group(sg, sr, sycl::maximum<float>()));
++                    const float f       = sycl::exp(sycl::max(max_s[r] - new_max, -100.0f));
++                    w[r]     = live ? sycl::exp(sycl::max(sr - new_max, -100.0f)) : 0.0f;
++                    max_s[r] = new_max;
++                    sum_w[r] = sum_w[r] * f + sycl::reduce_over_group(sg, w[r], sycl::plus<float>());
++#pragma unroll
++                    for (int b = 0; b < B; ++b) {
++                        acc[r][b] *= f;
++                    }
++                }
++
++                for (int i0 = 0; i0 < FA_ONE_BLOCK; i0 += UNROLL) {
++                    sycl::vec<sycl::half, B> x[UNROLL];
++#pragma unroll
++                    for (int u = 0; u < UNROLL; ++u) {
++                        x[u] = fa_one_load<B>(sg, (const sycl::half *) (v + (cb + i0 + u) * a.v_cell));
++                    }
++#pragma unroll
++                    for (int u = 0; u < UNROLL; ++u) {
++                        float wc[R];
++#pragma unroll
++                        for (int r = 0; r < R; ++r) {
++                            wc[r] = sycl::select_from_group(sg, w[r], i0 + u);
++                        }
++#pragma unroll
++                        for (int b = 0; b < B; ++b) {
++                            const float xb = (float) x[u][b];
++#pragma unroll
++                            for (int r = 0; r < R; ++r) {
++                                acc[r][b] += xb * wc[r];
++                            }
++                        }
++                    }
++                }
++            }
++
++#pragma unroll
++            for (int r = 0; r < R; ++r) {
++                float * p = a.part + ((head_q + r) * a.n_chunk + i_chunk) * (D + FA_ONE_META);
++#pragma unroll
++                for (int b = 0; b < B; ++b) {
++                    p[b * FA_ONE_SG + lane] = acc[r][b];
++                }
++                if (lane == 0) {
++                    p[D + 0] = max_s[r];
++                    p[D + 1] = sum_w[r];
++                }
++            }
++        });
++}
++
++static void fa_one_combine(queue_ptr stream, const float * part, float * dst, const int64_t D, const int64_t n_chunk,
++                           const int64_t n_head_q) {
++    stream->submit([&](sycl::handler & cgh) {
++        sycl::local_accessor<float, 1> w(sycl::range<1>(n_chunk), cgh);
++        cgh.parallel_for(
++            sycl::nd_range<2>({ (size_t) n_head_q, (size_t) D }, { 1, (size_t) D }),
++            [=](sycl::nd_item<2> it) [[sycl::reqd_sub_group_size(FA_ONE_SG)]] {
++                const int64_t row = D + FA_ONE_META;
++                const int64_t h   = it.get_group(0);
++                const int64_t d   = it.get_local_id(1);
++                const float * p   = part + h * n_chunk * row;
++
++                float max_s = -FLT_MAX / 2.0f;
++                for (int64_t j = d; j < n_chunk; j += D) {
++                    max_s = sycl::max(max_s, p[j * row + D]);
++                }
++                max_s = sycl::reduce_over_group(it.get_group(), max_s, sycl::maximum<float>());
++
++                float sum = 0.0f;
++                for (int64_t j = d; j < n_chunk; j += D) {
++                    const float f = sycl::exp(sycl::max(p[j * row + D] - max_s, -100.0f));
++                    w[j] = f;
++                    sum += f * p[j * row + D + 1];
++                }
++                sum = sycl::reduce_over_group(it.get_group(), sum, sycl::plus<float>());
++                it.barrier(sycl::access::fence_space::local_space);
++
++                float acc = 0.0f;
++#pragma unroll 8
++                for (int64_t j = 0; j < n_chunk; ++j) {
++                    acc += w[j] * p[j * row + d];
++                }
++                dst[h * D + d] = sum > 0.0f ? acc / sum : 0.0f;
++            });
++    });
++}
++
++bool ggml_sycl_flash_attn_ext_one(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
++    const ggml_tensor * Q    = dst->src[0];
++    const ggml_tensor * K    = dst->src[1];
++    const ggml_tensor * V    = dst->src[2];
++    const ggml_tensor * mask = dst->src[3];
++
++    if (!g_ggml_sycl_fa_one || ggml_sycl_flash_attn_ext_one_scratch(dst) == 0 || dst->src[4]) {
++        return false;
++    }
++    // GGML_SYCL_FA_ONE=2 also uses it on GPUs where it has not been measured
++    const gpu_arch arch = ggml_sycl_info().devices[ctx.device].hw_info.arch;
++    if (g_ggml_sycl_fa_one < 2 && arch != gpu_arch::intel_gpu_pvc && arch != gpu_arch::intel_gpu_pvc_vg) {
++        return false;
++    }
++
++    float scale, max_bias, logit_softcap;
++    memcpy(&scale,         (const float *) dst->op_params + 0, sizeof(float));
++    memcpy(&max_bias,      (const float *) dst->op_params + 1, sizeof(float));
++    memcpy(&logit_softcap, (const float *) dst->op_params + 2, sizeof(float));
++    if (max_bias != 0.0f || logit_softcap != 0.0f) {
++        return false;
++    }
++
++    const int64_t D         = Q->ne[0];
++    const int64_t n_head_q  = Q->ne[2];
++    const int64_t n_head_kv = K->ne[2];
++    const int64_t cells     = K->ne[1];
++    if ((D != 64 && D != 128 && D != 256) || K->ne[0] != D || V->ne[0] != D || V->ne[1] != cells || V->ne[2] != n_head_kv ||
++        K->ne[3] != 1 || V->ne[3] != 1 || cells % FA_ONE_BLOCK != 0 || n_head_q % n_head_kv != 0) {
++        return false;
++    }
++    if (Q->type != GGML_TYPE_F32 || Q->nb[0] != sizeof(float) || Q->nb[2] % sizeof(float) != 0 || dst->type != GGML_TYPE_F32 ||
++        !ggml_is_contiguous(dst)) {
++        return false;
++    }
++    for (const ggml_tensor * t : { K, V }) {
++        // block reads need 4-byte alignment
++        if (t->nb[0] != sizeof(sycl::half) || t->nb[1] % 4 != 0 || t->nb[2] % 4 != 0 || (uintptr_t) t->data % 4 != 0) {
++            return false;
++        }
++    }
++    if (mask && (mask->type != GGML_TYPE_F16 || mask->nb[0] != sizeof(sycl::half) || mask->ne[0] < cells || mask->ne[2] != 1 ||
++                 mask->ne[3] != 1)) {
++        return false;
++    }
++
++    const ggml_sycl_fattn_extra extra = ggml_sycl_fattn_get_extra(dst);
++    if (!extra.part_buffer_ptr) {
++        return false;
++    }
++
++    const int64_t ratio = n_head_q / n_head_kv;
++    const int     max_r = D == 256 ? 2 : 4;
++    int           R     = max_r;
++    while (ratio % R != 0) {
++        --R;
++    }
++    const int64_t groups_per_head = ratio / R;
++
++    // chunks of whole blocks, not more of them than the reservation and the hardware threads allow
++    const int64_t max_chunks = std::min(fa_one_max_chunks(cells, n_head_q),
++                                        std::max<int64_t>(1, FA_ONE_MAX_THREADS / (n_head_kv * groups_per_head)));
++    // small chunks finish sooner, but each one adds work to the second kernel. Measured on a Max 1100 with 8 and 16 cache heads
++    // and 256 to 8192 cells: 16 cells are best up to about 768 chunks per layer, 32 above that.
++    int64_t chunk = g_ggml_sycl_fa_one_chunk;
++    if (chunk <= 0) {
++        chunk = (cells / 16) * n_head_kv * groups_per_head <= 768 ? 16 : 32;
++    }
++    chunk = std::max<int64_t>(FA_ONE_MIN_CHUNK, GGML_PAD(chunk, (int64_t) FA_ONE_BLOCK));
++    chunk = std::max<int64_t>(chunk, GGML_PAD((cells + max_chunks - 1) / max_chunks, (int64_t) FA_ONE_BLOCK));
++
++    fa_one_args a;
++    a.q       = (const char *) Q->data;
++    a.k       = (const char *) K->data;
++    a.v       = (const char *) V->data;
++    a.mask    = mask ? (const sycl::half *) mask->data : nullptr;
++    a.part    = (float *) extra.part_buffer_ptr;
++    a.q_head  = Q->nb[2];
++    a.k_cell  = K->nb[1];
++    a.k_head  = K->nb[2];
++    a.v_cell  = V->nb[1];
++    a.v_head  = V->nb[2];
++    a.cells   = cells;
++    a.chunk   = chunk;
++    a.n_chunk = (cells + chunk - 1) / chunk;
++    a.scale   = scale;
++
++    scope_op_debug_print scope_dbg_print(__func__, dst, /*num_src=*/4);
++    queue_ptr stream = ctx.stream();
++
++    const auto run = [&](auto r, auto b) { fa_one_chunks<r(), b()>(stream, a, n_head_kv, groups_per_head); };
++    const auto pick = [&](auto b) {
++        switch (R) {
++            case 1: run(std::integral_constant<int, 1>{}, b); break;
++            case 2: run(std::integral_constant<int, 2>{}, b); break;
++            case 3: if constexpr (b() < 16) { run(std::integral_constant<int, 3>{}, b); } break;
++            case 4: if constexpr (b() < 16) { run(std::integral_constant<int, 4>{}, b); } break;
++        }
++    };
++    switch (D) {
++        case  64: pick(std::integral_constant<int, 4>{});  break;
++        case 128: pick(std::integral_constant<int, 8>{});  break;
++        case 256: pick(std::integral_constant<int, 16>{}); break;
++    }
++    fa_one_combine(stream, a.part, (float *) dst->data, D, a.n_chunk, n_head_q);
++    return true;
++}
+diff --git a/ggml/src/ggml-sycl/fattn-one.hpp b/ggml/src/ggml-sycl/fattn-one.hpp
+new file mode 100644
+index 0000000..92c8a6f
+--- /dev/null
++++ b/ggml/src/ggml-sycl/fattn-one.hpp
+@@ -0,0 +1,13 @@
++#ifndef GGML_SYCL_FATTN_ONE_HPP
++#define GGML_SYCL_FATTN_ONE_HPP
++
++#include "common.hpp"
++
++// Flash attention of one query token on an f16 cache, with the cells of a head split over many hardware threads.
++// Floats of scratch that the node may need, 0 if it can never use this kernel.
++size_t ggml_sycl_flash_attn_ext_one_scratch(const ggml_tensor * dst);
++
++// Returns false without side effects if the node does not fit.
++bool ggml_sycl_flash_attn_ext_one(ggml_backend_sycl_context & ctx, ggml_tensor * dst);
++
++#endif // GGML_SYCL_FATTN_ONE_HPP
+diff --git a/ggml/src/ggml-sycl/fattn.cpp b/ggml/src/ggml-sycl/fattn.cpp
+index 0395ca3..7f45d49 100644
+--- a/ggml/src/ggml-sycl/fattn.cpp
++++ b/ggml/src/ggml-sycl/fattn.cpp
+@@ -21,6 +21,7 @@
+ #include "fattn-onednn.hpp"
+ #include "fattn-sparse.hpp"
+ #include "fattn-dpas.hpp"
++#include "fattn-one.hpp"
+ 
+ #define FATTN_VEC_CASE(D, type_K, type_V)                                                                        \
+     {                                                                                                            \
+@@ -325,6 +326,11 @@ void ggml_sycl_flash_attn_ext(ggml_backend_sycl_context & ctx, ggml_tensor * dst
+         return;
+     }
+ 
++    // one token on an f16 cache
++    if (ggml_sycl_flash_attn_ext_one(ctx, dst)) {
++        return;
++    }
++
+     // n_kv watchdog: log when n_kv differs from the last FA call with
+     // the same D — helps detect cache-truncation issues.
+     static int nkv_debug = ggml_sycl_get_env("GGML_SYCL_MKL_FA_DEBUG", 0);
+@@ -500,6 +506,7 @@ ggml_sycl_fattn_extra ggml_sycl_fattn_get_extra(const ggml_tensor * dst) {
+                        : ggml_sycl_fattn_reserve_halves(extra, need_V);
+     extra.scale_buffer_ptr = ggml_sycl_fattn_reserve_halves(extra, need_scale);
+     extra.out_buffer_ptr   = ggml_sycl_fattn_reserve_halves(extra, need_out);
++    extra.part_buffer_ptr  = ggml_sycl_fattn_reserve_halves(extra, 2 * ggml_sycl_flash_attn_ext_one_scratch(dst));
+ 
+     return extra;
+ }
+diff --git a/ggml/src/ggml-sycl/fattn.hpp b/ggml/src/ggml-sycl/fattn.hpp
+index cfecf80..aa7277b 100644
+--- a/ggml/src/ggml-sycl/fattn.hpp
++++ b/ggml/src/ggml-sycl/fattn.hpp
+@@ -29,6 +29,7 @@ struct ggml_sycl_fattn_extra {
+     uintptr_t Q_buffer_ptr     = 0;   // dense F16 copy of Q, oneDNN only
+     uintptr_t scale_buffer_ptr = 0;   // the softmax scale as an F16 scalar, oneDNN only
+     uintptr_t out_buffer_ptr   = 0;   // F16 SDPA output before conversion to F32, oneDNN only
++    uintptr_t part_buffer_ptr  = 0;   // F32 sums per chunk of cells, single-token kernel only
+     uintptr_t end              = 0;   // one past the last reserved byte; sizes the allocation
+ };
+ 
 diff --git a/ggml/src/ggml-sycl/gemm.hpp b/ggml/src/ggml-sycl/gemm.hpp
 index f6e153c..7ed8f27 100644
 --- a/ggml/src/ggml-sycl/gemm.hpp
@@ -93,7 +503,7 @@ index f6e153c..7ed8f27 100644
  #ifdef GGML_SYCL_F16
          primitive_attr.set_fpmath_mode(dnnl::fpmath_mode::f16);
 diff --git a/ggml/src/ggml-sycl/ggml-sycl.cpp b/ggml/src/ggml-sycl/ggml-sycl.cpp
-index 1ed3f87..c2ac19c 100644
+index 1ed3f87..199dc81 100644
 --- a/ggml/src/ggml-sycl/ggml-sycl.cpp
 +++ b/ggml/src/ggml-sycl/ggml-sycl.cpp
 @@ -106,6 +106,7 @@ int g_ggml_sycl_fa_tile_debug = 0;
@@ -104,7 +514,7 @@ index 1ed3f87..c2ac19c 100644
  int g_ggml_sycl_fa_onednn = 1;
  int g_ggml_sycl_fa_onednn_max_kv = 0;
  int g_ggml_sycl_enable_mkl_fa = 1;
-@@ -115,6 +116,14 @@ int g_ggml_sycl_memtrace_step = 64;
+@@ -115,6 +116,15 @@ int g_ggml_sycl_memtrace_step = 64;
  int g_ggml_sycl_enable_vmm = 1;
  int g_ggml_sycl_enable_fusion = 1;
  int g_ggml_sycl_fuse_conv_window = 1;
@@ -116,10 +526,11 @@ index 1ed3f87..c2ac19c 100644
 +int g_ggml_sycl_attn_kq = 1;
 +int g_ggml_sycl_fuse_attn_v = 1;
 +int g_ggml_sycl_fuse_situ = 1;
++int g_ggml_sycl_fuse_rope_cache = 1;
  int g_ggml_sycl_enable_esimd = 1;
  int g_ggml_sycl_mmid_esimd = 1;
  int g_ggml_sycl_mmvq_wide = 1;
-@@ -443,6 +452,7 @@ static void ggml_check_sycl() try {
+@@ -443,6 +453,7 @@ static void ggml_check_sycl() try {
          g_ggml_sycl_enable_optimize = ggml_sycl_get_env("GGML_SYCL_ENABLE_OPT", 1);
          g_ggml_sycl_enable_graph = ggml_sycl_get_env("GGML_SYCL_ENABLE_GRAPH", 0);
          g_ggml_sycl_enable_dnn = ggml_sycl_get_env("GGML_SYCL_ENABLE_DNN", 1);
@@ -127,7 +538,7 @@ index 1ed3f87..c2ac19c 100644
          g_ggml_sycl_fa_onednn = ggml_sycl_get_env("GGML_SYCL_FA_ONEDNN", 1);
          g_ggml_sycl_fa_onednn_max_kv = ggml_sycl_get_env("GGML_SYCL_FA_ONEDNN_MAX_KV", 0);
          g_ggml_sycl_enable_mkl_fa = ggml_sycl_get_env("GGML_SYCL_ENABLE_MKL_FA", 1);
-@@ -452,6 +462,14 @@ static void ggml_check_sycl() try {
+@@ -452,6 +463,17 @@ static void ggml_check_sycl() try {
          g_ggml_sycl_enable_vmm = ggml_sycl_get_env("GGML_SYCL_ENABLE_VMM", 1);
          g_ggml_sycl_enable_fusion = ggml_sycl_get_env("GGML_SYCL_ENABLE_FUSION", 1);
          g_ggml_sycl_fuse_conv_window = ggml_sycl_get_env("GGML_SYCL_FUSE_CONV_WINDOW", 1);
@@ -139,10 +550,13 @@ index 1ed3f87..c2ac19c 100644
 +        g_ggml_sycl_attn_kq = ggml_sycl_get_env("GGML_SYCL_ATTN_KQ", 1);
 +        g_ggml_sycl_fuse_attn_v = ggml_sycl_get_env("GGML_SYCL_FUSE_ATTN_V", 1);
 +        g_ggml_sycl_fuse_situ = ggml_sycl_get_env("GGML_SYCL_FUSE_SITU", 1);
++        g_ggml_sycl_fuse_rope_cache = ggml_sycl_get_env("GGML_SYCL_FUSE_ROPE_CACHE", 1);
++        g_ggml_sycl_fa_one = ggml_sycl_get_env("GGML_SYCL_FA_ONE", 1);
++        g_ggml_sycl_fa_one_chunk = ggml_sycl_get_env("GGML_SYCL_FA_ONE_CHUNK", 0);
          g_ggml_sycl_enable_esimd = ggml_sycl_get_env("GGML_SYCL_ENABLE_ESIMD", 1);
          g_ggml_sycl_mmid_esimd = ggml_sycl_get_env("GGML_SYCL_MMID_ESIMD", 1);
          g_ggml_sycl_mmvq_wide = ggml_sycl_get_env("GGML_SYCL_MMVQ_WIDE", 1);
-@@ -2673,6 +2691,27 @@ static void scale_f32_sycl(const float *x, float *dst, const float scale, const
+@@ -2673,6 +2695,27 @@ static void scale_f32_sycl(const float *x, float *dst, const float scale, const
  }
  
  
@@ -170,7 +584,7 @@ index 1ed3f87..c2ac19c 100644
  static void sum_rows_f32_sycl(const float *x, float *dst, const int ncols,
                                const int nrows, queue_ptr stream) {
      const sycl::range<3> block_dims(1, 1, WARP_SIZE);
-@@ -3291,6 +3330,44 @@ catch (sycl::exception const &exc) {
+@@ -3291,6 +3334,44 @@ catch (sycl::exception const &exc) {
  #if GGML_SYCL_DNNL
  // F32 GEMMs below this size (row_diff * src1_ncols * ne10) call oneMKL directly instead of oneDNN
  static constexpr int64_t SYCL_F32_DNNL_MIN_GEMM_FLOPS = 256 * 256 * 256;
@@ -215,7 +629,7 @@ index 1ed3f87..c2ac19c 100644
  #endif
  
  inline void ggml_sycl_op_mul_mat_sycl(
-@@ -3443,6 +3520,15 @@ inline void ggml_sycl_op_mul_mat_sycl(
+@@ -3443,6 +3524,15 @@ inline void ggml_sycl_op_mul_mat_sycl(
  #if GGML_SYCL_DNNL
              const int64_t gemm_flops = (int64_t)row_diff * src1_ncols * ne10;
              const bool use_mkl_direct = gemm_flops < SYCL_F32_DNNL_MIN_GEMM_FLOPS;
@@ -231,7 +645,7 @@ index 1ed3f87..c2ac19c 100644
              if (g_ggml_sycl_enable_dnn && !use_mkl_direct && ggml_sycl_dnnl_has_optimized_gemm(ggml_sycl_get_device())) {
                  DnnlGemmWrapper::row_gemm(ctx, row_diff, src1_ncols, ne10, src0_ddf_i,
                                            DnnlGemmWrapper::to_dt<float>(), src1_ddf1_i, DnnlGemmWrapper::to_dt<float>(),
-@@ -3662,6 +3748,11 @@ inline void ggml_sycl_op_scale(ggml_backend_sycl_context & ctx, ggml_tensor * ds
+@@ -3662,6 +3752,11 @@ inline void ggml_sycl_op_scale(ggml_backend_sycl_context & ctx, ggml_tensor * ds
      memcpy(&scale, (float *) dst->op_params + 0, sizeof(float));
      memcpy(&bias,  (float *) dst->op_params + 1, sizeof(float));
  
@@ -243,7 +657,7 @@ index 1ed3f87..c2ac19c 100644
      // the kernel indexes in 32-bit
      GGML_ASSERT(ggml_nelements(dst->src[0]) <= INT32_MAX);
  
-@@ -4065,6 +4156,149 @@ static void ggml_sycl_group_norm(ggml_backend_sycl_context & ctx, ggml_tensor *
+@@ -4065,6 +4160,149 @@ static void ggml_sycl_group_norm(ggml_backend_sycl_context & ctx, ggml_tensor *
      ggml_sycl_op_group_norm(ctx, dst);
  }
  
@@ -393,7 +807,7 @@ index 1ed3f87..c2ac19c 100644
  static void ggml_sycl_mul_mat_vec_p021(ggml_backend_sycl_context & ctx, const ggml_tensor *src0,
                                         const ggml_tensor *src1,
                                         ggml_tensor *dst) try {
-@@ -5274,7 +5508,9 @@ static void ggml_sycl_mul_mat(ggml_backend_sycl_context & ctx, const ggml_tensor
+@@ -5274,7 +5512,9 @@ static void ggml_sycl_mul_mat(ggml_backend_sycl_context & ctx, const ggml_tensor
          if (src0->ne[3] == 1 && src1->ne[3] == 1) {
              // KQ single-batch
              // mmv p021 was specific for these dimensions
@@ -404,7 +818,7 @@ index 1ed3f87..c2ac19c 100644
          } else {
              // The kernel from the if path is faster for that specific case, but does not support all mul mats.
              ggml_sycl_mul_mat_batched_sycl(ctx, src0, src1, dst);
-@@ -6871,6 +7107,1114 @@ static int ggml_sycl_try_gdn_cache_fusion(const ggml_cgraph * cgraph, int node_i
+@@ -6871,6 +7111,1166 @@ static int ggml_sycl_try_gdn_cache_fusion(const ggml_cgraph * cgraph, int node_i
      return skip;
  }
  
@@ -1324,6 +1738,58 @@ index 1ed3f87..c2ac19c 100644
 +    return true;
 +}
 +
++// ROPE -> VIEW -> SET_ROWS: rotates the keys straight into the KV cache. Conditions as in ggml_cuda_should_fuse_rope_set_rows(),
++// plus those of the SYCL kernels.
++static bool ggml_sycl_rope_cache_fused(ggml_backend_sycl_context & ctx, ggml_cgraph * cgraph, int idx) {
++    if (!g_ggml_sycl_enable_fusion || !g_ggml_sycl_fuse_rope_cache || idx + 2 >= cgraph->n_nodes) {
++        return false;
++    }
++    ggml_tensor *       rope     = cgraph->nodes[idx];
++    const ggml_tensor * view     = cgraph->nodes[idx + 1];
++    ggml_tensor *       set_rows = cgraph->nodes[idx + 2];
++    if (rope->op != GGML_OP_ROPE || view->op != GGML_OP_VIEW || set_rows->op != GGML_OP_SET_ROWS || view->src[0] != rope ||
++        view->view_src != rope || view->view_offs != 0 || set_rows->src[0] != view) {
++        return false;
++    }
++
++    const ggml_tensor * x    = rope->src[0];
++    const ggml_tensor * rows = set_rows->src[1];
++    // an f32 or f16 rope into an f16 cache, or an f32 rope into an f32 cache
++    if (rope->type != x->type || (x->type != GGML_TYPE_F32 && x->type != GGML_TYPE_F16) ||
++        (set_rows->type != GGML_TYPE_F16 && (set_rows->type != GGML_TYPE_F32 || x->type != GGML_TYPE_F32))) {
++        return false;
++    }
++    if (rows->type != GGML_TYPE_I64 || !ggml_is_contiguous(rows) || ggml_nelements(rows) != rope->ne[2]) {
++        return false;
++    }
++    // the view flattens the heads, one row per token
++    if (rope->ne[3] != 1 || !ggml_is_contiguous(rope) || !ggml_is_contiguous(view) || view->ne[0] != rope->ne[0] * rope->ne[1] ||
++        view->ne[1] != rope->ne[2] || set_rows->ne[2] != 1 || set_rows->ne[3] != 1 ||
++        set_rows->nb[0] != ggml_type_size(set_rows->type)) {
++        return false;
++    }
++    // the kernels index with int
++    if (ggml_nbytes(set_rows) / ggml_type_size(set_rows->type) > (size_t) INT_MAX) {
++        return false;
++    }
++    const int mode = ((const int32_t *) rope->op_params)[2];
++    if (mode != GGML_ROPE_TYPE_NORMAL && mode != GGML_ROPE_TYPE_NEOX && mode != GGML_ROPE_TYPE_MROPE &&
++        mode != GGML_ROPE_TYPE_IMROPE) {
++        return false;
++    }
++    if ((set_rows->buffer && ggml_backend_buffer_is_sycl_split(set_rows->buffer)) ||
++        ggml_sycl_tensors_overlap(x, set_rows) || ggml_sycl_tensors_overlap(rope->src[1], set_rows) ||
++        ggml_sycl_tensors_overlap(rows, set_rows) || (rope->src[2] && ggml_sycl_tensors_overlap(rope->src[2], set_rows))) {
++        return false;
++    }
++    if (!ggml_can_fuse_subgraph(cgraph, idx, { GGML_OP_ROPE, GGML_OP_VIEW, GGML_OP_SET_ROWS }, { idx + 2 })) {
++        return false;
++    }
++
++    ggml_sycl_rope_fused(ctx, rope, set_rows);
++    return true;
++}
++
 +// situ(g, u) = (s1*tanh(s0*g + b0) + b1)*sigmoid(g)*(s3*tanh(s2*u + b2) + b3), with s and b of the four SCALE nodes
 +struct ggml_sycl_situ_match {
 +    const ggml_tensor * gate = nullptr;
@@ -1519,7 +1985,7 @@ index 1ed3f87..c2ac19c 100644
  static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * sycl_ctx, ggml_cgraph * cgraph) {
      ggml_sycl_conv_window_match conv_window;
      for (int i = 0; i < cgraph->n_nodes; i++) {
-@@ -6882,6 +8226,22 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
+@@ -6882,6 +8282,22 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
              continue;
          }
  
@@ -1542,7 +2008,7 @@ index 1ed3f87..c2ac19c 100644
          // Run the window and cache updates at the convolution.
          if (conv_window.concat == nullptr && node->op == GGML_OP_CONCAT &&
              ggml_sycl_match_conv_window(cgraph, i, conv_window)) {
-@@ -6900,6 +8260,37 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
+@@ -6900,6 +8316,42 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
              }
          }
  
@@ -1569,6 +2035,11 @@ index 1ed3f87..c2ac19c 100644
 +            }
 +        }
 +
++        if (node->op == GGML_OP_ROPE && ggml_sycl_rope_cache_fused(*sycl_ctx, cgraph, i)) {
++            i += 2;
++            continue;
++        }
++
 +        if (node->op == GGML_OP_SCALE) {
 +            ggml_sycl_situ_match situ;
 +            if (ggml_sycl_match_situ(cgraph, i, situ) && ggml_sycl_situ_fused(*sycl_ctx, situ)) {
@@ -1580,7 +2051,7 @@ index 1ed3f87..c2ac19c 100644
          const int nodes_to_skip = ggml_sycl_fuse(*sycl_ctx, cgraph, i);
          if (nodes_to_skip != 0) {
              i += nodes_to_skip;
-@@ -7386,6 +8777,75 @@ static void ggml_backend_sycl_graph_optimize(ggml_backend_t backend, ggml_cgraph
+@@ -7386,6 +8838,75 @@ static void ggml_backend_sycl_graph_optimize(ggml_backend_t backend, ggml_cgraph
                                                ggml_backend_graph_optimize_params * params) {
      GGML_UNUSED(backend);
      for (int i = 0; i < cgraph->n_nodes; ++i) {
@@ -1656,7 +2127,7 @@ index 1ed3f87..c2ac19c 100644
          ggml_sycl_conv_window_match match;
          if (cgraph->nodes[i]->op != GGML_OP_CONCAT || !ggml_sycl_match_conv_window(cgraph, i, match)) {
              continue;
-@@ -7855,8 +9315,9 @@ static bool do_ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, cons
+@@ -7855,8 +9376,9 @@ static bool do_ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, cons
          case GGML_OP_RMS_NORM_BACK:
              return ggml_is_contiguous(op->src[0]);
          case GGML_OP_SCALE:
@@ -1668,6 +2139,142 @@ index 1ed3f87..c2ac19c 100644
          case GGML_OP_CONT:
              return true;
          case GGML_OP_TRI:
+diff --git a/ggml/src/ggml-sycl/rope.cpp b/ggml/src/ggml-sycl/rope.cpp
+index b41c1a8..9abbe31 100644
+--- a/ggml/src/ggml-sycl/rope.cpp
++++ b/ggml/src/ggml-sycl/rope.cpp
+@@ -161,15 +161,16 @@ static void rope_neox(const T *x, D *dst, const int ne00, const int ne01,
+     dst[idst + n_offs / 2 + n_dims / 2] = ggml_sycl_cast<D>(x0 * sin_theta + x1 * cos_theta);
+ }
+ 
+-template <bool forward, bool has_ff, typename T>
+-static void rope_multi(const T *x, T *dst, const int ne00, const int ne01,
++template <bool forward, bool has_ff, typename T, typename D>
++static void rope_multi(const T *x, D *dst, const int ne00, const int ne01,
+                        const int ne02, const int s01, const int s02,
+                        const int s03, const int s1, const int s2, const int s3,
+                        const int n_dims, const int n_offs, const int32_t *pos,
+                        const float freq_scale, const float ext_factor,
+                        const float attn_factor, const rope_corr_dims corr_dims,
+                        const float theta_scale, const float *freq_factors,
+-                       const mrope_sections sections, const bool is_imrope) {
++                       const mrope_sections sections, const bool is_imrope,
++                       const int64_t *row_indices, const int set_rows_stride) {
+     auto item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
+     const int i0 = 2 * (item_ct1.get_local_range(1) * item_ct1.get_group(1) +
+                         item_ct1.get_local_id(1));
+@@ -188,9 +189,14 @@ static void rope_multi(const T *x, T *dst, const int ne00, const int ne01,
+     int idst = i0 / 2 + i1 * s1 + i2 * s2 + i3 * s3;
+     const int ix = i0 / 2 + i1 * s01 + i2 * s02 + i3 * s03;
+ 
++    if (set_rows_stride != 0) {
++        idst = i1 * s1 + i0 / 2;
++        idst += row_indices[i2] * set_rows_stride;
++    }
++
+     if (i0 < n_offs || i0 >= n_offs + n_dims) {
+-        dst[idst + i0 / 2 + 0] = x[ix + i0 / 2 + 0];
+-        dst[idst + i0 / 2 + 1] = x[ix + i0 / 2 + 1];
++        dst[idst + i0 / 2 + 0] = ggml_sycl_cast<D>(x[ix + i0 / 2 + 0]);
++        dst[idst + i0 / 2 + 1] = ggml_sycl_cast<D>(x[ix + i0 / 2 + 1]);
+ 
+         return;
+     }
+@@ -237,8 +243,8 @@ static void rope_multi(const T *x, T *dst, const int ne00, const int ne01,
+     const float x0 = x[ix + n_offs / 2 + 0];
+     const float x1 = x[ix + n_offs / 2 + n_dims / 2];
+ 
+-    dst[idst + n_offs / 2 + 0] = x0 * cos_theta - x1 * sin_theta;
+-    dst[idst + n_offs / 2 + n_dims / 2] = x0 * sin_theta + x1 * cos_theta;
++    dst[idst + n_offs / 2 + 0] = ggml_sycl_cast<D>(x0 * cos_theta - x1 * sin_theta);
++    dst[idst + n_offs / 2 + n_dims / 2] = ggml_sycl_cast<D>(x0 * sin_theta + x1 * cos_theta);
+ }
+ 
+ template <bool forward, bool has_ff, typename T>
+@@ -378,16 +384,17 @@ rope_neox_sycl(const T *x, D *dst, const int ne00, const int ne01,
+     }
+ }
+ 
+-template <bool forward, typename T>
++template <bool forward, typename T, typename D>
+ static void
+-rope_multi_sycl(const T *x, T *dst, const int ne00, const int ne01,
++rope_multi_sycl(const T *x, D *dst, const int ne00, const int ne01,
+                 const int ne02, const int s01, const int s02, const int s03,
+                 const int s1, const int s2, const int s3, const int n_dims,
+                 const int n_offs, const int nr, const int32_t *pos, const float freq_scale,
+                 const float freq_base, const float ext_factor,
+                 const float attn_factor, const rope_corr_dims corr_dims,
+                 const float *freq_factors, const mrope_sections sections,
+-                const bool is_imrope, dpct::queue_ptr stream) {
++                const bool is_imrope, const int64_t *row_indices,
++                const int set_rows_stride, dpct::queue_ptr stream) {
+     GGML_ASSERT(ne00 % 2 == 0);
+     const dpct::dim3 block_dims(1, SYCL_ROPE_BLOCK_SIZE, 1);
+     const int n_blocks_x =
+@@ -401,20 +408,22 @@ rope_multi_sycl(const T *x, T *dst, const int ne00, const int ne01,
+             sycl::nd_range<3>(block_nums * block_dims, block_dims),
+             [=](sycl::nd_item<3> item_ct1) {
+                 GGML_UNUSED(item_ct1);
+-                rope_multi<forward, false, T>(
++                rope_multi<forward, false>(
+                     x, dst, ne00, ne01, ne02, s01, s02, s03, s1, s2, s3, n_dims,
+                     n_offs, pos, freq_scale, ext_factor, attn_factor, corr_dims,
+-                    theta_scale, freq_factors, sections, is_imrope);
++                    theta_scale, freq_factors, sections, is_imrope, row_indices,
++                    set_rows_stride);
+             });
+     } else {
+         stream->parallel_for(
+             sycl::nd_range<3>(block_nums * block_dims, block_dims),
+             [=](sycl::nd_item<3> item_ct1) {
+                 GGML_UNUSED(item_ct1);
+-                rope_multi<forward, true, T>(
++                rope_multi<forward, true>(
+                     x, dst, ne00, ne01, ne02, s01, s02, s03, s1, s2, s3, n_dims,
+                     n_offs, pos, freq_scale, ext_factor, attn_factor, corr_dims,
+-                    theta_scale, freq_factors, sections, is_imrope);
++                    theta_scale, freq_factors, sections, is_imrope, row_indices,
++                    set_rows_stride);
+             });
+     }
+ }
+@@ -575,18 +584,24 @@ void ggml_sycl_op_rope_impl(ggml_backend_sycl_context &ctx, ggml_tensor *dst,
+         }
+     } else if (is_mrope && !is_vision) {
+         GGML_SYCL_DEBUG("%s: mrope path\n", __func__);
+-        if (src0->type == GGML_TYPE_F32) {
+-            rope_multi_sycl<forward>((const float *)src0_d, (float *)dst_d,
+-                                     ne00, ne01, ne02, s01, s02, s03, s1, s2,
+-                                     s3, n_dims, n_offs, nr, pos, freq_scale, freq_base,
+-                                     ext_factor, attn_factor, corr_dims,
+-                                     freq_factors, sections, is_imrope, stream);
+-        } else if (src0->type == GGML_TYPE_F16) {
++        if (src0->type == GGML_TYPE_F32 && dst_type == GGML_TYPE_F32) {
+             rope_multi_sycl<forward>(
+-                (const sycl::half *)src0_d, (sycl::half *)dst_d, ne00, ne01,
+-                ne02, s01, s02, s03, s1, s2, s3, n_dims, n_offs, nr, pos, freq_scale,
+-                freq_base, ext_factor, attn_factor, corr_dims, freq_factors,
+-                sections, is_imrope, stream);
++                (const float *)src0_d, (float *)dst_d, ne00, ne01, ne02, s01, s02,
++                s03, s1, s2, s3, n_dims, n_offs, nr, pos, freq_scale, freq_base,
++                ext_factor, attn_factor, corr_dims, freq_factors, sections,
++                is_imrope, row_indices, set_rows_stride, stream);
++        } else if (src0->type == GGML_TYPE_F32 && dst_type == GGML_TYPE_F16) {
++            rope_multi_sycl<forward>(
++                (const float *)src0_d, (sycl::half *)dst_d, ne00, ne01, ne02, s01, s02,
++                s03, s1, s2, s3, n_dims, n_offs, nr, pos, freq_scale, freq_base,
++                ext_factor, attn_factor, corr_dims, freq_factors, sections,
++                is_imrope, row_indices, set_rows_stride, stream);
++        } else if (src0->type == GGML_TYPE_F16 && dst_type == GGML_TYPE_F16) {
++            rope_multi_sycl<forward>(
++                (const sycl::half *)src0_d, (sycl::half *)dst_d, ne00, ne01, ne02, s01, s02,
++                s03, s1, s2, s3, n_dims, n_offs, nr, pos, freq_scale, freq_base,
++                ext_factor, attn_factor, corr_dims, freq_factors, sections,
++                is_imrope, row_indices, set_rows_stride, stream);
+         } else {
+             GGML_ABORT("Fatal error: Tensor type unsupported!");
+         }
 diff --git a/ggml/src/ggml-sycl/softmax.cpp b/ggml/src/ggml-sycl/softmax.cpp
 index 67ea282..e2388a2 100644
 --- a/ggml/src/ggml-sycl/softmax.cpp
@@ -2828,7 +3435,7 @@ index 0000000..59fe406
 +    res->t_logits = cur;
 +}
 diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
-index 7e6c63a..8dc81b7 100644
+index 7e6c63a..87a0805 100644
 --- a/tests/test-backend-ops.cpp
 +++ b/tests/test-backend-ops.cpp
 @@ -4828,6 +4828,8 @@ struct test_situ : public test_case {
@@ -3096,7 +3703,26 @@ index 7e6c63a..8dc81b7 100644
      test_cases.emplace_back(new test_soft_max(GGML_TYPE_F32, {4,   1023, 1, 1}, false,  false, GGML_TYPE_F32, {1, 1}, 1.0f, 0.0f));
      test_cases.emplace_back(new test_soft_max(GGML_TYPE_F32, {643251, 3, 1, 1}, false,  false, GGML_TYPE_F32, {1, 1}, 1.0f, 0.0f));
      test_cases.emplace_back(new test_soft_max(GGML_TYPE_F32, {16, 65537, 1, 1}));
-@@ -15969,6 +16166,20 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+@@ -15412,6 +15609,18 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+     }
+ 
+     // asymmetric head_dim (hsk != hsv) with one or both sides not 64-aligned
++    // one token on a KV cache, in the layout of a chat: [D, H, cells] permuted, head sizes and head ratios of common models
++    for (int64_t kv : { 32, 256, 1024, 1536, 8192 }) {
++        for (bool mask : { true, false }) {
++            for (std::array<int64_t, 3> c : { std::array<int64_t, 3>{ 128, 8, 4 }, { 128, 16, 1 }, { 128, 4, 2 }, { 128, 4, 3 }, { 128, 8, 8 },
++                                              { 64, 8, 4 }, { 64, 12, 1 }, { 256, 4, 2 }, { 256, 2, 4 }, { 256, 4, 1 } }) {
++                test_cases.emplace_back(new test_flash_attn_ext(c[0], c[0], c[1], {c[2], 1}, kv, 1, mask, false, 0, 0, GGML_PREC_F32,
++                                                                GGML_TYPE_F16, GGML_TYPE_F16, {0, 2, 1, 3}));
++            }
++        }
++        test_cases.emplace_back(new test_flash_attn_ext_large_logits(128, 128, 8, std::array<int64_t, 2>{4, 1}, kv, 1, true, false, 0.0f, 0.0f, GGML_PREC_F32,
++                                                                     GGML_TYPE_F16, GGML_TYPE_F16, std::array<int32_t, 4>{0, 2, 1, 3}));
++    }
+     test_cases.emplace_back(new test_flash_attn_ext(72, 64, 4, {1, 1}, 256, 2, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
+     test_cases.emplace_back(new test_flash_attn_ext(64, 72, 4, {1, 1}, 256, 2, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
+     test_cases.emplace_back(new test_flash_attn_ext(65, 67, 4, {1, 1}, 113, 75, true, true, 8.0f, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false, 0, 3));
+@@ -15969,6 +16178,20 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
      test_cases.emplace_back(new test_moe_reduce(63,   12, 33, true,  true, true));
      test_cases.emplace_back(new test_moe_reduce(2048, 15, 40, false, true));
      test_cases.emplace_back(new test_moe_reduce(2048, 16, 32, false, true));
