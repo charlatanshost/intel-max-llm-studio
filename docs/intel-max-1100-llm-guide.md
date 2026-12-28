@@ -222,7 +222,7 @@ drafted tokens needs. Each token gets its own chunks. They read the same cells, 
 | 5,000 | 33.8 -> 23.7 ms | 97.2 -> 69.4 ms |
 | 8,000 | 40.9 -> 25.4 ms | not measured |
 
-With exact weights its output matches one token at a time to a normalized squared error of 1e-5 or better at 48 positions, against
+With exact weights its output matches one token at a time to a normalized squared error of 5e-5 or better at 48 positions, against
 up to 7e-2 with the original kernels. `GGML_SYCL_FA_ONE_TOKENS` sets the most tokens per pass (default 8, up to 16).
 
 **Rotary position into the cache.** The backend had a combined kernel for this that nothing called. The patch connects it
