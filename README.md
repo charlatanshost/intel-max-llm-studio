@@ -25,13 +25,19 @@ and chat, all in one browser window. The aim is to run models as their authors d
 
 ## Setup
 
-You need a working Intel GPU driver, Python 3.12 and the oneAPI toolkit.
+You need a working Intel GPU driver, Python 3.12 or newer and the oneAPI toolkit. Then:
 
-1. Create a virtual environment called `xpu-env` and install [requirements.txt](requirements.txt).
-2. Build the patched llama.cpp in `llama.cpp/build-det`, following the [guide](docs/intel-max-1100-llm-guide.md#building-the-patched-llamacpp).
-   The folder name is set by `SYCL_BIN` in [gguf_engine.py](server/gguf_engine.py).
-3. Put single-file `.gguf` models in `gguf/` and Hugging Face model folders in `models/`.
-4. Run `xpu-env/bin/python server/server.py` with `MODELS_DIR` set to your `models` folder, then open <http://localhost:8001>.
+```bash
+./setup.sh --check   # shows what is ready and what is missing, changes nothing
+./setup.sh           # does the rest
+```
+
+It installs the Python packages, builds the patched llama.cpp, and adds the service and an app icon. It skips anything that
+is already done, and asks before using sudo. **It has not been run from start to finish on a fresh machine yet.**
+
+Put single-file `.gguf` models in `gguf/` and Hugging Face model folders in `models/`, then open <http://localhost:8001>.
+To do the steps by hand, see the [guide](docs/intel-max-1100-llm-guide.md#building-the-patched-llamacpp) and the
+[service notes](deploy/README.md).
 
 **Security:** the server accepts connections from your whole network and has no login. Use a firewall if you do not
 want others on the network to reach it.

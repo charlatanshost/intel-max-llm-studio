@@ -1,0 +1,139 @@
+#!/usr/bin/env bash
+# Sets up Local LLM Studio on a machine with an Intel Data Center GPU Max card.
+#   ./setup.sh           do every step that is not done yet
+#   ./setup.sh --check   only report what is ready and what is missing
+# Run it as your normal user. Only the service step uses sudo, and it asks first.
+set -euo pipefail
+
+ROOT=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
+SVC=local-llm-xpu
+UNIT=/etc/systemd/system/$SVC.service
+SETVARS=/opt/intel/oneapi/setvars.sh
+LLAMA_REPO=https://github.com/ggml-org/llama.cpp
+LLAMA_COMMIT=aa16847d7c49c1094d076dc8e1cdd2413b485a98
+TORCH=torch==2.13.0
+TORCH_INDEX=https://download.pytorch.org/whl/xpu
+PATCH=$ROOT/server/ouro-llama.cpp.patch
+SRC=$ROOT/llama.cpp
+# The engine folder the server uses, so that both always agree.
+BUILD=$ROOT/$(sed -nE 's#^SYCL_BIN = ROOT / "(.*)/bin/llama-server"#\1#p' "$ROOT/server/gguf_engine.py")
+PY=$ROOT/xpu-env/bin/python
+
+missing=0
+ok()   { printf '  ok       %s\n' "$1"; }
+todo() { printf '  to do    %s\n' "$1"; }
+bad()  { printf '  MISSING  %s\n           %s\n' "$1" "$2"; missing=1; }
+note() { printf '  note     %s\n' "$1"; }
+step() { printf '\n== %s\n' "$1"; }
+ask()  { local a; read -r -p "$1 [y/N] " a </dev/tty && [[ $a == [yY]* ]]; }
+
+env_ready()    { [[ -x $PY ]] && "$PY" -c 'import torch, transformers, fastapi, uvicorn' 2>/dev/null; }
+engine_ready() { [[ -x $BUILD/bin/llama-server ]]; }
+
+check() {
+    step "Checking this machine"
+    local d found=0
+    for d in /sys/class/drm/card*/device; do
+        [[ $(cat "$d/vendor" 2>/dev/null) == 0x8086 && -e ${d%/device}/lmem_total_bytes ]] || continue
+        found=1
+        ok "Intel card with $(( ($(cat "${d%/device}/lmem_total_bytes") + 536870912) / 1073741824 )) GB of its own memory"
+    done
+    (( found )) || bad "Intel Max card with the i915 driver" "Install Intel's GPU driver, then reboot."
+    if compgen -G '/dev/dri/renderD*' >/dev/null; then
+        local r denied=0
+        for r in /dev/dri/renderD*; do [[ -r $r && -w $r ]] || denied=1; done
+        if (( denied )); then
+            bad "Permission to use the card" "sudo usermod -aG render,video $USER   then log out and back in"
+        else
+            ok "Permission to use the card"
+        fi
+    fi
+    if [[ -f $SETVARS ]]; then ok "oneAPI toolkit"; else bad "oneAPI toolkit" "Install it from Intel: compiler, oneMKL and oneDNN."; fi
+    local c
+    for c in git cmake make curl python3; do
+        command -v "$c" >/dev/null || bad "$c" "sudo apt install $c"
+    done
+    if python3 -c 'import sys; sys.exit(sys.version_info < (3, 12))' 2>/dev/null; then
+        ok "Python 3.12 or newer"
+    else
+        bad "Python 3.12 or newer" "Install python3.12 and python3.12-venv."
+    fi
+    if [[ $(cat /sys/kernel/mm/lru_gen/enabled 2>/dev/null) =~ 0x0*[1-9a-f] ]]; then
+        note "MGLRU is on. Turn it off before loading models near the size of your RAM; see the guide."
+    fi
+
+    step "Checking the parts of the app"
+    if env_ready; then ok "Python packages"; else todo "Python packages"; fi
+    if engine_ready; then ok "Patched llama.cpp"; else todo "Patched llama.cpp"; fi
+    if [[ -f $UNIT ]]; then ok "Service"; else todo "Service"; fi
+}
+
+python_env() {
+    env_ready && return
+    step "Installing Python packages"
+    [[ -x $PY ]] || python3 -m venv "$ROOT/xpu-env"
+    "$PY" -m pip install "$TORCH" --index-url "$TORCH_INDEX"
+    "$PY" -m pip install -r "$ROOT/requirements.txt"
+}
+
+engine() {
+    engine_ready && return
+    step "Building the patched llama.cpp (this uses most of the CPU)"
+    [[ -d $SRC/.git ]] || git clone "$LLAMA_REPO" "$SRC"
+    if git -C "$SRC" apply --check -R "$PATCH" 2>/dev/null; then
+        echo "The patch is already applied."
+    else
+        if [[ -n $(git -C "$SRC" status --porcelain --untracked-files=no) ]]; then
+            echo "$SRC has other changes in it. Move it away and run this again." >&2
+            exit 1
+        fi
+        git -C "$SRC" checkout --quiet "$LLAMA_COMMIT"
+        git -C "$SRC" apply "$PATCH"
+    fi
+    set +u  # setvars.sh reads unset variables
+    # shellcheck disable=SC1090
+    source "$SETVARS" >/dev/null
+    set -u
+    cmake -S "$SRC" -B "$BUILD" -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=icx -DCMAKE_CXX_COMPILER=icpx \
+        -DGGML_SYCL=ON -DGGML_SYCL_TARGET=INTEL -DLLAMA_BUILD_TESTS=ON -DLLAMA_BUILD_UI=OFF
+    nice cmake --build "$BUILD" -j "$(nproc)" --target llama-server test-backend-ops
+}
+
+service() {
+    mkdir -p "$ROOT/gguf" "$ROOT/models"
+    [[ -f $UNIT ]] && return
+    step "Installing the service"
+    echo "The server accepts connections from your whole network and has no login."
+    if ask "Install it with sudo, and start it now and at every boot?"; then
+        sed -e "s#CHANGE_ME#$(id -un)#" -e "s#/srv/local-llm#$ROOT#g" "$ROOT/deploy/$SVC.service" |
+            sudo tee "$UNIT" >/dev/null
+        sudo systemctl daemon-reload
+        sudo systemctl enable --now "$SVC"
+    else
+        echo "Skipped. To start the server by hand: MODELS_DIR=$ROOT/models $PY $ROOT/server/server.py"
+    fi
+}
+
+icon() {
+    local f=$HOME/.local/share/applications/local-llm-studio.desktop
+    [[ -f $f ]] && return
+    step "Adding the app icon"
+    mkdir -p "${f%/*}"
+    printf '%s\n' '[Desktop Entry]' Type=Application 'Name=Local LLM Studio' \
+        'Comment=Load and chat with local models' "Exec=\"$ROOT/server/studio-launch\"" \
+        Icon=applications-science Terminal=false 'Categories=Development;' > "$f"
+}
+
+case ${1:-} in
+    --check) check; exit "$missing" ;;
+    '') ;;
+    *) sed -n '2,5s/^# \{0,1\}//p' "$0"; exit 2 ;;
+esac
+if (( EUID == 0 )); then echo "Run this as your normal user, not root." >&2; exit 1; fi
+check
+if (( missing )); then printf '\nInstall what is missing, then run this again.\n'; exit 1; fi
+python_env
+engine
+service
+icon
+printf '\nDone. Open Local LLM Studio from your apps, or go to http://localhost:8001\n'
