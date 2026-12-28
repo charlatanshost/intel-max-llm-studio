@@ -15,6 +15,8 @@ and what went wrong on the way.
 - llama.cpp already had most of these optimizations for Inkling, but only in its CUDA backend.
 - oneDNN gives slightly different results from run to run unless its deterministic mode is on. llama.cpp does not turn
   it on. With it on, all three models tested repeat exactly, with prompt reading at most about 5% slower.
+- llama.cpp's SYCL softmax gives wrong results for rows of 481-496 and 961-1008 values. The patch fixes it. Normal chats
+  do not reach those sizes.
 
 ## Test system
 
@@ -70,6 +72,7 @@ Each fix was compared with itself switched off in the same build:
 | Short convolutions combined | 29 tok/s | 32 tok/s | `GGML_SYCL_FUSE_SHORT_CONV=0` |
 | Expert outputs summed in one step | 32.3 tok/s | 32.8-33.1 tok/s | `GGML_SYCL_FUSE_MOE_SUM=0` |
 | Expert selection with a routing bias | 33.1 tok/s | 34.7 tok/s | `GGML_SYCL_FUSE_TOPK_MOE_BIAS=0` |
+| Faster attention in long chats | 27.0 tok/s at 8,000 tokens | 30.7 tok/s at 8,000 tokens | `GGML_SYCL_FUSE_ATTN_V=0`, `GGML_SYCL_ATTN_KQ=0` |
 
 **Small f32 products.** For products with few rows and long dot products, oneMKL used only 512-1,024 work-items and took
 about 27 microseconds each. The replacement gives every dot product its own work-group. It applies to any model with
@@ -90,6 +93,23 @@ mixture-of-experts models. It has not been timed on another one yet.
 of the CUDA version adds the bias, additive normalization, DeepSeek's scoring, expert groups (up to 16) and 288, 384
 and 576 experts. On Inkling, 8 kernels became one, 48 times per token.
 
+**Attention in longer chats.** Inkling does not use llama.cpp's flash attention path here. For every token, each layer
+copied its part of the value cache just to transpose it, and the cost grew with the chat. The multiply now reads the
+cache directly. The key-query step also works in groups of 32 cells instead of one, but only above 1,024 cells, because
+it was slower below that. This applies to single-token steps on an f16 cache without flash attention.
+
+| Tokens in the chat | Before | After |
+|---|---|---|
+| 150 | 35.0 tok/s | 35.3 tok/s |
+| 700 | 32.0 tok/s | 33.9 tok/s |
+| 1,500 | 30.0 tok/s | 32.0 tok/s |
+| 3,000 | 29.2 tok/s | 31.7 tok/s |
+| 5,000 | 28.3 tok/s | 31.2 tok/s |
+| 8,000 | 27.0 tok/s | 30.7 tok/s |
+
+These are medians of 40 tokens per setting, with the settings alternating token by token in one chat, measured in a test
+program with the server's cache settings (`swa_full = false`).
+
 Every combined kernel checks tensor shapes and memory overlap first, and falls back to the original steps if anything
 does not fit.
 
@@ -108,6 +128,17 @@ Calling `primitive_attr.set_deterministic(true)` fixes it.
 Inkling 2 Mini was not tested with oneDNN off. With the deterministic mode, six runs across two fresh loads were
 identical; without it, all three runs differed.
 
+### Wrong softmax results at some sizes
+
+`ggml-sycl/softmax.cpp` reserves too little work-group memory. It stores one value per sub-group and then the whole row,
+but only leaves room for 16 sub-groups, while large rows use 32 or 64. The card rounds the reservation up, which hides
+the problem except for rows of 481-496 and 961-1008 values, where the end of the row is lost. The normalized squared
+error was 3-5% at the sizes measured.
+
+llama.cpp grows its chat cache in steps of 256 cells, so normal chats skip those sizes. Other uses of softmax might not.
+With the fix, every row size from 1 to 2,100 is correct, as are the larger sizes tested up to about 9,000. The bug is in
+the llama.cpp commit listed above, has not been reported yet, and newer versions have not been checked.
+
 ### Things that did not help
 
 - **SYCL graph replay** (`GGML_SYCL_ENABLE_GRAPH=1`): 20.8-20.9 tok/s against 21.5-21.9 without it. Replay makes launches
@@ -121,13 +152,14 @@ identical; without it, all three runs differed.
 1. **Unit tests.** `test-backend-ops` compares the GPU with the CPU: 146 small-product cases, 10 loop-controller,
    15 layer-mixing, 82 short-convolution (77 used the combined kernel, 5 fell back) and 459 general matrix cases, all
    passing. The 8 expert-sum cases pass as well (7 combined, 1 fell back because it has too many experts), and so do all 694
-   expert-selection cases (404 combined, the rest fell back). The loop-controller,
+   expert-selection cases (404 combined, the rest fell back), all 28 attention cases and all 255 softmax cases. The attention, loop-controller,
    layer-mixing and most of the small-product cases are new; the convolution tests were
    already in llama.cpp.
 2. **Long-reply check.** [long_reply_check.cpp](../server/tests/long_reply_check.cpp) feeds the same 600 tokens one at a
    time with a change off, off again, and on, then compares the model's output at every step. Two runs of the same code
    matched exactly. With the convolutions combined, the top word matched at 593 of 600 steps, and at 595 with the layer
-   mixing combined. The expert sum also gave 593, and expert selection 590. The differences did not grow over time, which points to rounding rather than a bug in saved state.
+   mixing combined. The expert sum also gave 593, expert selection 590 and the attention change 592 (measured just before its
+   key-query step was limited to longer chats). The differences did not grow over time, which points to rounding rather than a bug in saved state.
 3. **Speed.** Same build, change off and on, two 150-token replies and one after a 1,466-token prompt.
 4. **Other models.** Qwen3 and Ouro are rerun on every new build.
 
@@ -186,8 +218,8 @@ separate, and each optimization has to be ported. The plan for closing that gap:
    See [the list](cuda-shortcuts-missing-on-intel.md).
 2. Combine chains of small element-wise steps automatically, so new models benefit without hand-written kernels.
 3. Compile GPU code and test safe settings the first time a model is loaded.
-4. Offer the general fixes to llama.cpp: the small-product kernel and deterministic oneDNN first, since they are not
-   tied to one model.
+4. Offer the general fixes to llama.cpp: the softmax fix, the small-product kernel and deterministic oneDNN first, since they
+   are not tied to one model.
 
 ## Before sharing this
 
