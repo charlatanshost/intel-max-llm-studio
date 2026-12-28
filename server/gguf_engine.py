@@ -24,10 +24,11 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 GGUF_DIR = Path(os.environ.get("GGUF_DIR", ROOT / "gguf"))
-# build-det: small-multiply kernel, combined loop controllers, layer mixing and short convolutions, repeatable oneDNN.
+# build-moe: small-multiply kernel, combined loop controllers, layer mixing, short convolutions and expert sum,
+# repeatable oneDNN. build-det is the same without the expert sum.
 # Fallbacks, newest first: build-conv (results vary slightly per run), build-mix (no convolutions), build-dev (no layer
 # mixing), build-next (small-multiply kernel only), build-sycl (none of them)
-SYCL_BIN = ROOT / "llama.cpp/build-det/bin/llama-server"
+SYCL_BIN = ROOT / "llama.cpp/build-moe/bin/llama-server"
 SETVARS = "/opt/intel/oneapi/setvars.sh"
 LABEL = "Max 1100"
 # Ouro caches every loop separately, about 1.6 MB per token of context, so its

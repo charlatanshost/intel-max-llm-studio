@@ -14,7 +14,7 @@ files where the shortcut is certain to apply.
 
 | # | Shortcut | What it combines | Model files | Notes |
 |---|---|---|---|---|
-| 1 | Expert output sum | Multiply by weights, then add all experts | 78 (all MoE) | One add per extra expert, in every MoE layer. With 8 experts, 1 multiply and 7 adds become 1 job. The Intel backend only pairs up adds. |
+| 1 | Expert output sum | Multiply by weights, then add all experts | 78 (all MoE) | **Done in this project's patch.** About 2% faster replies on Inkling. |
 | 2 | Expert selection with a routing bias | Gate, bias, sort, pick, normalize, scale | 47 | The Intel version exists but declines any model with a bias. DeepSeek, GLM, Kimi, MiniMax and Inkling files use one. |
 | 3 | Expert gate + up + activation | Two expert multiplies and the GLU | up to 78 (MoE) | The Intel backend has this for dense layers only. Models that store gate and up as one tensor gain less. Largest porting job here. |
 | 4 | Rotary position + cache write | RoPE, view, write to the KV cache | 157 | Saves one job per layer. The combined kernel, `ggml_sycl_rope_fused()`, is already in `rope.cpp`, but nothing calls it. |
@@ -38,7 +38,7 @@ CUDA also combines runs of more than two adds, and runs of multiplies.
 - RMS norm with multiply, add or scale
 - Pairs of adds, and an activation followed by a multiply
 - State-space convolution with SiLU, and gated delta net with its cache write
-- With this project's patch: Inkling's loop controllers, layer mixing (one token at a time) and short convolutions
+- With this project's patch: Inkling's loop controllers, layer mixing (one token at a time) and short convolutions, and the expert output sum
 
 ## Why this order
 
@@ -50,7 +50,7 @@ early. It may have been left disconnected for a reason, so check its history fir
 
 ## Next steps
 
-1. Port row 1 and measure it on Inkling and on a standard mixture-of-experts model.
+1. Row 1 is ported and measured on Inkling. Measure it on a standard mixture-of-experts model.
 2. Extend the expert selection kernel to accept a bias (row 2).
 3. Connect and test the existing rotary position kernel (row 4).
 4. Use what is left to decide how far automatic combining needs to go.

@@ -9,6 +9,7 @@ ROOT=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
 SVC=local-llm-xpu
 UNIT=/etc/systemd/system/$SVC.service
 SETVARS=/opt/intel/oneapi/setvars.sh
+MINCLOCK=/sys/devices/system/cpu/intel_pstate/min_perf_pct
 LLAMA_REPO=https://github.com/ggml-org/llama.cpp
 LLAMA_COMMIT=aa16847d7c49c1094d076dc8e1cdd2413b485a98
 TORCH=torch==2.13.0
@@ -60,6 +61,10 @@ check() {
     fi
     if [[ $(cat /sys/kernel/mm/lru_gen/enabled 2>/dev/null) =~ 0x0*[1-9a-f] ]]; then
         note "MGLRU is on. Turn it off before loading models near the size of your RAM; see the guide."
+    fi
+
+    if [[ -r $MINCLOCK ]] && (( $(cat "$MINCLOCK") < 100 )); then
+        note "The CPU may drop to its lowest clock while feeding the card. Setup offers a fix; see the guide."
     fi
 
     step "Checking the parts of the app"
@@ -114,6 +119,19 @@ service() {
     fi
 }
 
+clock() {
+    [[ -r $MINCLOCK ]] && (( $(cat "$MINCLOCK") < 100 )) || return 0
+    step "CPU clock (optional)"
+    echo "On our test machine the CPU sometimes fell to 800 MHz while feeding the card, which halved the speed."
+    echo "Keeping it at its top clock while it works stopped that. It can use more power and run warmer."
+    if ask "Keep the CPU at its top clock, now and after every reboot?"; then
+        local f=/etc/tmpfiles.d/local-llm-cpu-clock.conf
+        echo "w $MINCLOCK - - - - 100" | sudo tee "$f" >/dev/null
+        echo 100 | sudo tee "$MINCLOCK" >/dev/null
+        echo "To undo it, delete $f and reboot."
+    fi
+}
+
 icon() {
     local f=$HOME/.local/share/applications/local-llm-studio.desktop
     [[ -f $f ]] && return
@@ -135,5 +153,6 @@ if (( missing )); then printf '\nInstall what is missing, then run this again.\n
 python_env
 engine
 service
+clock
 icon
 printf '\nDone. Open Local LLM Studio from your apps, or go to http://localhost:8001\n'

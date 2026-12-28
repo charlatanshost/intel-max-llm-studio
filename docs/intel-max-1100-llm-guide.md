@@ -10,8 +10,8 @@ and what went wrong on the way.
 
 - Out of the box, single-user chat on this card is held back by software, not by the card's memory speed. Models run
   as thousands of very small GPU jobs ("kernels") per token.
-- Combining those jobs made Inkling 2 Mini (26B mixture-of-experts, 8-bit) about 45% faster, from about 22 to
-  32 tokens per second, with unmodified weights and all of its loops.
+- Combining those jobs made Inkling 2 Mini (26B mixture-of-experts, 8-bit) about 50% faster, from about 22 to
+  33 tokens per second, with unmodified weights and all of its loops.
 - llama.cpp already had most of these optimizations for Inkling, but only in its CUDA backend.
 - oneDNN gives slightly different results from run to run unless its deterministic mode is on. llama.cpp does not turn
   it on. With it on, all three models tested repeat exactly, with prompt reading at most about 5% slower.
@@ -21,7 +21,7 @@ and what went wrong on the way.
 | Part | Version |
 |---|---|
 | GPU | Intel Data Center GPU Max 1100, 48 GB, PCIe Gen 4 x16 link |
-| CPU | Intel Xeon (Sapphire Rapids), 56 cores, 64 GB RAM |
+| CPU | Intel Xeon (Sapphire Rapids), engineering sample QYFS (8480+), 56 cores, 64 GB RAM in 2 of 8 channels |
 | OS | Ubuntu 24.04.5, kernel 6.8.0-146 |
 | GPU driver | intel-i915-dkms 1.25.2.57.250224.65 (out of tree) |
 | Compute runtime | libze-intel-gpu1 25.18.33578.77, Level Zero loader 1.24.0 |
@@ -39,7 +39,7 @@ Single user, one reply at a time, temperature 0.
 |---|---|---|
 | Qwen3-8B | Q4_K_M | 70 tok/s |
 | Qwen3-8B | Q8_0 | 56 tok/s |
-| Inkling 2 Mini | Q8_0 | 32 tok/s (22 before the patch) |
+| Inkling 2 Mini | Q8_0 | 33 tok/s (22 before the patch) |
 | Ouro 2.6B Thinking | Q8_0 | 24.5 tok/s |
 
 Ouro needed new architecture support in llama.cpp, which is part of the patch. It runs its 48 layers four times per
@@ -68,6 +68,7 @@ Each fix was compared with itself switched off in the same build:
 | Loop controllers combined | 25 tok/s | 28 tok/s | `GGML_SYCL_FUSE_LOOP_CONTROL=0` |
 | Layer mixing combined | 28 tok/s | 29 tok/s | `GGML_SYCL_FUSE_LAYER_MIX=0` |
 | Short convolutions combined | 29 tok/s | 32 tok/s | `GGML_SYCL_FUSE_SHORT_CONV=0` |
+| Expert outputs summed in one step | 32.3 tok/s | 32.8-33.1 tok/s | `GGML_SYCL_FUSE_MOE_SUM=0` |
 
 **Small f32 products.** For products with few rows and long dot products, oneMKL used only 512-1,024 work-items and took
 about 27 microseconds each. The replacement gives every dot product its own work-group. It applies to any model with
@@ -79,6 +80,10 @@ f32 products of this shape.
 
 **Short convolutions.** 192 per token, each a chain of about six kernels that also stores state for the next token. Each
 is now one kernel. This is a port of the CUDA backend's version.
+
+**Expert sum.** Each mixture-of-experts layer weighted its 8 expert outputs and added them one by one. It is now one
+kernel, ported from the CUDA backend. The gain on Inkling is small, but the pattern is shared by most
+mixture-of-experts models. It has not been timed on another one yet.
 
 Every combined kernel checks tensor shapes and memory overlap first, and falls back to the original steps if anything
 does not fit.
@@ -110,12 +115,13 @@ identical; without it, all three runs differed.
 
 1. **Unit tests.** `test-backend-ops` compares the GPU with the CPU: 146 small-product cases, 10 loop-controller,
    15 layer-mixing, 82 short-convolution (77 used the combined kernel, 5 fell back) and 459 general matrix cases, all
-   passing. The loop-controller, layer-mixing and most of the small-product cases are new; the convolution tests were
+   passing. The 8 expert-sum cases pass as well (7 combined, 1 fell back because it has too many experts). The loop-controller,
+   layer-mixing and most of the small-product cases are new; the convolution tests were
    already in llama.cpp.
 2. **Long-reply check.** [long_reply_check.cpp](../server/tests/long_reply_check.cpp) feeds the same 600 tokens one at a
    time with a change off, off again, and on, then compares the model's output at every step. Two runs of the same code
    matched exactly. With the convolutions combined, the top word matched at 593 of 600 steps, and at 595 with the layer
-   mixing combined. The differences did not grow over time, which points to rounding rather than a bug in saved state.
+   mixing combined. The expert sum also gave 593. The differences did not grow over time, which points to rounding rather than a bug in saved state.
 3. **Speed.** Same build, change off and on, two 150-token replies and one after a 1,466-token prompt.
 4. **Other models.** Qwen3 and Ouro are rerun on every new build.
 
@@ -158,8 +164,12 @@ mean the graph needs combining. Profile again after each round. Here the biggest
 - **Direct I/O does not work** for loading to this card. `--load-mode dio` falls back to normal reads.
 - **One unexplained PCIe crash.** The machine rebooted once during testing with a fatal PCIe error, and one model weight
   had reached the card damaged earlier that evening. The PyTorch engine now verifies its weights after upload.
-- **CPU clock drops.** The CPU sometimes fell from 3.7 GHz to 800 MHz under load, which slows the PyTorch engine 2-4x.
-  Cause unknown.
+- **CPU clock drops.** The CPU sometimes fell from 3.7 GHz to 800 MHz under load. That slows the PyTorch engine 2-4x and
+  cut Inkling from 33 to 17.5 tok/s, so log the CPU clock beside every benchmark. No overheating or active thermal limit
+  was reported, and Linux was asking for maximum performance but allowing 800 MHz. Raising the minimum
+  (`echo 100 | sudo tee /sys/devices/system/cpu/intel_pstate/min_perf_pct`) stopped it: 2 of 8 loads had a slow first
+  prompt before, 0 of 8 after, with no reading below 2.8 GHz. Why the CPU picks 800 MHz is not known, and it may not
+  happen on other machines. [cpu-slowdown-log.sh](../server/tests/cpu-slowdown-log.sh) records what the CPU reports.
 
 ## Why new models start slow on Intel
 
