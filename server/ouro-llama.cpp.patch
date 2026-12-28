@@ -67,7 +67,7 @@ index 0000000..7e3b2c5
 +            return
 +        yield from super().modify_tensors(data_torch, name, bid)
 diff --git a/ggml/src/ggml-sycl/common.hpp b/ggml/src/ggml-sycl/common.hpp
-index 236f538..63a5c54 100644
+index 236f538..3c222a0 100644
 --- a/ggml/src/ggml-sycl/common.hpp
 +++ b/ggml/src/ggml-sycl/common.hpp
 @@ -71,6 +71,7 @@ void ggml_sycl_host_free(void* ptr);
@@ -87,6 +87,57 @@ index 236f538..63a5c54 100644
  extern int g_ggml_sycl_fa_onednn_max_kv;
  extern int g_ggml_sycl_enable_mkl_fa;
  extern int g_ggml_sycl_fa_dpas;
+@@ -273,14 +276,18 @@ static inline bool ggml_sycl_xmx_supports_type(ggml_type type) {
+     }
+ }
+ 
+-// the DPAS shapes and 2D block loads used by the XMX kernel are those of Xe2
++// the DPAS shapes and 2D block loads used by the XMX kernel are those of Xe2, Xe-HPC (Data Center GPU Max) has the same
+ static inline bool ggml_sycl_xmx_supports_arch(gpu_arch arch) {
+     return arch == gpu_arch::intel_gpu_bmg_g21 || arch == gpu_arch::intel_gpu_bmg_g31 ||
+-           arch == gpu_arch::intel_gpu_lnl_m;
++           arch == gpu_arch::intel_gpu_lnl_m || arch == gpu_arch::intel_gpu_pvc || arch == gpu_arch::intel_gpu_pvc_vg;
+ }
+ 
+-// fewest columns for which the XMX kernel is faster than the other kernels
+-static inline int ggml_sycl_xmx_min_cols(ggml_type type) {
++// fewest columns for which the XMX kernel is faster than the other kernels. On Xe-HPC the single column gain is
++// about 1%, not worth rounding the activations to 8 bits, which the mat-vec used otherwise does not do.
++static inline int ggml_sycl_xmx_min_cols(ggml_type type, gpu_arch arch) {
++    if (arch == gpu_arch::intel_gpu_pvc || arch == gpu_arch::intel_gpu_pvc_vg) {
++        return 2;
++    }
+     return type == GGML_TYPE_Q2_K || type == GGML_TYPE_Q3_K || type == GGML_TYPE_Q4_K ? 1 : 2;
+ }
+ 
+@@ -379,6 +386,27 @@ static inline bool ggml_sycl_xmx_enabled(int device) {
+     return g_ggml_sycl_enable_xmx_esimd && ggml_sycl_xmx_supports_arch(ggml_sycl_info().devices[device].hw_info.arch);
+ }
+ 
++static inline int ggml_sycl_xmx_min_cols(ggml_type type, int device) {
++    return ggml_sycl_xmx_min_cols(type, ggml_sycl_info().devices[device].hw_info.arch);
++}
++
++// The per-expert loop of a MUL_MAT_ID prompt is one small mat-mul per expert: on Xe-HPC the launches of the XMX
++// kernel (quantized activations, one per 64 columns) cost more there than unpacking the expert's weights
++static inline bool ggml_sycl_xmx_op_ok(const ggml_tensor * dst, int device) {
++    const gpu_arch arch = ggml_sycl_info().devices[device].hw_info.arch;
++    return dst->op != GGML_OP_MUL_MAT_ID || (arch != gpu_arch::intel_gpu_pvc && arch != gpu_arch::intel_gpu_pvc_vg);
++}
++
++// most columns for the XMX kernel. Not set, it is GGML_SYCL_XMX_MAX_COLS_DEFAULT, and on Xe-HPC a whole default
++// ubatch: writing out and reading back the unpacked weights costs more there than the kernel's repeated passes
++static inline int ggml_sycl_xmx_max_cols(int device) {
++    if (g_ggml_sycl_xmx_max_cols >= 0) {
++        return g_ggml_sycl_xmx_max_cols;
++    }
++    const gpu_arch arch = ggml_sycl_info().devices[device].hw_info.arch;
++    return arch == gpu_arch::intel_gpu_pvc || arch == gpu_arch::intel_gpu_pvc_vg ? 512 : GGML_SYCL_XMX_MAX_COLS_DEFAULT;
++}
++
+ static constexpr size_t SYCL_BUFFER_ALIGNMENT = 128;
+ 
+ struct ggml_sycl_pool {
 diff --git a/ggml/src/ggml-sycl/fattn-one.cpp b/ggml/src/ggml-sycl/fattn-one.cpp
 new file mode 100644
 index 0000000..9500cb0
@@ -503,7 +554,7 @@ index f6e153c..7ed8f27 100644
  #ifdef GGML_SYCL_F16
          primitive_attr.set_fpmath_mode(dnnl::fpmath_mode::f16);
 diff --git a/ggml/src/ggml-sycl/ggml-sycl.cpp b/ggml/src/ggml-sycl/ggml-sycl.cpp
-index 1ed3f87..199dc81 100644
+index 1ed3f87..7a5ba3d 100644
 --- a/ggml/src/ggml-sycl/ggml-sycl.cpp
 +++ b/ggml/src/ggml-sycl/ggml-sycl.cpp
 @@ -106,6 +106,7 @@ int g_ggml_sycl_fa_tile_debug = 0;
@@ -514,7 +565,7 @@ index 1ed3f87..199dc81 100644
  int g_ggml_sycl_fa_onednn = 1;
  int g_ggml_sycl_fa_onednn_max_kv = 0;
  int g_ggml_sycl_enable_mkl_fa = 1;
-@@ -115,6 +116,15 @@ int g_ggml_sycl_memtrace_step = 64;
+@@ -115,11 +116,20 @@ int g_ggml_sycl_memtrace_step = 64;
  int g_ggml_sycl_enable_vmm = 1;
  int g_ggml_sycl_enable_fusion = 1;
  int g_ggml_sycl_fuse_conv_window = 1;
@@ -530,6 +581,12 @@ index 1ed3f87..199dc81 100644
  int g_ggml_sycl_enable_esimd = 1;
  int g_ggml_sycl_mmid_esimd = 1;
  int g_ggml_sycl_mmvq_wide = 1;
+ int g_ggml_sycl_enable_xmx_esimd = 1;
+-int g_ggml_sycl_xmx_max_cols = GGML_SYCL_XMX_MAX_COLS_DEFAULT;
++int g_ggml_sycl_xmx_max_cols = -1; // -1: by device
+ int g_ggml_sycl_xmx_glu_max_cols = GGML_SYCL_XMX_GLU_MAX_COLS;
+ int g_ggml_sycl_prioritize_dmmv = 0;
+ int g_ggml_sycl_xmx_gather_types = GGML_SYCL_XMX_GATHER_TYPES_DEFAULT;
 @@ -443,6 +453,7 @@ static void ggml_check_sycl() try {
          g_ggml_sycl_enable_optimize = ggml_sycl_get_env("GGML_SYCL_ENABLE_OPT", 1);
          g_ggml_sycl_enable_graph = ggml_sycl_get_env("GGML_SYCL_ENABLE_GRAPH", 0);
@@ -538,7 +595,7 @@ index 1ed3f87..199dc81 100644
          g_ggml_sycl_fa_onednn = ggml_sycl_get_env("GGML_SYCL_FA_ONEDNN", 1);
          g_ggml_sycl_fa_onednn_max_kv = ggml_sycl_get_env("GGML_SYCL_FA_ONEDNN_MAX_KV", 0);
          g_ggml_sycl_enable_mkl_fa = ggml_sycl_get_env("GGML_SYCL_ENABLE_MKL_FA", 1);
-@@ -452,6 +463,17 @@ static void ggml_check_sycl() try {
+@@ -452,11 +463,22 @@ static void ggml_check_sycl() try {
          g_ggml_sycl_enable_vmm = ggml_sycl_get_env("GGML_SYCL_ENABLE_VMM", 1);
          g_ggml_sycl_enable_fusion = ggml_sycl_get_env("GGML_SYCL_ENABLE_FUSION", 1);
          g_ggml_sycl_fuse_conv_window = ggml_sycl_get_env("GGML_SYCL_FUSE_CONV_WINDOW", 1);
@@ -556,6 +613,12 @@ index 1ed3f87..199dc81 100644
          g_ggml_sycl_enable_esimd = ggml_sycl_get_env("GGML_SYCL_ENABLE_ESIMD", 1);
          g_ggml_sycl_mmid_esimd = ggml_sycl_get_env("GGML_SYCL_MMID_ESIMD", 1);
          g_ggml_sycl_mmvq_wide = ggml_sycl_get_env("GGML_SYCL_MMVQ_WIDE", 1);
+         g_ggml_sycl_enable_xmx_esimd = ggml_sycl_get_env("GGML_SYCL_ENABLE_XMX_ESIMD", 1);
+-        g_ggml_sycl_xmx_max_cols = std::max(0, ggml_sycl_get_env("GGML_SYCL_XMX_MAX_COLS", GGML_SYCL_XMX_MAX_COLS_DEFAULT));
++        g_ggml_sycl_xmx_max_cols = std::max(-1, ggml_sycl_get_env("GGML_SYCL_XMX_MAX_COLS", -1));
+         g_ggml_sycl_xmx_glu_max_cols =
+             std::clamp(ggml_sycl_get_env("GGML_SYCL_XMX_GLU_MAX_COLS", GGML_SYCL_XMX_GLU_MAX_COLS), 0, GGML_SYCL_XMX_GLU_MAX_COLS);
+         g_ggml_sycl_prioritize_dmmv = ggml_sycl_get_env("GGML_SYCL_PRIORITIZE_DMMV", 0);
 @@ -2673,6 +2695,27 @@ static void scale_f32_sycl(const float *x, float *dst, const float scale, const
  }
  
@@ -807,6 +870,33 @@ index 1ed3f87..199dc81 100644
  static void ggml_sycl_mul_mat_vec_p021(ggml_backend_sycl_context & ctx, const ggml_tensor *src0,
                                         const ggml_tensor *src1,
                                         ggml_tensor *dst) try {
+@@ -5173,7 +5411,7 @@ static bool can_use_xmx_batch(int device, const ggml_tensor * src0, const ggml_t
+ #ifdef GGML_SYCL_MMVQ_HAS_XMX
+     const auto * extra = static_cast<const ggml_tensor_extra_gpu *>(src0->extra);
+     return ggml_sycl_xmx_enabled(device) && ggml_sycl_xmx_supports_type(src0->type) && extra &&
+-           extra->optimized_feature.reorder && src1->ne[1] <= g_ggml_sycl_xmx_max_cols && src1->ne[2] == 1 &&
++           extra->optimized_feature.reorder && src1->ne[1] <= ggml_sycl_xmx_max_cols(device) && src1->ne[2] == 1 &&
+            src1->ne[3] == 1;
+ #else
+     GGML_UNUSED(device);
+@@ -5185,7 +5423,7 @@ static bool can_use_xmx_batch(int device, const ggml_tensor * src0, const ggml_t
+ 
+ static bool can_use_mul_mat_vec_q(int device, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
+     return ggml_is_quantized(src0->type) && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
+-           (src1->ne[1] <= MMVQ_MAX_BATCH_SIZE || can_use_xmx_batch(device, src0, src1));
++           (src1->ne[1] <= MMVQ_MAX_BATCH_SIZE || (ggml_sycl_xmx_op_ok(dst, device) && can_use_xmx_batch(device, src0, src1)));
+ }
+ 
+ static bool can_use_mul_mat_q(const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
+@@ -5239,7 +5477,7 @@ static void ggml_sycl_mul_mat(ggml_backend_sycl_context & ctx, const ggml_tensor
+ 
+     // check data types and tensor shapes for custom matrix multiplication kernels:
+     bool use_dequantize_mul_mat_vec = can_use_dequantize_mul_mat_vec(src0, src1, dst);
+-    if (src1->ne[1] == 1 && ggml_sycl_xmx_min_cols(src0->type) == 1 && can_use_xmx_batch(ctx.device, src0, src1)) {
++    if (src1->ne[1] == 1 && ggml_sycl_xmx_min_cols(src0->type, ctx.device) == 1 && can_use_xmx_batch(ctx.device, src0, src1)) {
+         use_dequantize_mul_mat_vec = false;
+     }
+ #ifdef GGML_SYCL_F16
 @@ -5274,7 +5512,9 @@ static void ggml_sycl_mul_mat(ggml_backend_sycl_context & ctx, const ggml_tensor
          if (src0->ne[3] == 1 && src1->ne[3] == 1) {
              // KQ single-batch
@@ -818,6 +908,15 @@ index 1ed3f87..199dc81 100644
          } else {
              // The kernel from the if path is faster for that specific case, but does not support all mul mats.
              ggml_sycl_mul_mat_batched_sycl(ctx, src0, src1, dst);
+@@ -5446,7 +5686,7 @@ static bool ggml_sycl_mul_mat_glu_fused(ggml_backend_sycl_context & ctx, ggml_cg
+ 
+     // gate and up of one type the XMX kernel handles, it needs the reorder layout like the unfused mmvq path
+     if (wg->type == wu->type && ggml_sycl_xmx_supports_type(wu->type) && gate->src[1] == act &&
+-        act->ne[1] >= ggml_sycl_xmx_min_cols(wu->type) && act->ne[1] <= g_ggml_sycl_xmx_glu_max_cols) {
++        act->ne[1] >= ggml_sycl_xmx_min_cols(wu->type, ctx.device) && act->ne[1] <= g_ggml_sycl_xmx_glu_max_cols) {
+         opt_for_reorder(&ctx, wu, act, up, mul_mat_algo::MMVQ);
+         opt_for_reorder(&ctx, wg, act, gate, mul_mat_algo::MMVQ);
+         if (can_use_xmx_batch(ctx.device, wu, act) && can_use_xmx_batch(ctx.device, wg, act) &&
 @@ -6871,6 +7111,1166 @@ static int ggml_sycl_try_gdn_cache_fusion(const ggml_cgraph * cgraph, int node_i
      return skip;
  }
@@ -2139,6 +2238,28 @@ index 1ed3f87..199dc81 100644
          case GGML_OP_CONT:
              return true;
          case GGML_OP_TRI:
+diff --git a/ggml/src/ggml-sycl/mmvq.cpp b/ggml/src/ggml-sycl/mmvq.cpp
+index 614b38b..3d3cbce 100644
+--- a/ggml/src/ggml-sycl/mmvq.cpp
++++ b/ggml/src/ggml-sycl/mmvq.cpp
+@@ -2138,7 +2138,7 @@ static bool ggml_sycl_mul_mat_vec_q_xmx(int                 device,
+         !extra->optimized_feature.reorder) {
+         return false;
+     }
+-    if (src1_ncols < ggml_sycl_xmx_min_cols(src0->type) || src1_ncols > g_ggml_sycl_xmx_max_cols) {
++    if (!ggml_sycl_xmx_op_ok(dst, device) || src1_ncols < ggml_sycl_xmx_min_cols(src0->type, device) || src1_ncols > ggml_sycl_xmx_max_cols(device)) {
+         return false;
+     }
+ 
+@@ -2184,7 +2184,7 @@ bool ggml_sycl_mul_mat_vec_q_glu_xmx(int              device,
+     if (glu_op != GGML_GLU_OP_SWIGLU && glu_op != GGML_GLU_OP_GEGLU) {
+         return false;
+     }
+-    if (ncols_dst < ggml_sycl_xmx_min_cols(src0_type) || ncols_dst > g_ggml_sycl_xmx_glu_max_cols) {
++    if (ncols_dst < ggml_sycl_xmx_min_cols(src0_type, device) || ncols_dst > g_ggml_sycl_xmx_glu_max_cols) {
+         return false;
+     }
+     if (!ggml_sycl_esimd::xmx_supported(vx, ncols) || !ggml_sycl_esimd::xmx_supported(vgate, ncols) ||
 diff --git a/ggml/src/ggml-sycl/rope.cpp b/ggml/src/ggml-sycl/rope.cpp
 index b41c1a8..9abbe31 100644
 --- a/ggml/src/ggml-sycl/rope.cpp

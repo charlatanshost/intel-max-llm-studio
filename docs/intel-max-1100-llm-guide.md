@@ -15,6 +15,8 @@ and what went wrong on the way.
 - llama.cpp already had most of these optimizations for Inkling, but only in its CUDA backend.
 - Replies in long chats were slow for every model tested, because the attention step for a single new token used only a
   small part of the card. Splitting it differently made Qwen3-8B 70-85% faster in an 8,000-token chat, and Ouro 42%.
+- llama.cpp has a fast path for the card's matrix units (XMX), but it was only allowed on Battlemage and Lunar Lake. Allowing
+  it on the Max made Qwen3-8B read long prompts about twice as fast, and 16 chats at once 3-4 times as fast.
 - oneDNN gives slightly different results from run to run unless its deterministic mode is on. llama.cpp does not turn
   it on. With it on, all three models tested repeat exactly, with prompt reading at most about 5% slower.
 - The llama.cpp version used here gives wrong SYCL softmax results for rows of 481-496 and 961-1008 values. The patch fixes
@@ -139,6 +141,33 @@ own engine code, short replies are slightly slower (see Results). The kernel nee
 256, and no attention sinks, ALiBi or logit softcap; other cases use the original kernels. It is only on by default on Max
 cards. `GGML_SYCL_FA_ONE=0` turns it off, and `GGML_SYCL_FA_ONE=2` allows it on other Intel GPUs, where it is untested.
 
+**Matrix units (XMX).** For more than 8 tokens in one pass, the backend unpacked the compressed weights to full size and then
+multiplied, so 12 tokens cost almost as much as 64. It also has a kernel that multiplies the compressed weights directly on the
+matrix units, but a list of allowed chips left out the Max. The kernel's layout already fits it, so the patch adds the Max to
+that list, with three differences from the other chips: single tokens stay on the exact path, because XMX was only about 1%
+faster there; the limit is 512 tokens per pass instead of 80, so normal prompt chunks use it; and mixture-of-experts matrices
+keep the old path, because XMX made Inkling read prompts a third slower.
+
+| Qwen3-8B, time per pass | Q8_0 off | Q8_0 on | Q4_K_M off | Q4_K_M on |
+|---|---|---|---|---|
+| 1 token | 16.7 ms | 16.8 ms | 13.2 ms | not remeasured (same path as off) |
+| 8 tokens | 29.7 ms | 24.5 ms | 53.4 ms | 17.0 ms |
+| 16 tokens | 112 ms | 26 ms | 109 ms | 19 ms |
+| 64 tokens | 133 ms | 38 ms | 128 ms | 41 ms |
+| 16 chats, 1 token each | 121 ms (132 tok/s) | 35 ms (453 tok/s) | 118 ms (135 tok/s) | 28 ms (564 tok/s) |
+
+| Reading a prompt of about 2,100 tokens (Inkling: 1,470) | Off | On |
+|---|---|---|
+| Qwen3-8B Q8_0 | 1,226 tok/s | 2,630 tok/s |
+| Qwen3-8B Q4_K_M | 1,226 tok/s | 2,237 tok/s |
+| Ouro 2.6B Q8_0 | 757 tok/s | 1,185 tok/s |
+| Inkling 2 Mini Q8_0 | 323 tok/s | 321 tok/s |
+
+These are the second and third long prompts after loading, through the server's own engine code. The first one is slower (about
+1,160 tok/s on Qwen3-8B Q8_0), most likely because the GPU code compiles on first use. The XMX kernel rounds its inputs to 8 bits,
+as the backend already did for 2-8 tokens. On 5,884 tokens of real text, read 512 at a time, perplexity went from 7.349 to 7.348 (Q8_0)
+and from 7.635 to 7.655 (Q4_K_M). `GGML_SYCL_ENABLE_XMX_ESIMD=0` turns the path off, and `GGML_SYCL_XMX_MAX_COLS` sets the limit.
+
 **Rotary position into the cache.** The backend had a combined kernel for this that nothing called. The patch connects it
 and adds the multi-section variants (M-RoPE). It is correct, but made no measurable difference on Qwen3-8B or Ouro.
 `GGML_SYCL_FUSE_ROPE_CACHE=0` turns it off.
@@ -196,6 +225,7 @@ the same bug on 2026-12-25 (#35708), after the commit listed above.
    key-query step was limited to longer chats). The combined activation matched at all 600, and so did the flash attention kernel on
    Qwen3-8B and Ouro. The other differences did not grow over time, which points to rounding rather than a bug in saved state.
 3. **Speed.** Same build, change off and on, two 150-token replies and one after a 1,466-token prompt.
+   With the matrix units on, all 6,312 matrix-multiply cases pass, including the fused and mixture-of-experts ones.
 4. **Other models.** Qwen3 and Ouro are rerun on every new build.
 
 ## Building the patched llama.cpp
@@ -214,6 +244,17 @@ ONEAPI_DEVICE_SELECTOR=level_zero:gpu build/bin/test-backend-ops test -b SYCL0 -
 ```
 
 The first reply on a new build can pause for several seconds, most likely while the GPU code compiles.
+
+## How fast the memory really is
+
+The card is rated at 1,229 GB/s. In a test that checks every sum it reads, plain reads levelled off at about 700 GB/s, and a
+copy-and-add test reached 826 GB/s. Width matters up to a point: 448 threads with one 256-byte read each reached 186 GB/s, 1,792
+reached 674, and more threads or more reads per thread did not help. That matches a memory delay of about 600 ns, which Chips and
+Cheese [also measured](https://chipsandcheese.com/p/intels-ponte-vecchio-chiplets-gone-crazy) on this model. Clocks stayed at
+1,550 MHz with no throttling. Why the rest of the rated speed is out of reach is not known.
+
+A single reply needs nearly the whole model read for every token, so about 700 GB/s limits an 8 GB model to roughly 86 tok/s. Going
+faster than that means getting several tokens from each read.
 
 ## Profiling
 
@@ -254,8 +295,8 @@ separate, and each optimization has to be ported. The plan for closing that gap:
 1. Port the combined kernels that `ggml-cuda` has and `ggml-sycl` lacks, starting with those that help the most models.
    See [the list](cuda-shortcuts-missing-on-intel.md).
 2. Combine chains of small element-wise steps automatically, so new models benefit without hand-written kernels.
-3. Compile GPU code and test safe settings the first time a model is loaded.
-4. Offer the general fixes to llama.cpp: the single-token attention kernel, the small-product kernel and deterministic oneDNN first, since they
+3. Compile GPU code and test safe settings the first time a model is loaded, so the first long prompt is fast too.
+4. Offer the general fixes to llama.cpp: the matrix-unit path for Max cards, the single-token attention kernel, the small-product kernel and deterministic oneDNN first, since they
    are not tied to one model.
 
 ## Before sharing this

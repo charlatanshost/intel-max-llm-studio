@@ -11,11 +11,11 @@ and chat, all in one browser window. The aim is to run models as their authors d
 - Compressed GGUF models through llama.cpp, with a patch that speeds up its Intel backend
 - Full-size Qwen3 and Ouro through a faster PyTorch engine, and other Hugging Face models through the standard one
 
-| Model | Format | Reply speed on a Max 1100 |
-|---|---|---|
-| Qwen3-8B | 4-bit / 8-bit | 74 / 58 tok/s, 63 / 51 in an 8,000-token chat |
-| Inkling 2 Mini (26B, mixture-of-experts) | 8-bit | 36 tok/s, 31 in an 8,000-token chat |
-| Ouro 2.6B Thinking | 8-bit | 28 tok/s, 16 in an 8,000-token chat |
+| Model | Format | Reply speed on a Max 1100 | Reading a long prompt |
+|---|---|---|---|
+| Qwen3-8B | 4-bit / 8-bit | 74 / 58 tok/s, 63 / 51 in an 8,000-token chat | 2,240 / 2,630 tok/s |
+| Inkling 2 Mini (26B, mixture-of-experts) | 8-bit | 36 tok/s, 31 in an 8,000-token chat | 320 tok/s |
+| Ouro 2.6B Thinking | 8-bit | 28 tok/s, 16 in an 8,000-token chat | 1,190 tok/s |
 
 ## Documentation
 

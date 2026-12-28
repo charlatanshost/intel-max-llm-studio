@@ -55,3 +55,10 @@ shows no reason for leaving it disconnected: it came over with a port of the CUD
 3. Row 4 is connected and measured, with no gain. A profile of Qwen3-8B then showed that attention in long chats and the
    weight multiplies matter far more there than small steps. The attention part is fixed, see the guide.
 4. Use what is left to decide how far automatic combining needs to go.
+
+## Related: a path that was switched off
+
+Not a CUDA shortcut, but the same kind of gap: the SYCL backend's matrix-unit (XMX) multiply for compressed weights was not
+allowed on Max cards. The patch allows it, which about doubled prompt reading on Qwen3-8B. Mixture-of-experts prompts do not gain yet,
+because each expert is multiplied on its own. Handling all experts in one launch is the next thing to look at there. See
+[the guide](intel-max-1100-llm-guide.md).
