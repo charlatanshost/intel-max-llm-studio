@@ -10,8 +10,8 @@ and what went wrong on the way.
 
 - Out of the box, single-user chat on this card is held back by software, not by the card's memory speed. Models run
   as thousands of very small GPU jobs ("kernels") per token.
-- Combining those jobs made Inkling 2 Mini (26B mixture-of-experts, 8-bit) about 50% faster, from about 22 to
-  33 tokens per second, with unmodified weights and all of its loops.
+- Combining those jobs made Inkling 2 Mini (26B mixture-of-experts, 8-bit) about 58% faster, from about 22 to
+  35 tokens per second, with unmodified weights and all of its loops.
 - llama.cpp already had most of these optimizations for Inkling, but only in its CUDA backend.
 - oneDNN gives slightly different results from run to run unless its deterministic mode is on. llama.cpp does not turn
   it on. With it on, all three models tested repeat exactly, with prompt reading at most about 5% slower.
@@ -39,7 +39,7 @@ Single user, one reply at a time, temperature 0.
 |---|---|---|
 | Qwen3-8B | Q4_K_M | 70 tok/s |
 | Qwen3-8B | Q8_0 | 56 tok/s |
-| Inkling 2 Mini | Q8_0 | 33 tok/s (22 before the patch) |
+| Inkling 2 Mini | Q8_0 | 35 tok/s (22 before the patch) |
 | Ouro 2.6B Thinking | Q8_0 | 24.5 tok/s |
 
 Ouro needed new architecture support in llama.cpp, which is part of the patch. It runs its 48 layers four times per
@@ -69,6 +69,7 @@ Each fix was compared with itself switched off in the same build:
 | Layer mixing combined | 28 tok/s | 29 tok/s | `GGML_SYCL_FUSE_LAYER_MIX=0` |
 | Short convolutions combined | 29 tok/s | 32 tok/s | `GGML_SYCL_FUSE_SHORT_CONV=0` |
 | Expert outputs summed in one step | 32.3 tok/s | 32.8-33.1 tok/s | `GGML_SYCL_FUSE_MOE_SUM=0` |
+| Expert selection with a routing bias | 33.1 tok/s | 34.7 tok/s | `GGML_SYCL_FUSE_TOPK_MOE_BIAS=0` |
 
 **Small f32 products.** For products with few rows and long dot products, oneMKL used only 512-1,024 work-items and took
 about 27 microseconds each. The replacement gives every dot product its own work-group. It applies to any model with
@@ -84,6 +85,10 @@ is now one kernel. This is a port of the CUDA backend's version.
 **Expert sum.** Each mixture-of-experts layer weighted its 8 expert outputs and added them one by one. It is now one
 kernel, ported from the CUDA backend. The gain on Inkling is small, but the pattern is shared by most
 mixture-of-experts models. It has not been timed on another one yet.
+
+**Expert selection.** The SYCL backend already combined this step, but only for models without a routing bias. The port
+of the CUDA version adds the bias, additive normalization, DeepSeek's scoring, expert groups (up to 16) and 288, 384
+and 576 experts. On Inkling, 8 kernels became one, 48 times per token.
 
 Every combined kernel checks tensor shapes and memory overlap first, and falls back to the original steps if anything
 does not fit.
@@ -115,13 +120,14 @@ identical; without it, all three runs differed.
 
 1. **Unit tests.** `test-backend-ops` compares the GPU with the CPU: 146 small-product cases, 10 loop-controller,
    15 layer-mixing, 82 short-convolution (77 used the combined kernel, 5 fell back) and 459 general matrix cases, all
-   passing. The 8 expert-sum cases pass as well (7 combined, 1 fell back because it has too many experts). The loop-controller,
+   passing. The 8 expert-sum cases pass as well (7 combined, 1 fell back because it has too many experts), and so do all 694
+   expert-selection cases (404 combined, the rest fell back). The loop-controller,
    layer-mixing and most of the small-product cases are new; the convolution tests were
    already in llama.cpp.
 2. **Long-reply check.** [long_reply_check.cpp](../server/tests/long_reply_check.cpp) feeds the same 600 tokens one at a
    time with a change off, off again, and on, then compares the model's output at every step. Two runs of the same code
    matched exactly. With the convolutions combined, the top word matched at 593 of 600 steps, and at 595 with the layer
-   mixing combined. The expert sum also gave 593. The differences did not grow over time, which points to rounding rather than a bug in saved state.
+   mixing combined. The expert sum also gave 593, and expert selection 590. The differences did not grow over time, which points to rounding rather than a bug in saved state.
 3. **Speed.** Same build, change off and on, two 150-token replies and one after a 1,466-token prompt.
 4. **Other models.** Qwen3 and Ouro are rerun on every new build.
 

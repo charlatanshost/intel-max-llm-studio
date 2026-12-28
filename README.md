@@ -14,7 +14,7 @@ and chat, all in one browser window. The aim is to run models as their authors d
 | Model | Format | Reply speed on a Max 1100 |
 |---|---|---|
 | Qwen3-8B | 4-bit / 8-bit | 70 / 56 tok/s |
-| Inkling 2 Mini (26B, mixture-of-experts) | 8-bit | 33 tok/s |
+| Inkling 2 Mini (26B, mixture-of-experts) | 8-bit | 35 tok/s |
 | Ouro 2.6B Thinking | 8-bit | 24 tok/s |
 
 ## Documentation
