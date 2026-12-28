@@ -13,7 +13,7 @@ and chat, all in one browser window. The aim is to run models as their authors d
 
 | Model | Format | Reply speed on a Max 1100 | Reading a long prompt |
 |---|---|---|---|
-| Qwen3-8B | 4-bit / 8-bit | 74 / 58 tok/s, 63 / 51 in an 8,000-token chat | 2,240 / 2,630 tok/s |
+| Qwen3-8B | 4-bit / 8-bit | about 125 / 91 tok/s with a draft model, 74 / 58 without; 63 / 51 without one in an 8,000-token chat | 2,240 / 2,630 tok/s |
 | Inkling 2 Mini (26B, mixture-of-experts) | 8-bit | 36 tok/s, 31 in an 8,000-token chat | 320 tok/s |
 | Ouro 2.6B Thinking | 8-bit | 28 tok/s, 16 in an 8,000-token chat | 1,190 tok/s |
 
@@ -33,7 +33,8 @@ You need a working Intel GPU driver, Python 3.12 or newer and the oneAPI toolkit
 ```
 
 It installs the Python packages, builds the patched llama.cpp, and adds the service and an app icon. It skips anything that
-is already done, and asks before using sudo. It also offers an optional fix for a CPU slowdown. **It has not been run from start to finish on a fresh machine yet.**
+is already done, and asks before using sudo. It also offers an optional draft model that speeds up
+Qwen3-8B, and an optional fix for a CPU slowdown. **It has not been run from start to finish on a fresh machine yet.**
 
 Put single-file `.gguf` models in `gguf/` and Hugging Face model folders in `models/`, then open <http://localhost:8001>.
 To do the steps by hand, see the [guide](docs/intel-max-1100-llm-guide.md#building-the-patched-llamacpp) and the

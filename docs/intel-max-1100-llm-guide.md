@@ -17,6 +17,8 @@ and what went wrong on the way.
   small part of the card. Splitting it differently made Qwen3-8B 70-85% faster in an 8,000-token chat, and Ouro 42%.
 - llama.cpp has a fast path for the card's matrix units (XMX), but it was only allowed on Battlemage and Lunar Lake. Allowing
   it on the Max made Qwen3-8B read long prompts about twice as fast, and 16 chats at once 3-4 times as fast.
+- Letting a small draft model guess a few tokens, and the full model check them in one pass, took Qwen3-8B from 59 to 92 tok/s
+  (Q8_0) and from 74 to 125 (Q4_K_M) in short chats. It does not help Inkling yet.
 - oneDNN gives slightly different results from run to run unless its deterministic mode is on. llama.cpp does not turn
   it on. With it on, all three models tested repeat exactly, with prompt reading at most about 5% slower.
 - The llama.cpp version used here gives wrong SYCL softmax results for rows of 481-496 and 961-1008 values. The patch fixes
@@ -168,6 +170,35 @@ These are the second and third long prompts after loading, through the server's 
 as the backend already did for 2-8 tokens. On 5,884 tokens of real text, read 512 at a time, perplexity went from 7.349 to 7.348 (Q8_0)
 and from 7.635 to 7.655 (Q4_K_M). `GGML_SYCL_ENABLE_XMX_ESIMD=0` turns the path off, and `GGML_SYCL_XMX_MAX_COLS` sets the limit.
 
+**Draft and verify.** A draft model guesses several tokens and the full model checks them in one pass, so every token is still
+the full model's choice. This only pays off with the matrix units on, because before that checking several tokens cost too much.
+An ordinary small model is a poor fit for this card, since it guesses one token at a time. DFlash and DFlash2 draft models guess
+a whole block in one pass.
+
+| Qwen3-8B Q8_0, 200-token replies | Average | Chat | Code | Math | Fixing text |
+|---|---|---|---|---|---|
+| No drafting | 58.6 tok/s | 58 | 58 | 58 | 58 |
+| Qwen3-0.6B, 7 guesses, minimum probability 0.6 | 75.1 | 62 | 67 | 102 | 93 |
+| DFlash (z-lab), 7 guesses | 85.9 | 66 | 107 | 85 | 134 |
+| DFlash2 (Red Hat), 4 guesses | 90.6 | 76 | 96 | 97 | 109 |
+| DFlash2 (Red Hat), 7 guesses | 91.8 | 76 | 98 | 99 | 110 |
+
+These are single runs of one prompt per column at temperature 0. Q4_K_M with DFlash2 went from 74.1 to 124.8 tok/s with 4 guesses.
+At temperature 0.6, Q8_0 averaged 95.6 with 7. The app uses DFlash2 with 4 guesses. Replies were often identical to those without
+drafting, but not always, most likely because passes of several tokens round their inputs to 8 bits.
+
+- **Long chats:** checking several tokens uses the older attention kernels, so the gain shrinks as the chat grows. It about broke
+  even at 5,000 tokens. The patched server stops drafting there (`LLAMA_SPEC_CHAT_MAX`), even in the middle of a reply. Past that
+  point replies are 5-8% slower than with no draft model loaded, because it still has to follow the chat.
+- **Memory:** the draft model takes about 2.7 GB of the card.
+- **Inkling 2 Mini:** its DFlash2 model guessed well (54% accepted on math), but the average fell from 36.7 to 33.2 tok/s. A
+  pass over several tokens costs Inkling about four times a single token, since most of the combined steps above are for single
+  tokens and each expert is multiplied on its own. It is left off.
+
+The app loads `gguf/draft/<model name>.<type>.gguf` with every model file whose name starts with `<model name>`, where the type is
+llama-server's `--spec-type` without `draft-`. [fetch_drafter.py](../server/fetch_drafter.py) downloads and converts the one for
+Qwen3-8B.
+
 **Rotary position into the cache.** The backend had a combined kernel for this that nothing called. The patch connects it
 and adds the multi-section variants (M-RoPE). It is correct, but made no measurable difference on Qwen3-8B or Ouro.
 `GGML_SYCL_FUSE_ROPE_CACHE=0` turns it off.
@@ -206,8 +237,7 @@ the same bug on 2026-12-25 (#35708), after the commit listed above.
 - **SYCL graph replay** (`GGML_SYCL_ENABLE_GRAPH=1`): 20.8-20.9 tok/s against 21.5-21.9 without it. Replay makes launches
   cheaper for the CPU, but the card still has to run every kernel.
 - **Driver and CPU thread settings:** no gain.
-- **Drafting with a smaller model or skipping loops:** not used, by choice. The aim is to run each model as its authors
-  designed it.
+- **Skipping loops:** not used, by choice. The aim is to run each model as its authors designed it.
 
 ## How changes are checked
 

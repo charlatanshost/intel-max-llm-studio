@@ -3864,3 +3864,24 @@ index 7e6c63a..87a0805 100644
  
      test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 32, 128, 1, 1));
      for (bool keep : { true, false }) {
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index 78d385e..3fffc6b 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -613,6 +613,16 @@ struct server_slot {
+             return 0;
+         }
+ 
++        // Checking several tokens in one pass can cost more than it saves once the chat is long (seen on the SYCL
++        // backend): stop drafting there, 0 means no limit
++        static const int n_chat_max = [] {
++            const char * env = getenv("LLAMA_SPEC_CHAT_MAX");
++            return env ? atoi(env) : 0;
++        }();
++        if (n_chat_max > 0 && prompt.n_tokens() >= n_chat_max) {
++            return 0;
++        }
++
+         // determine the max draft that fits the current slot state
+         // note: slot.prompt is not yet expanded with the `id` token sampled above
+         //       also, need to leave space for 1 extra token to allow context shifts

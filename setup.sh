@@ -119,6 +119,16 @@ service() {
     fi
 }
 
+drafter() {
+    [[ -f $ROOT/gguf/draft/Qwen3-8B.dflash2.gguf ]] && return
+    step "Draft model for Qwen3-8B (optional)"
+    echo "It makes Qwen3-8B reply about 60% faster in short chats. The download is about 2.3 GB."
+    if ask "Download it?"; then
+        "$PY" -c 'import sentencepiece' 2>/dev/null || "$PY" -m pip install -r "$ROOT/requirements.txt"
+        "$PY" "$ROOT/server/fetch_drafter.py" || echo "That did not work. Everything else still does; run this again to retry."
+    fi
+}
+
 clock() {
     [[ -r $MINCLOCK ]] && (( $(cat "$MINCLOCK") < 100 )) || return 0
     step "CPU clock (optional)"
@@ -152,6 +162,7 @@ check
 if (( missing )); then printf '\nInstall what is missing, then run this again.\n'; exit 1; fi
 python_env
 engine
+drafter
 service
 clock
 icon

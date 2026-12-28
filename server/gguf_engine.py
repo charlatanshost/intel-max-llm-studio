@@ -29,12 +29,34 @@ GGUF_DIR = Path(os.environ.get("GGUF_DIR", ROOT / "gguf"))
 # position into the cache, repeatable oneDNN. build-situ is the same without the last two speedups.
 # Fallbacks, newest first: build-conv (results vary slightly per run), build-mix (no convolutions), build-dev (no layer
 # mixing), build-next (small-multiply kernel only), build-sycl (none of them)
-SYCL_BIN = ROOT / "llama.cpp/build-xmx/bin/llama-server"
+SYCL_BIN = ROOT / "llama.cpp/build-draft/bin/llama-server"
 SETVARS = "/opt/intel/oneapi/setvars.sh"
 LABEL = "Max 1100"
 # Ouro caches every loop separately, about 1.6 MB per token of context, so its
 # full 65536 would need over 100 GB. This cap takes about 26 GB.
 CONTEXT_CAP = {"ouro": 16384}
+
+
+# Draft models: gguf/draft/<model name>.<type>.gguf is used with every model file whose
+# name starts with <model name>, e.g. Qwen3-8B.dflash2.gguf with Qwen3-8B-Q4_K_M.gguf.
+# <type> is llama-server's --spec-type without "draft-". The draft model guesses a block of
+# tokens and the full model checks them in one pass, so the full model still decides every token.
+DRAFT_TOKENS = 4
+# Checking several tokens at once gets slow in long chats. On Qwen3-8B drafting gave 105
+# against 57 tok/s at 850 tokens, and about broke even at 5,000, so the server stops there.
+DRAFT_MAX_CHAT = 5000
+
+
+def drafter(model: Path) -> tuple[Path, str] | None:
+    """The draft model for this model and its type, or None."""
+    name, best = model.stem.lower(), None
+    for p in sorted((GGUF_DIR / "draft").glob("*.*.gguf")):
+        target, kind = p.name[:-len(".gguf")].rsplit(".", 1)
+        target = target.lower()
+        if (name == target or name.startswith(target + "-")) and \
+                (best is None or len(target) > best[0]):
+            best = (len(target), p, "draft-" + kind.lower())
+    return best[1:] if best else None
 
 
 def discover() -> dict[str, Path]:
@@ -152,11 +174,16 @@ class Engine:
         args = ["-m", str(path), "--host", "127.0.0.1", "--port", str(self.port),
                 "-np", "1", "-ngl", "999", "--reasoning-format", "none",
                 "--fit-target", "4096"]
+        self.draft = drafter(path)
+        if self.draft:
+            args += ["--spec-type", self.draft[1], "-md", str(self.draft[0]), "-ngld", "999",
+                     "--spec-draft-n-max", str(DRAFT_TOKENS)]
         if self.arch in CONTEXT_CAP:
             args += ["-c", str(CONTEXT_CAP[self.arch])]
         env = dict(os.environ)
         env["ZES_ENABLE_SYSMAN"] = "1"          # lets it read free GPU memory
         env["ONEAPI_DEVICE_SELECTOR"] = "level_zero:gpu"
+        env["LLAMA_SPEC_CHAT_MAX"] = str(DRAFT_MAX_CHAT)   # read by our patched server
         cmd = ["bash", "-c", f'source {SETVARS} >/dev/null 2>&1; exec "$0" "$@"',
                str(SYCL_BIN), *args]
         with open(log_path, "w") as log:
