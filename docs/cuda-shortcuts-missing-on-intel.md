@@ -25,7 +25,7 @@ files where the shortcut is certain to apply.
 | 9 | ReLU squared | ReLU, square | 9 | |
 | 10 | State-space scan + cache write | Scan, copy | 8 | Mamba-style models. |
 | 11 | Limit on vector length (L2 clip) | L2 norm, scale, and the multiplies around them | 7 | Inkling's attention uses it. |
-| 12 | SiTU activation | Scales, tanh, sigmoid, multiplies | 4 | Inkling's and Kimi's experts. |
+| 12 | SiTU activation | Scales, tanh, sigmoid, multiplies | 4 | **Done in this project's patch.** About 3-4% faster replies on Inkling. Kimi's experts use it too, not tested. |
 | 13 | DeepSeek V4 hyper-connections | Sigmoid, scales, custom step | up to 9 | The Intel backend runs the custom step but does not combine it. |
 | 14 | Snake activation | Multiply, sine, square, multiply, add | audio models | |
 
@@ -38,7 +38,7 @@ CUDA also combines runs of more than two adds, and runs of multiplies.
 - RMS norm with multiply, add or scale
 - Pairs of adds, and an activation followed by a multiply
 - State-space convolution with SiLU, and gated delta net with its cache write
-- With this project's patch: Inkling's loop controllers, layer mixing (one token at a time), short convolutions, the expert output sum, expert selection with a routing bias, and single-token attention that reads the value cache without copying it
+- With this project's patch: Inkling's loop controllers, layer mixing (one token at a time), short convolutions, the expert output sum, expert selection with a routing bias, the SiTU activation, and single-token attention that reads the value cache without copying it
 
 ## Why this order
 
@@ -51,6 +51,6 @@ early. It may have been left disconnected for a reason, so check its history fir
 ## Next steps
 
 1. Row 1 is ported and measured on Inkling. Measure it on a standard mixture-of-experts model.
-2. Row 2 is ported and measured on Inkling. Measure it on another model that uses a bias.
+2. Row 2 is ported and measured on Inkling. Measure it on another model that uses a bias. Row 12 is done as well.
 3. Connect and test the existing rotary position kernel (row 4).
 4. Use what is left to decide how far automatic combining needs to go.

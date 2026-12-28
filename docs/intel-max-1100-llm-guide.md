@@ -10,8 +10,8 @@ and what went wrong on the way.
 
 - Out of the box, single-user chat on this card is held back by software, not by the card's memory speed. Models run
   as thousands of very small GPU jobs ("kernels") per token.
-- Combining those jobs made Inkling 2 Mini (26B mixture-of-experts, 8-bit) about 58% faster, from about 22 to
-  35 tokens per second, with unmodified weights and all of its loops.
+- Combining those jobs made Inkling 2 Mini (26B mixture-of-experts, 8-bit) about 66% faster, from about 22 to
+  36.5 tokens per second, with unmodified weights and all of its loops.
 - llama.cpp already had most of these optimizations for Inkling, but only in its CUDA backend.
 - oneDNN gives slightly different results from run to run unless its deterministic mode is on. llama.cpp does not turn
   it on. With it on, all three models tested repeat exactly, with prompt reading at most about 5% slower.
@@ -41,7 +41,7 @@ Single user, one reply at a time, temperature 0.
 |---|---|---|
 | Qwen3-8B | Q4_K_M | 70 tok/s |
 | Qwen3-8B | Q8_0 | 56 tok/s |
-| Inkling 2 Mini | Q8_0 | 35 tok/s (22 before the patch) |
+| Inkling 2 Mini | Q8_0 | 36.5 tok/s (22 before the patch) |
 | Ouro 2.6B Thinking | Q8_0 | 24.5 tok/s |
 
 Ouro needed new architecture support in llama.cpp, which is part of the patch. It runs its 48 layers four times per
@@ -73,6 +73,7 @@ Each fix was compared with itself switched off in the same build:
 | Expert outputs summed in one step | 32.3 tok/s | 32.8-33.1 tok/s | `GGML_SYCL_FUSE_MOE_SUM=0` |
 | Expert selection with a routing bias | 33.1 tok/s | 34.7 tok/s | `GGML_SYCL_FUSE_TOPK_MOE_BIAS=0` |
 | Faster attention in long chats | 27.0 tok/s at 8,000 tokens | 30.7 tok/s at 8,000 tokens | `GGML_SYCL_FUSE_ATTN_V=0`, `GGML_SYCL_ATTN_KQ=0` |
+| Experts' activation (SiTU) combined | 35.6 tok/s | 37.0 tok/s | `GGML_SYCL_FUSE_SITU=0` |
 
 **Small f32 products.** For products with few rows and long dot products, oneMKL used only 512-1,024 work-items and took
 about 27 microseconds each. The replacement gives every dot product its own work-group. It applies to any model with
@@ -109,6 +110,11 @@ it was slower below that. This applies to single-token steps on an f16 cache wit
 
 These are medians of 40 tokens per setting, with the settings alternating token by token in one chat, measured in a test
 program with the server's cache settings (`swa_full = false`).
+
+**Experts' activation.** Inkling's experts use SiTU, a product of two scaled tanh steps and a sigmoid. It ran as nine
+kernels per layer and is now one, ported from the CUDA backend. The gain was 3-4% at every chat length from 150 to
+8,000 tokens. The table row above is from the test program at 150 tokens; through the server's own engine code, replies
+went from 35.1 to 36.5 tok/s.
 
 Every combined kernel checks tensor shapes and memory overlap first, and falls back to the original steps if anything
 does not fit.
@@ -152,14 +158,14 @@ the llama.cpp commit listed above, has not been reported yet, and newer versions
 1. **Unit tests.** `test-backend-ops` compares the GPU with the CPU: 146 small-product cases, 10 loop-controller,
    15 layer-mixing, 82 short-convolution (77 used the combined kernel, 5 fell back) and 459 general matrix cases, all
    passing. The 8 expert-sum cases pass as well (7 combined, 1 fell back because it has too many experts), and so do all 694
-   expert-selection cases (404 combined, the rest fell back), all 28 attention cases and all 255 softmax cases. The attention, loop-controller,
+   expert-selection cases (404 combined, the rest fell back), all 28 attention cases, all 255 softmax cases and all 8 activation cases (7 combined, 1 correctly not). The attention, loop-controller,
    layer-mixing and most of the small-product cases are new; the convolution tests were
    already in llama.cpp.
 2. **Long-reply check.** [long_reply_check.cpp](../server/tests/long_reply_check.cpp) feeds the same 600 tokens one at a
    time with a change off, off again, and on, then compares the model's output at every step. Two runs of the same code
    matched exactly. With the convolutions combined, the top word matched at 593 of 600 steps, and at 595 with the layer
    mixing combined. The expert sum also gave 593, expert selection 590 and the attention change 592 (measured just before its
-   key-query step was limited to longer chats). The differences did not grow over time, which points to rounding rather than a bug in saved state.
+   key-query step was limited to longer chats). The combined activation matched at all 600. The other differences did not grow over time, which points to rounding rather than a bug in saved state.
 3. **Speed.** Same build, change off and on, two 150-token replies and one after a 1,466-token prompt.
 4. **Other models.** Qwen3 and Ouro are rerun on every new build.
 
