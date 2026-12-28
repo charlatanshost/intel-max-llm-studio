@@ -29,7 +29,7 @@ GGUF_DIR = Path(os.environ.get("GGUF_DIR", ROOT / "gguf"))
 # position into the cache, repeatable oneDNN. build-situ is the same without the last two speedups.
 # Fallbacks, newest first: build-conv (results vary slightly per run), build-mix (no convolutions), build-dev (no layer
 # mixing), build-next (small-multiply kernel only), build-sycl (none of them)
-SYCL_BIN = ROOT / "llama.cpp/build-draft/bin/llama-server"
+SYCL_BIN = ROOT / "llama.cpp/build-multi/bin/llama-server"
 SETVARS = "/opt/intel/oneapi/setvars.sh"
 LABEL = "Max 1100"
 # Ouro caches every loop separately, about 1.6 MB per token of context, so its
@@ -42,9 +42,6 @@ CONTEXT_CAP = {"ouro": 16384}
 # <type> is llama-server's --spec-type without "draft-". The draft model guesses a block of
 # tokens and the full model checks them in one pass, so the full model still decides every token.
 DRAFT_TOKENS = 4
-# Checking several tokens at once gets slow in long chats. On Qwen3-8B drafting gave 105
-# against 57 tok/s at 850 tokens, and about broke even at 5,000, so the server stops there.
-DRAFT_MAX_CHAT = 5000
 
 
 def drafter(model: Path) -> tuple[Path, str] | None:
@@ -183,7 +180,6 @@ class Engine:
         env = dict(os.environ)
         env["ZES_ENABLE_SYSMAN"] = "1"          # lets it read free GPU memory
         env["ONEAPI_DEVICE_SELECTOR"] = "level_zero:gpu"
-        env["LLAMA_SPEC_CHAT_MAX"] = str(DRAFT_MAX_CHAT)   # read by our patched server
         cmd = ["bash", "-c", f'source {SETVARS} >/dev/null 2>&1; exec "$0" "$@"',
                str(SYCL_BIN), *args]
         with open(log_path, "w") as log:

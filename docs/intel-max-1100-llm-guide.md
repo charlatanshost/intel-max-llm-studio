@@ -168,7 +168,10 @@ keep the old path, because XMX made Inkling read prompts a third slower.
 These are the second and third long prompts after loading, through the server's own engine code. The first one is slower (about
 1,160 tok/s on Qwen3-8B Q8_0), most likely because the GPU code compiles on first use. The XMX kernel rounds its inputs to 8 bits,
 as the backend already did for 2-8 tokens. On 5,884 tokens of real text, read 512 at a time, perplexity went from 7.349 to 7.348 (Q8_0)
-and from 7.635 to 7.655 (Q4_K_M). `GGML_SYCL_ENABLE_XMX_ESIMD=0` turns the path off, and `GGML_SYCL_XMX_MAX_COLS` sets the limit.
+and from 7.635 to 7.655 (Q4_K_M). The rounding is not
+always small: at a few positions out of 48, the error against one token at a time reached 0.3-0.7, with the original attention too. The
+top word usually stayed the same. A 16-bit version of the path might avoid this and has not been tried.
+`GGML_SYCL_ENABLE_XMX_ESIMD=0` turns the path off, and `GGML_SYCL_XMX_MAX_COLS` sets the limit.
 
 **Draft and verify.** A draft model guesses several tokens and the full model checks them in one pass, so every token is still
 the full model's choice. This only pays off with the matrix units on, because before that checking several tokens cost too much.
@@ -187,9 +190,9 @@ These are single runs of one prompt per column at temperature 0. Q4_K_M with DFl
 At temperature 0.6, Q8_0 averaged 95.6 with 7. The app uses DFlash2 with 4 guesses. Replies were often identical to those without
 drafting, but not always, most likely because passes of several tokens round their inputs to 8 bits.
 
-- **Long chats:** checking several tokens uses the older attention kernels, so the gain shrinks as the chat grows. It about broke
-  even at 5,000 tokens. The patched server stops drafting there (`LLAMA_SPEC_CHAT_MAX`), even in the middle of a reply. Past that
-  point replies are 5-8% slower than with no draft model loaded, because it still has to follow the chat.
+- **Long chats:** drafting helped at every length tried, once the few-token attention below was in place. Before that it about broke
+  even at 5,000 tokens. On hardware where long chats lose speed, setting `LLAMA_SPEC_CHAT_MAX` makes the patched server stop
+  drafting at that many tokens, even in the middle of a reply.
 - **Memory:** the draft model takes about 2.7 GB of the card.
 - **Inkling 2 Mini:** its DFlash2 model guessed well (54% accepted on math), but the average fell from 36.7 to 33.2 tok/s. A
   pass over several tokens costs Inkling about four times a single token, since most of the combined steps above are for single
@@ -198,6 +201,29 @@ drafting, but not always, most likely because passes of several tokens round the
 The app loads `gguf/draft/<model name>.<type>.gguf` with every model file whose name starts with `<model name>`, where the type is
 llama-server's `--spec-type` without `draft-`. [fetch_drafter.py](../server/fetch_drafter.py) downloads and converts the one for
 Qwen3-8B.
+
+| Tokens in the chat | Q8_0, no drafting | Q8_0, 4 guesses | Q4_K_M, no drafting | Q4_K_M, 4 guesses |
+|---|---|---|---|---|
+| 850 | 57 tok/s | 97-114 | 73 tok/s | 125-152 |
+| 4,600 | 53 tok/s | 83-91 | 66 tok/s | 106-109 |
+| 9,400 | 48 tok/s | 70-73 | 59 tok/s | 93-95 |
+| 18,800 | 43 tok/s | 59-63 | 50 tok/s | 68-72 |
+
+The ranges are two different requests about the same text, 100 tokens each.
+
+**Attention for a few tokens.** The single-token kernel described above now also takes passes of 2-8 tokens, which is what checking
+drafted tokens needs. Each token gets its own chunks. They read the same cells, so most repeat reads should come from the L2 cache.
+
+| Time for a pass of 5 tokens | Qwen3-8B Q8_0 | Ouro 2.6B Q8_0 |
+|---|---|---|
+| 150 tokens in the chat | 21.7 -> 21.0 ms | 53.6 -> 47.5 ms |
+| 1,500 | 25.2 -> 21.9 ms | 63.9 -> 54.8 ms |
+| 3,000 | 28.7 -> 22.8 ms | 76.0 -> 60.6 ms |
+| 5,000 | 33.8 -> 23.7 ms | 97.2 -> 69.4 ms |
+| 8,000 | 40.9 -> 25.4 ms | not measured |
+
+With exact weights its output matches one token at a time to a normalized squared error of 1e-5 or better at 48 positions, against
+up to 7e-2 with the original kernels. `GGML_SYCL_FA_ONE_TOKENS` sets the most tokens per pass (default 8, up to 16).
 
 **Rotary position into the cache.** The backend had a combined kernel for this that nothing called. The patch connects it
 and adds the multi-section variants (M-RoPE). It is correct, but made no measurable difference on Qwen3-8B or Ouro.
@@ -245,7 +271,8 @@ the same bug on 2026-12-25 (#35708), after the commit listed above.
    15 layer-mixing, 82 short-convolution (77 used the combined kernel, 5 fell back) and 459 general matrix cases, all
    passing. The 8 expert-sum cases pass as well (7 combined, 1 fell back because it has too many experts), and so do all 694
    expert-selection cases (404 combined, the rest fell back), all 28 attention cases, all 255 softmax cases and all 8 activation cases (7 combined, 1 correctly not). For the
-   flash attention kernel, 105 new cases cover chats of 32 to 8,192 cells, and more than 4,400 other flash attention cases pass. The attention, loop-controller,
+   flash attention kernel, 105 new cases cover chats of 32 to 8,192 cells, and 450 more cover 2-16 tokens per pass. All 4,905 flash
+   attention cases that were run pass. The attention, loop-controller,
    layer-mixing and most of the small-product cases are new; the convolution tests were
    already in llama.cpp.
 2. **Long-reply check.** [long_reply_check.cpp](../server/tests/long_reply_check.cpp) feeds the same 600 tokens one at a
@@ -326,7 +353,7 @@ separate, and each optimization has to be ported. The plan for closing that gap:
    See [the list](cuda-shortcuts-missing-on-intel.md).
 2. Combine chains of small element-wise steps automatically, so new models benefit without hand-written kernels.
 3. Compile GPU code and test safe settings the first time a model is loaded, so the first long prompt is fast too.
-4. Offer the general fixes to llama.cpp: the matrix-unit path for Max cards, the single-token attention kernel, the small-product kernel and deterministic oneDNN first, since they
+4. Offer the general fixes to llama.cpp: the matrix-unit path for Max cards, the single- and few-token attention kernel, the small-product kernel and deterministic oneDNN first, since they
    are not tied to one model.
 
 ## Before sharing this
