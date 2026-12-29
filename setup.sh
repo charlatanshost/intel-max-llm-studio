@@ -119,13 +119,13 @@ service() {
     fi
 }
 
-drafter() {
-    [[ -f $ROOT/gguf/draft/Qwen3-8B.dflash2.gguf ]] && return
-    step "Draft model for Qwen3-8B (optional)"
-    echo "It makes Qwen3-8B reply about 60% faster in short chats. The download is about 2.3 GB."
+drafter() { # name for fetch_drafter.py, file name, what it does
+    [[ -f $ROOT/gguf/draft/$2.dflash2.gguf ]] && return
+    step "Draft model for $2 (optional)"
+    echo "$3"
     if ask "Download it?"; then
         "$PY" -c 'import sentencepiece' 2>/dev/null || "$PY" -m pip install -r "$ROOT/requirements.txt"
-        "$PY" "$ROOT/server/fetch_drafter.py" || echo "That did not work. Everything else still does; run this again to retry."
+        "$PY" "$ROOT/server/fetch_drafter.py" "$1" || echo "That did not work. Everything else still does; run this again to retry."
     fi
 }
 
@@ -162,7 +162,8 @@ check
 if (( missing )); then printf '\nInstall what is missing, then run this again.\n'; exit 1; fi
 python_env
 engine
-drafter
+drafter qwen3-8b Qwen3-8B "It makes Qwen3-8B reply about 60% faster in short chats. The download is about 2.3 GB."
+drafter inkling-2-mini Inkling-2-Mini "It makes Inkling 2 Mini reply about 20% faster on average. The download is about 1 GB."
 service
 clock
 icon

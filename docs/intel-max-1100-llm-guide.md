@@ -246,9 +246,9 @@ noise. Longer chats and higher temperatures are not tested. `DRAFT_SETTINGS` in
 [gguf_engine.py](../server/gguf_engine.py) holds the numbers.
 
 The app loads `gguf/draft/<model name>.<type>.gguf` with every model file whose name starts with `<model name>`, where the type is
-llama-server's `--spec-type` without `draft-`. [fetch_drafter.py](../server/fetch_drafter.py) downloads and converts the one for
-Qwen3-8B. The one for Inkling 2 Mini was converted by hand with llama.cpp's `convert_hf_to_gguf.py`; the setup script does not
-fetch it yet.
+llama-server's `--spec-type` without `draft-`. [fetch_drafter.py](../server/fetch_drafter.py) downloads and converts the ones
+for Qwen3-8B (the default) and Inkling 2 Mini (`fetch_drafter.py inkling-2-mini`), and the setup script offers both. Inkling's needs
+one small tensor from the full 19.5 GB model, so the script downloads only that part of the file.
 
 | Tokens in the chat | Q8_0, no drafting | Q8_0, 4 guesses | Q4_K_M, no drafting | Q4_K_M, 4 guesses |
 |---|---|---|---|---|

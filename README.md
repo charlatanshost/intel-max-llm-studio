@@ -33,9 +33,8 @@ You need a working Intel GPU driver, Python 3.12 or newer and the oneAPI toolkit
 ```
 
 It installs the Python packages, builds the patched llama.cpp, and adds the service and an app icon. It skips anything that
-is already done, and asks before using sudo. It also offers an optional draft model that speeds up
-Qwen3-8B, and an optional fix for a CPU slowdown. Inkling's draft model still
-has to be converted by hand. **It has not been run from start to finish on a fresh machine yet.**
+is already done, and asks before using sudo. It also offers optional draft models that speed up
+Qwen3-8B and Inkling 2 Mini, and an optional fix for a CPU slowdown. **It has not been run from start to finish on a fresh machine yet.**
 
 Put single-file `.gguf` models in `gguf/` and Hugging Face model folders in `models/`, then open <http://localhost:8001>.
 To do the steps by hand, see the [guide](docs/intel-max-1100-llm-guide.md#building-the-patched-llamacpp) and the
