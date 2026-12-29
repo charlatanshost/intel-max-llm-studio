@@ -498,7 +498,7 @@ separate, and each optimization has to be ported. The plan for closing that gap:
 - [ ] Have someone else reproduce the results on another Max card.
 - [ ] Split the patch into Ouro support, general fixes and Inkling kernels.
 - [ ] Rename the patch, which now covers much more than Ouro.
-- [ ] Add a license for the parts of this project outside llama.cpp.
+- [x] Add a license for the parts of this project outside llama.cpp.
 
 ## Credits
 

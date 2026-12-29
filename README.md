@@ -3,7 +3,8 @@
 An LM Studio-style app for running language models on Intel Data Center GPU Max (Ponte Vecchio) cards. Pick a model, load it
 and chat, all in one browser window. The aim is to run models as their authors designed them, as fast as the card allows.
 
-**Early work in progress.** It has only been tested on one machine with a Max 1100.
+**Early work in progress.** It has only been tested on one machine with a Max 1100. Other Max cards have not been tried, and the kernel
+driver step has not been done on a new machine.
 
 ## What works
 
@@ -17,6 +18,7 @@ and chat, all in one browser window. The aim is to run models as their authors d
 |---|---|---|---|
 | Qwen3-8B | 4-bit / 8-bit | about 125 / 91 tok/s with a draft model, 74 / 58 without; about 94 / 72 with it in a 9,400-token chat | about 2,820 / 3,310 tok/s |
 | Inkling 2 Mini (26B, mixture-of-experts) | 8-bit | 40-74 tok/s with a draft model, about 37 without; 36-45 with it in 4,850- to 9,700-token chats | about 1,330-1,400 tok/s |
+| Qwen4-35B-A3B (mixture-of-experts) | 4-bit | about 50 tok/s, not tuned yet | about 1,020 tok/s |
 | Ouro 2.6B Thinking | 8-bit | 28 tok/s, 16 in an 8,000-token chat | about 1,490 tok/s |
 
 ## Documentation
@@ -82,9 +84,11 @@ Put single-file `.gguf` models in `gguf/` and Hugging Face model folders in `mod
 To do the steps by hand, see the [guide](docs/intel-max-1100-llm-guide.md#building-the-patched-llamacpp) and the
 [service notes](deploy/README.md).
 
-**Security:** the server accepts connections from your whole network and has no login. Use a firewall if you do not
-want others on the network to reach it.
+**Security:** the server has no login, so by default only the computer it runs on can use it. To open it to your whole network, put
+`0.0.0.0` in `server/listen-address` and restart the server. Anyone on the network can then chat, and download, run or delete models,
+so only do this on a network you trust. Some models include their own Python code, which runs when you load them. Studio marks those.
 
 ## License
 
-Not chosen yet, so no permission to reuse the project's own code is given for now. The llama.cpp patch changes MIT-licensed code.
+[MIT](LICENSE). The llama.cpp patch changes [llama.cpp](https://github.com/ggml-org/llama.cpp), which is also MIT-licensed, by the
+ggml authors. Models and Intel's packages have their own licenses.

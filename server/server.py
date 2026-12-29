@@ -29,11 +29,13 @@ import time
 import uuid
 from collections import deque
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import torch
 import uvicorn
 from fastapi import FastAPI, HTTPException
-from fastapi.responses import HTMLResponse, StreamingResponse
+from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
+from starlette.datastructures import Headers
 from starlette.concurrency import iterate_in_threadpool
 from pydantic import BaseModel
 
@@ -74,6 +76,50 @@ def _models_dir() -> Path:
 MODELS_DIR = _models_dir()
 
 app = FastAPI()
+
+
+def _listen_address() -> str:
+    """Who can connect. There is no login, so only this computer unless the owner chose
+    otherwise: HOST, or the file listen-address next to this one. 0.0.0.0 is everyone."""
+    try:
+        saved = (Path(__file__).parent / "listen-address").read_text().strip()
+    except OSError:
+        saved = ""
+    return os.environ.get("HOST") or saved or "127.0.0.1"
+
+
+HOST = _listen_address()
+LOCAL_NAMES = {"localhost", "127.0.0.1", "::1"}
+
+
+class SameSiteOnly:
+    """Refuse commands sent by other websites through the owner's browser, which could
+    otherwise install and run a model. Programs send no Origin and are not affected."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] == "http" and (problem := self._problem(scope)):
+            return await JSONResponse({"ok": False, "error": problem}, 403)(scope, receive, send)
+        await self.app(scope, receive, send)
+
+    @staticmethod
+    def _problem(scope) -> str | None:
+        headers = Headers(scope=scope)
+        host, origin = headers.get("host", ""), headers.get("origin")
+        try:
+            name, sender = urlsplit("//" + host).hostname, urlsplit(origin or "").netloc
+        except ValueError:
+            return "Bad request"
+        if HOST in LOCAL_NAMES and name not in LOCAL_NAMES:
+            return "This server only accepts local connections"
+        if origin and scope["method"] != "GET" and sender != host:
+            return "Requests from other websites are not accepted"
+        return None
+
+
+app.add_middleware(SameSiteOnly)
 
 _loaded: dict[str, tuple] = {}      # name -> (tokenizer, model)
 _load_lock = threading.Lock()
@@ -1152,4 +1198,4 @@ if __name__ == "__main__":
     elif name:
         print(f"[xpu] unknown PRELOAD model {name!r}; starting empty", flush=True)
 
-    uvicorn.run(app, host="0.0.0.0", port=int(os.environ.get("PORT", "8001")), log_level="info")
+    uvicorn.run(app, host=HOST, port=int(os.environ.get("PORT", "8001")), log_level="info")

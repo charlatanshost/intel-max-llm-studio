@@ -2,6 +2,7 @@
 /*
 !/.gitignore
 !/README.md
+!/LICENSE
 !/requirements.txt
 !/setup.sh
 !/deploy/
@@ -11,3 +12,5 @@
 *.log
 __pycache__/
 .webui_secret_key
+# This machine's own choice of who can connect.
+/server/listen-address

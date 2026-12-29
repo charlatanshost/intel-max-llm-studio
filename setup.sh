@@ -8,6 +8,7 @@ set -euo pipefail
 ROOT=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
 SVC=local-llm-xpu
 UNIT=/etc/systemd/system/$SVC.service
+LISTEN=$ROOT/server/listen-address
 SETVARS=/opt/intel/oneapi/setvars.sh
 MINCLOCK=/sys/devices/system/cpu/intel_pstate/min_perf_pct
 LLAMA_REPO=https://github.com/ggml-org/llama.cpp
@@ -120,8 +121,12 @@ service() {
     mkdir -p "$ROOT/gguf" "$ROOT/models"
     [[ -f $UNIT ]] && return
     step "Installing the service"
-    echo "The server accepts connections from your whole network and has no login."
     if ask "Install it with sudo, and start it now and at every boot?"; then
+        if [[ ! -f $LISTEN ]]; then
+            echo "Only this computer can use the server. It has no login, so if you open it to your network, anyone"
+            echo "there can chat, and download, run or delete models."
+            if ask "Open it to your whole network?"; then echo 0.0.0.0 > "$LISTEN"; else echo 127.0.0.1 > "$LISTEN"; fi
+        fi
         sed -e "s#CHANGE_ME#$(id -un)#" -e "s#/srv/local-llm#$ROOT#g" "$ROOT/deploy/$SVC.service" |
             sudo tee "$UNIT" >/dev/null
         sudo systemctl daemon-reload

@@ -10,6 +10,9 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now local-llm-xpu
 ```
 
+The server only accepts connections from the same computer. To open it to your whole network, put `0.0.0.0` in
+`server/listen-address` and restart it. It has no login, so only do this on a network you trust.
+
 ## Card temperatures (optional)
 
 `xpu-smi` only reports temperatures to root. To show them on the Card page, allow that one command with

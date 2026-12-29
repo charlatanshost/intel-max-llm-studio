@@ -56,7 +56,7 @@ openbmb/MiniCPM5-2B-GGUF
 ByteDance/Ouro-2.6B-Thinking
 Qwen/Qwen3-8B
 """.split()
-TESTED = {"qwen/qwen3-8b-gguf", "ggml-org/inkling-2-mini-gguf",
+TESTED = {"unsloth/qwen4-35b-a3b-gguf", "qwen/qwen3-8b-gguf", "ggml-org/inkling-2-mini-gguf",
           "bytedance/ouro-2.6b-thinking", "qwen/qwen3-8b"}
 
 # The family a model belongs to, from its name. Changed versions by others belong to it too.
