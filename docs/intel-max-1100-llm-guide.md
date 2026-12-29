@@ -101,7 +101,22 @@ slowed prompt reading:
 | Pass of 8 tokens | 75.7 ms | 68.6 ms |
 | Perplexity, passes of 512 / 8 / 5 tokens | 3.4853 / 3.4873 / 3.4886 | 3.4855 / 3.4872 / 3.4848 |
 
-All 48 test cases pass, from 1 to 512 tokens: 45 combined, and 3 with too many states correctly not.
+A second round, after profiling 512-token chunks: 29 of the 120 mixes per pass reuse a state that is already normalized, which the
+first match missed (the CUDA version handles it). The relative-position bias was also multiplied one token at a time, in all 48
+layer visits. Together they were about 54,000 of the 59,600 kernels per chunk. The bias is one f32 matrix shared by all tokens, so
+the backend now multiplies the rows of all tokens at once. That applies to any f32 multiply of this shape, and
+`GGML_SYCL_F32_MERGE_BATCH=0` turns it off.
+
+| Inkling 2 Mini, Q8_0 | Before | With both |
+|---|---|---|
+| 512-token chunk | 844 ms | 628 ms |
+| Reading a 4,850-token prompt | 606 tok/s | 814 tok/s |
+| Reading a 9,700-token prompt | 589 tok/s | 782 tok/s |
+| Pass of 1 / 2 / 5 / 8 tokens | 27.0 / 40.8 / 56.1 / 68.6 ms | 26.7 / 39.8 / 53.6 / 64.5 ms |
+| Perplexity, passes of 512 / 8 / 5 tokens | 3.4855 / 3.4872 / 3.4848 | 3.4856 / 3.4855 / 3.4843 |
+
+Qwen3-8B and Ouro gave identical quality scores and the same speed. All 78 layer-mix cases pass, from 1 to 512 tokens (75 combined,
+and 3 with too many states correctly not), and so do all 2,870 matrix-multiply cases.
 
 **Short convolutions.** 192 per token, each a chain of about six kernels that also stores state for the next token. Each
 is now one kernel. This is a port of the CUDA backend's version.
@@ -257,7 +272,8 @@ The app uses 7 guesses with a limit of 0.7, the only one tried that was not slow
 A limit of 0.5 was about 1% faster overall. This table was measured before layer mixing was combined for several tokens. With that
 in place the average stayed at about 43 tok/s: small rounding differences changed the wording, and with it how many guesses were
 accepted. Six questions got 3-12% faster, the short story fell to 37.3, and the question on the 4,850-token text fell to 30.5,
-just below the 31.5 without drafting. So drafting helps on average, but not on every reply. These are single 200-token replies at temperature 0, so differences of a few percent may be
+just below the 31.5 without drafting. After the second round of prompt work the average was 45 tok/s against 35 without drafting, and
+no question was slower. So drafting helps on average, but the wording decides how much, and a reply can end up slightly slower. These are single 200-token replies at temperature 0, so differences of a few percent may be
 noise. Longer chats and higher temperatures are not tested. `DRAFT_SETTINGS` in
 [gguf_engine.py](../server/gguf_engine.py) holds the numbers.
 

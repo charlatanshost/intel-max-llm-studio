@@ -571,18 +571,19 @@ index f6e153c..7ed8f27 100644
  #ifdef GGML_SYCL_F16
          primitive_attr.set_fpmath_mode(dnnl::fpmath_mode::f16);
 diff --git a/ggml/src/ggml-sycl/ggml-sycl.cpp b/ggml/src/ggml-sycl/ggml-sycl.cpp
-index 1ed3f87..e373d0b 100644
+index 1ed3f87..d39e865 100644
 --- a/ggml/src/ggml-sycl/ggml-sycl.cpp
 +++ b/ggml/src/ggml-sycl/ggml-sycl.cpp
-@@ -106,6 +106,7 @@ int g_ggml_sycl_fa_tile_debug = 0;
+@@ -106,6 +106,8 @@ int g_ggml_sycl_fa_tile_debug = 0;
  int g_ggml_sycl_enable_optimize = 1;
  int g_ggml_sycl_enable_graph = 0;
  int g_ggml_sycl_enable_dnn = 1;
 +int g_ggml_sycl_f32_dot = 1;
++int g_ggml_sycl_f32_merge_batch = 1;
  int g_ggml_sycl_fa_onednn = 1;
  int g_ggml_sycl_fa_onednn_max_kv = 0;
  int g_ggml_sycl_enable_mkl_fa = 1;
-@@ -115,11 +116,20 @@ int g_ggml_sycl_memtrace_step = 64;
+@@ -115,11 +117,20 @@ int g_ggml_sycl_memtrace_step = 64;
  int g_ggml_sycl_enable_vmm = 1;
  int g_ggml_sycl_enable_fusion = 1;
  int g_ggml_sycl_fuse_conv_window = 1;
@@ -604,15 +605,16 @@ index 1ed3f87..e373d0b 100644
  int g_ggml_sycl_xmx_glu_max_cols = GGML_SYCL_XMX_GLU_MAX_COLS;
  int g_ggml_sycl_prioritize_dmmv = 0;
  int g_ggml_sycl_xmx_gather_types = GGML_SYCL_XMX_GATHER_TYPES_DEFAULT;
-@@ -443,6 +453,7 @@ static void ggml_check_sycl() try {
+@@ -443,6 +454,8 @@ static void ggml_check_sycl() try {
          g_ggml_sycl_enable_optimize = ggml_sycl_get_env("GGML_SYCL_ENABLE_OPT", 1);
          g_ggml_sycl_enable_graph = ggml_sycl_get_env("GGML_SYCL_ENABLE_GRAPH", 0);
          g_ggml_sycl_enable_dnn = ggml_sycl_get_env("GGML_SYCL_ENABLE_DNN", 1);
 +        g_ggml_sycl_f32_dot = ggml_sycl_get_env("GGML_SYCL_F32_DOT", 1);
++        g_ggml_sycl_f32_merge_batch = ggml_sycl_get_env("GGML_SYCL_F32_MERGE_BATCH", 1);
          g_ggml_sycl_fa_onednn = ggml_sycl_get_env("GGML_SYCL_FA_ONEDNN", 1);
          g_ggml_sycl_fa_onednn_max_kv = ggml_sycl_get_env("GGML_SYCL_FA_ONEDNN_MAX_KV", 0);
          g_ggml_sycl_enable_mkl_fa = ggml_sycl_get_env("GGML_SYCL_ENABLE_MKL_FA", 1);
-@@ -452,11 +463,23 @@ static void ggml_check_sycl() try {
+@@ -452,11 +465,23 @@ static void ggml_check_sycl() try {
          g_ggml_sycl_enable_vmm = ggml_sycl_get_env("GGML_SYCL_ENABLE_VMM", 1);
          g_ggml_sycl_enable_fusion = ggml_sycl_get_env("GGML_SYCL_ENABLE_FUSION", 1);
          g_ggml_sycl_fuse_conv_window = ggml_sycl_get_env("GGML_SYCL_FUSE_CONV_WINDOW", 1);
@@ -637,7 +639,7 @@ index 1ed3f87..e373d0b 100644
          g_ggml_sycl_xmx_glu_max_cols =
              std::clamp(ggml_sycl_get_env("GGML_SYCL_XMX_GLU_MAX_COLS", GGML_SYCL_XMX_GLU_MAX_COLS), 0, GGML_SYCL_XMX_GLU_MAX_COLS);
          g_ggml_sycl_prioritize_dmmv = ggml_sycl_get_env("GGML_SYCL_PRIORITIZE_DMMV", 0);
-@@ -2673,6 +2696,27 @@ static void scale_f32_sycl(const float *x, float *dst, const float scale, const
+@@ -2673,6 +2698,27 @@ static void scale_f32_sycl(const float *x, float *dst, const float scale, const
  }
  
  
@@ -665,7 +667,7 @@ index 1ed3f87..e373d0b 100644
  static void sum_rows_f32_sycl(const float *x, float *dst, const int ncols,
                                const int nrows, queue_ptr stream) {
      const sycl::range<3> block_dims(1, 1, WARP_SIZE);
-@@ -3291,6 +3335,44 @@ catch (sycl::exception const &exc) {
+@@ -3291,6 +3337,44 @@ catch (sycl::exception const &exc) {
  #if GGML_SYCL_DNNL
  // F32 GEMMs below this size (row_diff * src1_ncols * ne10) call oneMKL directly instead of oneDNN
  static constexpr int64_t SYCL_F32_DNNL_MIN_GEMM_FLOPS = 256 * 256 * 256;
@@ -710,7 +712,7 @@ index 1ed3f87..e373d0b 100644
  #endif
  
  inline void ggml_sycl_op_mul_mat_sycl(
-@@ -3443,6 +3525,15 @@ inline void ggml_sycl_op_mul_mat_sycl(
+@@ -3443,6 +3527,15 @@ inline void ggml_sycl_op_mul_mat_sycl(
  #if GGML_SYCL_DNNL
              const int64_t gemm_flops = (int64_t)row_diff * src1_ncols * ne10;
              const bool use_mkl_direct = gemm_flops < SYCL_F32_DNNL_MIN_GEMM_FLOPS;
@@ -726,7 +728,7 @@ index 1ed3f87..e373d0b 100644
              if (g_ggml_sycl_enable_dnn && !use_mkl_direct && ggml_sycl_dnnl_has_optimized_gemm(ggml_sycl_get_device())) {
                  DnnlGemmWrapper::row_gemm(ctx, row_diff, src1_ncols, ne10, src0_ddf_i,
                                            DnnlGemmWrapper::to_dt<float>(), src1_ddf1_i, DnnlGemmWrapper::to_dt<float>(),
-@@ -3662,6 +3753,11 @@ inline void ggml_sycl_op_scale(ggml_backend_sycl_context & ctx, ggml_tensor * ds
+@@ -3662,6 +3755,11 @@ inline void ggml_sycl_op_scale(ggml_backend_sycl_context & ctx, ggml_tensor * ds
      memcpy(&scale, (float *) dst->op_params + 0, sizeof(float));
      memcpy(&bias,  (float *) dst->op_params + 1, sizeof(float));
  
@@ -738,7 +740,7 @@ index 1ed3f87..e373d0b 100644
      // the kernel indexes in 32-bit
      GGML_ASSERT(ggml_nelements(dst->src[0]) <= INT32_MAX);
  
-@@ -4065,6 +4161,149 @@ static void ggml_sycl_group_norm(ggml_backend_sycl_context & ctx, ggml_tensor *
+@@ -4065,6 +4163,149 @@ static void ggml_sycl_group_norm(ggml_backend_sycl_context & ctx, ggml_tensor *
      ggml_sycl_op_group_norm(ctx, dst);
  }
  
@@ -888,7 +890,7 @@ index 1ed3f87..e373d0b 100644
  static void ggml_sycl_mul_mat_vec_p021(ggml_backend_sycl_context & ctx, const ggml_tensor *src0,
                                         const ggml_tensor *src1,
                                         ggml_tensor *dst) try {
-@@ -5173,7 +5412,7 @@ static bool can_use_xmx_batch(int device, const ggml_tensor * src0, const ggml_t
+@@ -5173,7 +5414,7 @@ static bool can_use_xmx_batch(int device, const ggml_tensor * src0, const ggml_t
  #ifdef GGML_SYCL_MMVQ_HAS_XMX
      const auto * extra = static_cast<const ggml_tensor_extra_gpu *>(src0->extra);
      return ggml_sycl_xmx_enabled(device) && ggml_sycl_xmx_supports_type(src0->type) && extra &&
@@ -897,7 +899,7 @@ index 1ed3f87..e373d0b 100644
             src1->ne[3] == 1;
  #else
      GGML_UNUSED(device);
-@@ -5185,7 +5424,7 @@ static bool can_use_xmx_batch(int device, const ggml_tensor * src0, const ggml_t
+@@ -5185,7 +5426,7 @@ static bool can_use_xmx_batch(int device, const ggml_tensor * src0, const ggml_t
  
  static bool can_use_mul_mat_vec_q(int device, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
      return ggml_is_quantized(src0->type) && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
@@ -906,7 +908,34 @@ index 1ed3f87..e373d0b 100644
  }
  
  static bool can_use_mul_mat_q(const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
-@@ -5239,7 +5478,7 @@ static void ggml_sycl_mul_mat(ggml_backend_sycl_context & ctx, const ggml_tensor
+@@ -5217,6 +5458,26 @@ static void ggml_sycl_mul_mat(ggml_backend_sycl_context & ctx, const ggml_tensor
+     }
+ 
+     const bool split = ggml_backend_buffer_is_sycl_split(src0->buffer);
++
++    // One f32 matrix for the whole batch: the rows of all batches form a single product, instead of a launch per batch.
++    if (g_ggml_sycl_f32_merge_batch && dst->op == GGML_OP_MUL_MAT && !split && src0->type == GGML_TYPE_F32 &&
++        src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 && src0->ne[2] == 1 && src0->ne[3] == 1 &&
++        src1->ne[2] * src1->ne[3] > 1 && ggml_is_contiguous(src0) && ggml_is_contiguous(src1) && ggml_is_contiguous(dst) &&
++        ggml_nrows(src1) <= INT32_MAX) {
++        ggml_tensor rows1 = *src1;
++        ggml_tensor rowsd = *dst;
++        for (ggml_tensor * t : { &rows1, &rowsd }) {
++            t->ne[1] = ggml_nrows(t);
++            t->ne[2] = t->ne[3] = 1;
++            // a dimension of size 1 may carry any stride, also in a contiguous tensor
++            t->nb[1] = t->nb[0] * t->ne[0];
++            t->nb[2] = t->nb[3] = t->nb[1] * t->ne[1];
++        }
++        rowsd.src[1] = &rows1;
++        ggml_sycl_mul_mat(ctx, src0, &rows1, &rowsd);
++        return;
++    }
++
+     int64_t min_compute_capability = INT_MAX;
+ 
+     if (split) {
+@@ -5239,7 +5500,7 @@ static void ggml_sycl_mul_mat(ggml_backend_sycl_context & ctx, const ggml_tensor
  
      // check data types and tensor shapes for custom matrix multiplication kernels:
      bool use_dequantize_mul_mat_vec = can_use_dequantize_mul_mat_vec(src0, src1, dst);
@@ -915,7 +944,7 @@ index 1ed3f87..e373d0b 100644
          use_dequantize_mul_mat_vec = false;
      }
  #ifdef GGML_SYCL_F16
-@@ -5274,7 +5513,9 @@ static void ggml_sycl_mul_mat(ggml_backend_sycl_context & ctx, const ggml_tensor
+@@ -5274,7 +5535,9 @@ static void ggml_sycl_mul_mat(ggml_backend_sycl_context & ctx, const ggml_tensor
          if (src0->ne[3] == 1 && src1->ne[3] == 1) {
              // KQ single-batch
              // mmv p021 was specific for these dimensions
@@ -926,7 +955,7 @@ index 1ed3f87..e373d0b 100644
          } else {
              // The kernel from the if path is faster for that specific case, but does not support all mul mats.
              ggml_sycl_mul_mat_batched_sycl(ctx, src0, src1, dst);
-@@ -5446,7 +5687,7 @@ static bool ggml_sycl_mul_mat_glu_fused(ggml_backend_sycl_context & ctx, ggml_cg
+@@ -5446,7 +5709,7 @@ static bool ggml_sycl_mul_mat_glu_fused(ggml_backend_sycl_context & ctx, ggml_cg
  
      // gate and up of one type the XMX kernel handles, it needs the reorder layout like the unfused mmvq path
      if (wg->type == wu->type && ggml_sycl_xmx_supports_type(wu->type) && gate->src[1] == act &&
@@ -935,7 +964,7 @@ index 1ed3f87..e373d0b 100644
          opt_for_reorder(&ctx, wu, act, up, mul_mat_algo::MMVQ);
          opt_for_reorder(&ctx, wg, act, gate, mul_mat_algo::MMVQ);
          if (can_use_xmx_batch(ctx.device, wu, act) && can_use_xmx_batch(ctx.device, wg, act) &&
-@@ -6871,6 +7112,1187 @@ static int ggml_sycl_try_gdn_cache_fusion(const ggml_cgraph * cgraph, int node_i
+@@ -6871,6 +7134,1207 @@ static int ggml_sycl_try_gdn_cache_fusion(const ggml_cgraph * cgraph, int node_i
      return skip;
  }
  
@@ -1171,44 +1200,62 @@ index 1ed3f87..e373d0b 100644
 +    float               eps   = 0.0f;
 +    float               scale = 1.0f;
 +    int                 count = 0;       // nodes covered
++    bool                norm  = true;    // cur still has to be normalized
 +};
 +
 +static constexpr int64_t SYCL_LAYER_MIX_MAX_STATES = 32;
 +
-+// Structural match only, so that it can also run before the graph is allocated. idx is the RMS_NORM of cur.
++// Structural match only, so that it can also run before the graph is allocated. idx is the RMS_NORM of cur, or the CONCAT
++// if cur is already normalized (its norm is shared with other nodes or was computed earlier).
 +static bool ggml_sycl_match_layer_mix(const ggml_cgraph * cgraph, int idx, ggml_sycl_layer_mix_match & match) {
 +    if (!g_ggml_sycl_enable_fusion || !g_ggml_sycl_fuse_layer_mix) {
 +        return false;
 +    }
++    const bool has_norm = cgraph->nodes[idx]->op == GGML_OP_RMS_NORM;
++    const int  icc      = idx + has_norm;
++    if (icc + 1 >= cgraph->n_nodes) {
++        return false;
++    }
 +    // several tokens repeat the queries once per token
-+    const bool rep = idx + 2 < cgraph->n_nodes && cgraph->nodes[idx + 2]->op == GGML_OP_REPEAT;
++    const bool rep = cgraph->nodes[icc + 1]->op == GGML_OP_REPEAT;
++
++    ggml_op ops[8];
++    int     count = 0;
++    if (has_norm) {
++        ops[count++] = GGML_OP_RMS_NORM;
++    }
++    ops[count++] = GGML_OP_CONCAT;
 +    if (rep) {
-+        if (!ggml_can_fuse_subgraph(cgraph, idx, { GGML_OP_RMS_NORM, GGML_OP_CONCAT, GGML_OP_REPEAT, GGML_OP_MUL_MAT,
-+                                                   GGML_OP_SOFT_MAX, GGML_OP_TRANSPOSE, GGML_OP_CONT, GGML_OP_MUL_MAT },
-+                                    { idx + 7 }) ||
-+            !ggml_check_edges(cgraph, idx, { {1, 1, 0}, {3, 0, 1}, {3, 1, 2}, {4, 0, 3}, {5, 0, 1}, {6, 0, 5}, {7, 0, 4}, {7, 1, 6} })) {
-+            return false;
-+        }
-+    } else if (!ggml_can_fuse_subgraph(cgraph, idx, { GGML_OP_RMS_NORM, GGML_OP_CONCAT, GGML_OP_MUL_MAT, GGML_OP_SOFT_MAX,
-+                                                      GGML_OP_TRANSPOSE, GGML_OP_CONT, GGML_OP_MUL_MAT },
-+                                       { idx + 6 }) ||
-+               !ggml_check_edges(cgraph, idx, { {1, 1, 0}, {2, 0, 1}, {3, 0, 2}, {4, 0, 1}, {5, 0, 4}, {6, 0, 3}, {6, 1, 5} })) {
++        ops[count++] = GGML_OP_REPEAT;
++    }
++    for (ggml_op op : { GGML_OP_MUL_MAT, GGML_OP_SOFT_MAX, GGML_OP_TRANSPOSE, GGML_OP_CONT, GGML_OP_MUL_MAT }) {
++        ops[count++] = op;
++    }
++    const int out = idx + count - 1;
++    if (out >= cgraph->n_nodes || !ggml_can_fuse_subgraph(cgraph, idx, count, ops, &out, 1)) {
 +        return false;
 +    }
 +
-+    ggml_tensor ** n = cgraph->nodes + idx;
-+    const ggml_tensor * mm    = n[rep ? 3 : 2];
-+    const ggml_tensor * sm    = n[rep ? 4 : 3];
-+    const ggml_tensor * cur   = n[0]->src[0];
-+    const ggml_tensor * stack = n[1]->src[0];
-+    const ggml_tensor * query = rep ? n[2]->src[0] : mm->src[1];
-+    ggml_tensor *       dst   = n[rep ? 7 : 6];
++    const ggml_tensor * cc = cgraph->nodes[icc];
++    const ggml_tensor * mm = cgraph->nodes[out - 4];
++    const ggml_tensor * sm = cgraph->nodes[out - 3];
++    const ggml_tensor * tr = cgraph->nodes[out - 2];
++    const ggml_tensor * ct = cgraph->nodes[out - 1];
++    ggml_tensor *       dst = cgraph->nodes[out];
++    if ((has_norm && cc->src[1] != cgraph->nodes[idx]) || mm->src[0] != cc || (rep && mm->src[1] != cgraph->nodes[icc + 1]) ||
++        sm->src[0] != mm || tr->src[0] != cc || ct->src[0] != tr || dst->src[0] != sm || dst->src[1] != ct) {
++        return false;
++    }
 +
-+    const int64_t N = n[1]->ne[0];
-+    const int64_t S = n[1]->ne[1];
-+    const int64_t T = n[1]->ne[2];
++    const ggml_tensor * cur   = has_norm ? cgraph->nodes[idx]->src[0] : cc->src[1];
++    const ggml_tensor * stack = cc->src[0];
++    const ggml_tensor * query = rep ? cgraph->nodes[icc + 1]->src[0] : mm->src[1];
++
++    const int64_t N = cc->ne[0];
++    const int64_t S = cc->ne[1];
++    const int64_t T = cc->ne[2];
 +    const int64_t Q = query->ne[1];
-+    if (ggml_get_op_params_i32(n[1], 0) != 1 || n[1]->ne[3] != 1 || (T != 1 && !rep) || S > SYCL_LAYER_MIX_MAX_STATES ||
++    if (ggml_get_op_params_i32(cc, 0) != 1 || cc->ne[3] != 1 || (T != 1 && !rep) || S > SYCL_LAYER_MIX_MAX_STATES ||
 +        sm->src[1] || sm->src[2] || ggml_get_op_params_f32(sm, 1) != 0.0f) {
 +        return false;
 +    }
@@ -1224,12 +1271,13 @@ index 1ed3f87..e373d0b 100644
 +        }
 +    }
 +
-+    match.count = rep ? 8 : 7;
++    match.count = count;
++    match.norm  = has_norm;
 +    match.stack = stack;
 +    match.cur   = cur;
 +    match.query = query;
 +    match.dst   = dst;
-+    match.eps   = ggml_get_op_params_f32(n[0], 0);
++    match.eps   = has_norm ? ggml_get_op_params_f32(cgraph->nodes[idx], 0) : 0.0f;
 +    match.scale = ggml_get_op_params_f32(sm, 0);
 +    return true;
 +}
@@ -1254,6 +1302,7 @@ index 1ed3f87..e373d0b 100644
 +    const int64_t T      = match.dst->ne[2];
 +    const float   eps    = match.eps;
 +    const float   scale  = match.scale;
++    const bool    do_norm = match.norm;
 +
 +    const float * stack = (const float *) match.stack->data;
 +    const float * cur   = (const float *) match.cur->data;
@@ -1289,7 +1338,7 @@ index 1ed3f87..e373d0b 100644
 +        dot = sycl::reduce_over_group(grp, dot, sycl::plus<float>());
 +        sq  = sycl::reduce_over_group(grp, sq, sycl::plus<float>());
 +        if (it.get_local_id(0) == 0) {
-+            const float norm = is_cur ? sycl::rsqrt(sq / N + eps) : 1.0f;
++            const float norm = is_cur && do_norm ? sycl::rsqrt(sq / N + eps) : 1.0f;
 +            score[t * row + g] = dot * norm * scale;
 +            if (is_cur && j == 0) {
 +                score[t * row + S * Q] = norm;
@@ -2123,7 +2172,7 @@ index 1ed3f87..e373d0b 100644
  static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * sycl_ctx, ggml_cgraph * cgraph) {
      ggml_sycl_conv_window_match conv_window;
      for (int i = 0; i < cgraph->n_nodes; i++) {
-@@ -6882,6 +8304,22 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
+@@ -6882,6 +8346,22 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
              continue;
          }
  
@@ -2146,11 +2195,11 @@ index 1ed3f87..e373d0b 100644
          // Run the window and cache updates at the convolution.
          if (conv_window.concat == nullptr && node->op == GGML_OP_CONCAT &&
              ggml_sycl_match_conv_window(cgraph, i, conv_window)) {
-@@ -6900,6 +8338,42 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
+@@ -6900,6 +8380,42 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
              }
          }
  
-+        if (node->op == GGML_OP_RMS_NORM) {
++        if (node->op == GGML_OP_RMS_NORM || node->op == GGML_OP_CONCAT) {
 +            ggml_sycl_layer_mix_match mix;
 +            if (ggml_sycl_match_layer_mix(cgraph, i, mix) && ggml_sycl_layer_mix_fused(*sycl_ctx, mix)) {
 +                i += mix.count - 1;
@@ -2189,7 +2238,7 @@ index 1ed3f87..e373d0b 100644
          const int nodes_to_skip = ggml_sycl_fuse(*sycl_ctx, cgraph, i);
          if (nodes_to_skip != 0) {
              i += nodes_to_skip;
-@@ -7386,6 +8860,75 @@ static void ggml_backend_sycl_graph_optimize(ggml_backend_t backend, ggml_cgraph
+@@ -7386,6 +8902,76 @@ static void ggml_backend_sycl_graph_optimize(ggml_backend_t backend, ggml_cgraph
                                                ggml_backend_graph_optimize_params * params) {
      GGML_UNUSED(backend);
      for (int i = 0; i < cgraph->n_nodes; ++i) {
@@ -2242,7 +2291,8 @@ index 1ed3f87..e373d0b 100644
 +        }
 +
 +        ggml_sycl_layer_mix_match mix;
-+        if (cgraph->nodes[i]->op == GGML_OP_RMS_NORM && ggml_sycl_match_layer_mix(cgraph, i, mix)) {
++        if ((cgraph->nodes[i]->op == GGML_OP_RMS_NORM || cgraph->nodes[i]->op == GGML_OP_CONCAT) &&
++            ggml_sycl_match_layer_mix(cgraph, i, mix)) {
 +            // the fused kernels read both inputs until the output is written
 +            for (const ggml_tensor * t : { mix.stack, mix.cur }) {
 +                params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(t->view_src ? t->view_src : t), mix.dst);
@@ -2265,7 +2315,7 @@ index 1ed3f87..e373d0b 100644
          ggml_sycl_conv_window_match match;
          if (cgraph->nodes[i]->op != GGML_OP_CONCAT || !ggml_sycl_match_conv_window(cgraph, i, match)) {
              continue;
-@@ -7855,8 +9398,9 @@ static bool do_ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, cons
+@@ -7855,8 +9441,9 @@ static bool do_ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, cons
          case GGML_OP_RMS_NORM_BACK:
              return ggml_is_contiguous(op->src[0]);
          case GGML_OP_SCALE:
@@ -3595,7 +3645,7 @@ index 0000000..59fe406
 +    res->t_logits = cur;
 +}
 diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
-index 7e6c63a..ff41198 100644
+index 7e6c63a..f809240 100644
 --- a/tests/test-backend-ops.cpp
 +++ b/tests/test-backend-ops.cpp
 @@ -4828,6 +4828,8 @@ struct test_situ : public test_case {
@@ -3645,13 +3695,14 @@ index 7e6c63a..ff41198 100644
          ggml_set_name(out, "out");
          return out;
      }
-@@ -8942,6 +8956,115 @@ struct test_moe_router_prec_f32 : public test_case {
+@@ -8942,6 +8956,121 @@ struct test_moe_router_prec_f32 : public test_case {
      }
  };
  
 +// the attention over the depth of Inkling 2 as mix() builds it, once per query count in a chain
 +struct test_layer_mix : public test_case {
 +    const int64_t N, n_blocks, Q, T;
++    const bool    shared; // the norm of cur has another user
 +
 +    std::vector<ggml_tensor *> verify;
 +
@@ -3663,9 +3714,10 @@ index 7e6c63a..ff41198 100644
 +    bool run_whole_graph() override { return true; }
 +    std::vector<ggml_tensor *> fusion_test_nodes() override { return verify; }
 +
-+    std::string vars() override { return VARS_TO_STR4(N, n_blocks, Q, T); }
++    std::string vars() override { return VARS_TO_STR5(N, n_blocks, Q, T, shared); }
 +
-+    test_layer_mix(int64_t N = 2304, int64_t n_blocks = 3, int64_t Q = 1, int64_t T = 1) : N(N), n_blocks(n_blocks), Q(Q), T(T) {}
++    test_layer_mix(int64_t N = 2304, int64_t n_blocks = 3, int64_t Q = 1, int64_t T = 1, bool shared = false)
++        : N(N), n_blocks(n_blocks), Q(Q), T(T), shared(shared) {}
 +
 +    ggml_tensor * build_graph(ggml_context * ctx) override {
 +        verify.clear();
@@ -3674,7 +3726,8 @@ index 7e6c63a..ff41198 100644
 +
 +        for (int c = 0; c < 3; ++c) {
 +            ggml_tensor * query  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, N, Q);
-+            ggml_tensor * states = ggml_concat(ctx, stack, ggml_rms_norm(ctx, ggml_reshape_3d(ctx, cur, N, 1, T), 1e-6f), 1);
++            ggml_tensor * normed = ggml_rms_norm(ctx, ggml_reshape_3d(ctx, cur, N, 1, T), 1e-6f);
++            ggml_tensor * states = ggml_concat(ctx, stack, normed, 1);
 +            if (T > 1) {
 +                query = ggml_repeat(ctx, query, ggml_new_tensor_3d(ctx, GGML_TYPE_F32, N, Q, T));
 +            }
@@ -3685,6 +3738,9 @@ index 7e6c63a..ff41198 100644
 +            // the last query of each mix feeds the next
 +            cur = ggml_cont(ctx, ggml_view_3d(ctx, mixed, 1, N, T, mixed->nb[1], mixed->nb[2], (Q - 1)*mixed->nb[0]));
 +            cur = ggml_reshape_2d(ctx, cur, N, T);
++            if (shared) {
++                cur = ggml_add(ctx, cur, ggml_reshape_2d(ctx, normed, N, T));
++            }
 +        }
 +        ggml_set_name(cur, "out");
 +        verify.push_back(cur);
@@ -3761,7 +3817,7 @@ index 7e6c63a..ff41198 100644
  // Two-block pre-norm FFN residual chain: rms_norm -> mul -> mul_mat -> silu -> mul_mat -> add
  struct test_ffn_residual_fusion : public test_case {
      const ggml_type wtype;
-@@ -9377,6 +9500,45 @@ struct test_moe_reduce : public test_case {
+@@ -9377,6 +9506,45 @@ struct test_moe_reduce : public test_case {
      }
  };
  
@@ -3807,7 +3863,7 @@ index 7e6c63a..ff41198 100644
  // mul_mat with src1 in [0, 1]: a zero-mean src1 hides errors in the zero point or the min of a quantized src0
  struct test_mul_mat_pos : public test_mul_mat {
      using test_mul_mat::test_mul_mat;
-@@ -12410,6 +12572,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+@@ -12410,6 +12578,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
          test_cases.emplace_back(new test_situ({1152, 8, n_tokens}, 4.0f, 25.0f));
      }
      test_cases.emplace_back(new test_situ({64, 2, 5}, 2.0f, 10.0f));
@@ -3818,7 +3874,18 @@ index 7e6c63a..ff41198 100644
      for (bool with_w : { false, true }) {
          for (bool with_f : { false, true }) {
              for (std::array<int64_t, 4> ne : std::initializer_list<std::array<int64_t, 4>>{ {128, 24, 1, 1}, {128, 4, 7, 1}, {16, 24, 3, 1}, {1500, 2, 3, 2} }) {
-@@ -14007,6 +14173,38 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+@@ -14003,10 +14175,53 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_MXFP4, GGML_TYPE_F32, 2880, 32, 2880, {1, 1}, {1, 1}));
+ 
+ 
++    // one f32 matrix for a batch of rows, as in the relative position bias of Inkling 2
++    for (int64_t T : {2, 5, 8, 64, 512}) {
++        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 1025, 24, 16, {T, 1}, {1, 1}));
++        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 513, 3, 16, {T, 2}, {1, 1}));
++        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 8, 1, 2304, {T, 1}, {1, 1}));
++    }
++
+     // m == 1, with n on both sides of MMVF_MAX_BATCH_SIZE (8): mmvf below, operand swap above
      for (int64_t n : {1, 7, 8, 9, 16, 127, 128, 511, 512}) {
          test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 1, n, 2048, {1, 1}, {1, 1}));
      }
@@ -3835,6 +3902,10 @@ index 7e6c63a..ff41198 100644
 +        }
 +        test_cases.emplace_back(new test_layer_mix(130, 3, Q, 7));
 +        test_cases.emplace_back(new test_layer_mix(2304, 32, Q, 3)); // too many states, not fused
++        for (int64_t T : {1, 2, 5, 16, 512}) {
++            test_cases.emplace_back(new test_layer_mix(2304, 1, Q, T, true));
++            test_cases.emplace_back(new test_layer_mix(2304, 7, Q, T, true));
++        }
 +    }
 +
 +    for (bool strided : {false, true}) {
@@ -3857,7 +3928,7 @@ index 7e6c63a..ff41198 100644
      test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F16, GGML_TYPE_F32, 1, 512, 2048, {1, 1}, {1, 1}));
      test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F16, GGML_TYPE_F16, 1, 512, 2048, {1, 1}, {1, 1}));
      test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F16, GGML_TYPE_F32, 1, 509, 2051, {1, 1}, {1, 1}));
-@@ -14809,6 +15007,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+@@ -14809,6 +15024,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
      test_cases.emplace_back(new test_soft_max(GGML_TYPE_F32, {200000, 1, 1, 1}, false,  false, GGML_TYPE_F32, {1, 1}, 1.0f, 0.0f));
      test_cases.emplace_back(new test_soft_max(GGML_TYPE_F32, {200000, 4, 1, 1}, false,  false, GGML_TYPE_F32, {1, 1}, 1.0f, 0.0f));
      test_cases.emplace_back(new test_soft_max(GGML_TYPE_F32, {4,      1, 1, 1}, false,  false, GGML_TYPE_F32, {1, 1}, 1.0f, 0.0f));
@@ -3870,7 +3941,7 @@ index 7e6c63a..ff41198 100644
      test_cases.emplace_back(new test_soft_max(GGML_TYPE_F32, {4,   1023, 1, 1}, false,  false, GGML_TYPE_F32, {1, 1}, 1.0f, 0.0f));
      test_cases.emplace_back(new test_soft_max(GGML_TYPE_F32, {643251, 3, 1, 1}, false,  false, GGML_TYPE_F32, {1, 1}, 1.0f, 0.0f));
      test_cases.emplace_back(new test_soft_max(GGML_TYPE_F32, {16, 65537, 1, 1}));
-@@ -15412,6 +15616,30 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+@@ -15412,6 +15633,30 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
      }
  
      // asymmetric head_dim (hsk != hsv) with one or both sides not 64-aligned
@@ -3901,7 +3972,7 @@ index 7e6c63a..ff41198 100644
      test_cases.emplace_back(new test_flash_attn_ext(72, 64, 4, {1, 1}, 256, 2, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
      test_cases.emplace_back(new test_flash_attn_ext(64, 72, 4, {1, 1}, 256, 2, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
      test_cases.emplace_back(new test_flash_attn_ext(65, 67, 4, {1, 1}, 113, 75, true, true, 8.0f, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false, 0, 3));
-@@ -15969,6 +16197,20 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+@@ -15969,6 +16214,20 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
      test_cases.emplace_back(new test_moe_reduce(63,   12, 33, true,  true, true));
      test_cases.emplace_back(new test_moe_reduce(2048, 15, 40, false, true));
      test_cases.emplace_back(new test_moe_reduce(2048, 16, 32, false, true));
