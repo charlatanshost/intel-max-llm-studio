@@ -59,6 +59,7 @@ shows no reason for leaving it disconnected: it came over with a port of the CUD
 ## Related: a path that was switched off
 
 Not a CUDA shortcut, but the same kind of gap: the SYCL backend's matrix-unit (XMX) multiply for compressed weights was not
-allowed on Max cards. The patch allows it, which about doubled prompt reading on Qwen3-8B. Mixture-of-experts prompts do not gain yet,
-because each expert is multiplied on its own. Handling all experts in one launch is the next thing to look at there. See
+allowed on Max cards. The patch allows it, which about doubled prompt reading on Qwen3-8B. Mixture-of-experts
+models gain from a separate setting, `GGML_SYCL_DYNAMIC_PRECISION=BF16`, which multiplies all experts in one launch
+(Inkling's long prompts: 322 to about 393-415 tok/s). See
 [the guide](intel-max-1100-llm-guide.md).

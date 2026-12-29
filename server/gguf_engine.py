@@ -180,6 +180,9 @@ class Engine:
         env = dict(os.environ)
         env["ZES_ENABLE_SYSMAN"] = "1"          # lets it read free GPU memory
         env["ONEAPI_DEVICE_SELECTOR"] = "level_zero:gpu"
+        # Multiplies all experts of a pass in one launch on the matrix units, in bf16.
+        # llama.cpp's default here (F32) runs them one at a time.
+        env.setdefault("GGML_SYCL_DYNAMIC_PRECISION", "BF16")
         cmd = ["bash", "-c", f'source {SETVARS} >/dev/null 2>&1; exec "$0" "$@"',
                str(SYCL_BIN), *args]
         with open(log_path, "w") as log:

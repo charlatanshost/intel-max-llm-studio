@@ -18,7 +18,7 @@ and what went wrong on the way.
 - llama.cpp has a fast path for the card's matrix units (XMX), but it was only allowed on Battlemage and Lunar Lake. Allowing
   it on the Max made Qwen3-8B read long prompts about twice as fast, and 16 chats at once 3-4 times as fast.
 - Letting a small draft model guess a few tokens, and the full model check them in one pass, took Qwen3-8B from 59 to 92 tok/s
-  (Q8_0) and from 74 to 125 (Q4_K_M) in short chats. It does not help Inkling yet.
+  (Q8_0) and from 74 to 125 (Q4_K_M) in short chats. It is not switched on for Inkling yet.
 - oneDNN gives slightly different results from run to run unless its deterministic mode is on. llama.cpp does not turn
   it on. With it on, all three models tested repeat exactly, with prompt reading at most about 5% slower.
 - The llama.cpp version used here gives wrong SYCL softmax results for rows of 481-496 and 961-1008 values. The patch fixes
@@ -163,7 +163,7 @@ keep the old path, because XMX made Inkling read prompts a third slower.
 | Qwen3-8B Q8_0 | 1,226 tok/s | 2,630 tok/s |
 | Qwen3-8B Q4_K_M | 1,226 tok/s | 2,237 tok/s |
 | Ouro 2.6B Q8_0 | 757 tok/s | 1,185 tok/s |
-| Inkling 2 Mini Q8_0 | 323 tok/s | 321 tok/s |
+| Inkling 2 Mini Q8_0 (before the grouped expert setting below) | 323 tok/s | 321 tok/s |
 
 These are the second and third long prompts after loading, through the server's own engine code. The first one is slower (about
 1,160 tok/s on Qwen3-8B Q8_0), most likely because the GPU code compiles on first use. The XMX kernel rounds its inputs to 8 bits,
@@ -196,7 +196,35 @@ drafting, but not always, most likely because passes of several tokens round the
 - **Memory:** the draft model takes about 2.7 GB of the card.
 - **Inkling 2 Mini:** its DFlash2 model guessed well (54% accepted on math), but the average fell from 36.7 to 33.2 tok/s. A
   pass over several tokens costs Inkling about four times a single token, since most of the combined steps above are for single
-  tokens and each expert is multiplied on its own. It is left off.
+  tokens and each expert was multiplied on its own. The grouped expert setting below changes this: with 7 guesses the
+  average rose to 47.1 tok/s, against 36.7 without drafting. Code, math and editing gained (47-63 tok/s), but a plain chat
+  question fell from 37 to 31, and long chats are not tested. It is still left off.
+
+### Multiplying all experts in one launch
+
+VTune showed that about two thirds of Inkling's card time in 5-token passes went to multiplying experts one at a time:
+about 2,270 launches per pass. llama.cpp's SYCL backend can already sort the tokens by expert on the card and multiply
+them all in one launch on the matrix units, but its default build setting (32-bit) turns that off. This needs no rebuild:
+
+```
+GGML_SYCL_DYNAMIC_PRECISION=BF16
+```
+
+Studio sets this for you. Set the variable yourself to override it.
+
+| Inkling 2 Mini, Q8_0 | F32 (default) | BF16 |
+|---|---|---|
+| Pass of 1 token | 27.3 ms | 27.2 ms |
+| Pass of 2 tokens | 57.6 ms | 43.3 ms |
+| Pass of 5 tokens | 85.9 ms | 61.0 ms |
+| Pass of 8 tokens | 112.8 ms | 75.8 ms |
+| Reading a 1,470-token prompt | 322 tok/s | 393-415 tok/s |
+| Perplexity, 512-token passes | 3.4847 | 3.4853 |
+
+All 6,312 matrix-multiply cases pass with it. Perplexity over 8-token passes was 3.4873 with BF16; the F32 run was cut
+short, so there is no figure to compare it with. Qwen3-8B and Ouro gave identical quality scores and the same speed either
+way, so it does not remove the 8-bit rounding described above. F16 was not tried: the llama.cpp documentation warns that
+large activations can overflow.
 
 The app loads `gguf/draft/<model name>.<type>.gguf` with every model file whose name starts with `<model name>`, where the type is
 llama-server's `--spec-type` without `draft-`. [fetch_drafter.py](../server/fetch_drafter.py) downloads and converts the one for
