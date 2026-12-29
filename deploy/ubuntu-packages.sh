@@ -1,11 +1,14 @@
 #!/usr/bin/env bash
 # Installs what setup.sh needs on Ubuntu 24.04: build tools, Intel's GPU libraries and the oneAPI parts for the engine.
 # It adds Intel's source for GPU libraries. It does not install the kernel driver for the card, see the README.
+# The Intel versions are fixed in intel-packages.txt. If the folder intel-packages/ exists next to setup.sh, with the .deb files from
+# that list in gpu/ and oneapi/, they are installed from there instead of from Intel's servers.
 # Run it as your normal user; it uses sudo. Anything already installed is left as it is.
 set -euo pipefail
 
-# The versions this project was built and tested with. Newer ones are untested.
-ONEAPI=(intel-oneapi-compiler-dpcpp-cpp-2026.1 intel-oneapi-mkl-devel-2026.1 intel-oneapi-dnnl-devel-2026.0)
+ROOT=$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)
+PINS=$ROOT/deploy/intel-packages.txt
+SAVED=$ROOT/intel-packages
 GPU_SUITE=noble/lts/2523
 
 # shellcheck disable=SC1091
@@ -22,15 +25,40 @@ add_source() { # key address, key file, source line, list file
 }
 
 sudo apt-get update
-sudo apt-get install -y git cmake g++ make curl gpg ca-certificates pkg-config python3-venv
+sudo apt-get install -y --no-upgrade git cmake g++ make curl gpg ca-certificates pkg-config python3-venv
 
-if ! has_source repositories.intel.com/gpu/ubuntu; then
-    add_source https://repositories.intel.com/gpu/intel-graphics.key /usr/share/keyrings/intel-graphics.gpg \
-        "deb [arch=amd64 signed-by=/usr/share/keyrings/intel-graphics.gpg] https://repositories.intel.com/gpu/ubuntu $GPU_SUITE unified" \
-        /etc/apt/sources.list.d/intel-gpu.list
+saved() { # group: checks the saved files of a group and lists the ones to install, without the kernel driver and its tools
+    local group pkg version sum files=()
+    while read -r group pkg version sum; do
+        [[ $group == "$1" && $pkg != intel-i915-dkms && $pkg != intel-fw-gpu && $pkg != xpu-smi ]] || continue
+        files=("$SAVED/$group/${pkg}_${version}_"*.deb)
+        if ! echo "$sum  ${files[0]}" | sha256sum --check --status 2>/dev/null; then
+            echo "Missing or damaged: $SAVED/$group/${pkg}_${version}" >&2
+            return 1
+        fi
+        echo "${files[0]}"
+    done < "$PINS"
+}
+
+# Keeps apt on the tested versions of the card's driver and libraries, now and in later upgrades. It never downgrades anything.
+awk '$1 == "gpu" { printf "Package: %s\nPin: version %s\nPin-Priority: 900\n\n", $2, $3 }' "$PINS" |
+    sudo tee /etc/apt/preferences.d/intel-max-gpu >/dev/null
+
+if [[ $(dpkg-query -W -f='${db:Status-Abbrev}\n' libze-intel-gpu1 libze-dev intel-opencl-icd 2>/dev/null | grep -c '^ii') == 3 ]]; then
+    echo "Intel's GPU libraries are already installed; leaving them as they are."
+elif [[ -d $SAVED/gpu ]]; then
+    list=$(saved gpu)
+    mapfile -t files <<< "$list"
+    sudo apt-get install -y --no-install-recommends "${files[@]}"
+else
+    if ! has_source repositories.intel.com/gpu/ubuntu; then
+        add_source https://repositories.intel.com/gpu/intel-graphics.key /usr/share/keyrings/intel-graphics.gpg \
+            "deb [arch=amd64 signed-by=/usr/share/keyrings/intel-graphics.gpg] https://repositories.intel.com/gpu/ubuntu $GPU_SUITE unified" \
+            /etc/apt/sources.list.d/intel-gpu.list
+    fi
+    sudo apt-get update
+    sudo apt-get install -y --no-upgrade libze1 libze-dev libze-intel-gpu1 intel-opencl-icd
 fi
-sudo apt-get update
-sudo apt-get install -y --no-upgrade libze1 libze-dev libze-intel-gpu1 intel-opencl-icd
 
 oneapi() {
     # Intel's oneAPI source is only used here and is not added to the system: the versions are fixed, and a mistake in its package
@@ -61,10 +89,16 @@ open(path, "w", encoding="utf-8").write("\n\n".join(entries) + "\n")
         [[ -s $list ]] || { echo "Intel's package list could not be downloaded or verified." >&2; exit 1; }
         sudo python3 -I -c "$repair" "$list"
     done
-    "${apt[@]}" install -y --no-install-recommends "${ONEAPI[@]}"
+    local pins
+    mapfile -t pins < <(awk '$1 == "oneapi" { print $2 "=" $3 }' "$PINS")
+    "${apt[@]}" install -y --no-install-recommends "${pins[@]}"
 }
 if [[ -f /opt/intel/oneapi/setvars.sh ]]; then
     echo "oneAPI is already installed; leaving it as it is."
+elif [[ -d $SAVED/oneapi ]]; then
+    list=$(saved oneapi)
+    mapfile -t files <<< "$list"
+    sudo apt-get install -y --no-install-recommends "${files[@]}"
 else
     oneapi
 fi
