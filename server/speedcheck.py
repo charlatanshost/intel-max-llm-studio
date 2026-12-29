@@ -26,6 +26,7 @@ ROUNDING_TIMES = 2          # otherwise up to this many times the model's own ro
 # What each switch does, for people, and the setting that turns it off.
 SWITCHES = [
     ("Combined steps", {"GGML_SYCL_ENABLE_FUSION": 0}),
+    ("Faster expert multiplies", {"GGML_SYCL_MOE_ESIMD": 0}),
     ("Faster attention for replies", {"GGML_SYCL_FA_ONE": 0}),
     ("Attention with position bias", {"GGML_SYCL_FA_BIAS": 0}),
     ("Faster attention products", {"GGML_SYCL_ATTN_KQ": 0}),

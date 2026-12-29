@@ -16,7 +16,7 @@ files where the shortcut is certain to apply.
 |---|---|---|---|---|
 | 1 | Expert output sum | Multiply by weights, then add all experts | 78 (all MoE) | **Done in this project's patch.** About 2% faster replies on Inkling. |
 | 2 | Expert selection with a routing bias | Gate, bias, sort, pick, normalize, scale | 47 | **Done in this project's patch.** About 5% faster replies on Inkling. DeepSeek, GLM, Kimi, MiniMax and Inkling files use a bias. |
-| 3 | Expert gate + up + activation | Two expert multiplies and the GLU | up to 78 (MoE) | The Intel backend has this for dense layers only. Models that store gate and up as one tensor gain less. Largest porting job here. |
+| 3 | Expert gate + up + activation | Two expert multiplies and the GLU | up to 78 (MoE) | **Done in this project's patch** for Q3_K to Q6_K, one token, SwiGLU and GEGLU. About 4% faster replies on Qwen4. Models that store gate and up as one tensor, like Inkling, do not use it. |
 | 4 | Rotary position + cache write | RoPE, view, write to the KV cache | 157 | **Done in this project's patch.** No measurable gain on Qwen3-8B or Ouro. The backend had the kernel, but nothing called it. |
 | 5 | Norm + scale + rotary position | RMS norm, multiply, RoPE | part of 157 | Only for models that normalize queries and keys, such as Qwen3. |
 | 6 | Matrix multiply + bias | Multiply, add | 60 | Also gate/up/GLU with biases. |

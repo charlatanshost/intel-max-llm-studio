@@ -50,7 +50,7 @@ Single user, one reply at a time, temperature 0.
 | Qwen3-8B | Q8_0 | 58 tok/s (56 before) |
 | Inkling 2 Mini | Q8_0 | 36.5 tok/s without drafting (22 before the patch) |
 | Ouro 2.6B Thinking | Q8_0 | 27.6 tok/s (24.5 before) |
-| Qwen4-35B-A3B | Q4_K_M | 54 tok/s (52 before the three changes below) |
+| Qwen4-35B-A3B | Q4_K_M | 57 tok/s (52 before the changes to its mixing and expert steps below) |
 
 Ouro needed new architecture support in llama.cpp, which is part of the patch. It runs its 48 layers four times per
 token, so it is slow for its size on any hardware.
@@ -303,6 +303,41 @@ All 6,312 matrix-multiply cases pass with it. Perplexity over 8-token passes was
 short, so there is no figure to compare it with. Qwen3-8B and Ouro gave identical quality scores and the same speed either
 way, so it does not remove the 8-bit rounding described above. F16 was not tried: the llama.cpp documentation warns that
 large activations can overflow.
+
+### 64-bit division is very slow
+
+The Max has no hardware for 64-bit integer division, so it is emulated. In a SYCL kernel it is easy to write by accident, because
+`get_group()` and `get_global_id()` return a 64-bit `size_t`:
+
+```cpp
+const int e = it.get_group(0) / groups;   // emulated, even though groups and e are int
+const int n = it.get_group(0);            // 32-bit from here on
+const int e = n / groups;
+```
+
+In a kernel that reads the expert weights of one token, this change alone took a job from 43 to 23 us (Q4_K, two threads per row).
+The first version of that kernel had the 64-bit form and made Qwen4 slower, 51.8 instead of 54.0 tok/s, although a prototype with a
+32-bit number was twice as fast as the old code. The same division was fixed in the attention, loop controller, stream mixing, type
+conversion and `CONCAT` kernels. That made no measurable difference to Qwen3, Ouro or Inkling. Dividing by a constant power of two is fine.
+
+### Experts of one token
+
+For each token Qwen4 picks 8 of 256 experts per layer. Each needs two input multiplies (gate and up), an activation and an output
+multiply. The patch adds two ESIMD kernels for this (`GGML_SYCL_MOE_ESIMD`):
+
+- Gate, up and activation in one job, for SwiGLU and GEGLU.
+- A single expert multiply, used for the output and where the first one does not apply.
+
+Both read the f32 input directly, so the input is no longer converted to 8 bits first. The table is a separate test with weights
+spread over 3 GB, 8 experts, 2,048 x 512:
+
+| Gate, up and activation | Before (4 jobs) | Now (1 job) |
+|---|---|---|
+| Q4_K | 45 us | 23 us |
+| Q5_K | 51 us | 25 us |
+
+Qwen4 replies went from 54.7 to 57.0 tok/s and gave the same words on three test prompts. Prompts take another path and did not
+change. The kernels cover Q3_K to Q6_K. Qwen4's 8 IQ4_XS layers and Inkling's Q8_0 experts still use the older path.
 
 ### Qwen4: fewer steps were not enough
 

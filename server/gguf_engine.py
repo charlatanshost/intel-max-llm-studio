@@ -34,8 +34,8 @@ GGUF_DIR = Path(os.environ.get("GGUF_DIR", ROOT / "gguf"))
 # build-check: all of the above, and speed switches that can change while a model is loaded
 # Fallbacks, newest first: build-wide, build-bias, build-prompt (no position bias in flash attention), build-conv (results vary slightly per run), build-mix (no convolutions), build-dev (no layer
 # mixing), build-next (small-multiply kernel only), build-sycl (none of them)
-# build-hc: Qwen4's stream mixing in three jobs, and faster joins of short rows and f32 dot products
-SYCL_BIN = ROOT / "llama.cpp/build-hc/bin/llama-server"
+# build-experts: gate, up and activation of the chosen experts in one job, and no 64-bit divisions in hot kernels
+SYCL_BIN = ROOT / "llama.cpp/build-experts/bin/llama-server"
 SETVARS = "/opt/intel/oneapi/setvars.sh"
 LABEL = "Max 1100"
 # Ouro caches every loop separately, about 1.6 MB per token of context, so its
