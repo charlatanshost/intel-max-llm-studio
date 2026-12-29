@@ -42,6 +42,9 @@ CONTEXT_CAP = {"ouro": 16384}
 # <type> is llama-server's --spec-type without "draft-". The draft model guesses a block of
 # tokens and the full model checks them in one pass, so the full model still decides every token.
 DRAFT_TOKENS = 4
+# Per draft model: most guesses per pass, and the confidence below which it stops guessing.
+# Inkling's passes over several tokens cost more, so it only drafts when the guesses look good.
+DRAFT_SETTINGS = {"inkling-2-mini": (7, 0.7)}
 
 
 def drafter(model: Path) -> tuple[Path, str] | None:
@@ -173,8 +176,10 @@ class Engine:
                 "--fit-target", "4096"]
         self.draft = drafter(path)
         if self.draft:
+            tokens, confidence = DRAFT_SETTINGS.get(
+                self.draft[0].name.rsplit(".", 2)[0].lower(), (DRAFT_TOKENS, 0.0))
             args += ["--spec-type", self.draft[1], "-md", str(self.draft[0]), "-ngld", "999",
-                     "--spec-draft-n-max", str(DRAFT_TOKENS)]
+                     "--spec-draft-n-max", str(tokens), "--spec-draft-p-min", str(confidence)]
         if self.arch in CONTEXT_CAP:
             args += ["-c", str(CONTEXT_CAP[self.arch])]
         env = dict(os.environ)

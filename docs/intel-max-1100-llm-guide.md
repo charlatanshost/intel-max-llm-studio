@@ -18,7 +18,8 @@ and what went wrong on the way.
 - llama.cpp has a fast path for the card's matrix units (XMX), but it was only allowed on Battlemage and Lunar Lake. Allowing
   it on the Max made Qwen3-8B read long prompts about twice as fast, and 16 chats at once 3-4 times as fast.
 - Letting a small draft model guess a few tokens, and the full model check them in one pass, took Qwen3-8B from 59 to 92 tok/s
-  (Q8_0) and from 74 to 125 (Q4_K_M) in short chats. It is not switched on for Inkling yet.
+  (Q8_0) and from 74 to 125 (Q4_K_M) in short chats. Inkling
+  gains less, from 35 to 43 tok/s on average over eight questions, and needs a confidence limit so that wrong guesses do not cost time.
 - oneDNN gives slightly different results from run to run unless its deterministic mode is on. llama.cpp does not turn
   it on. With it on, all three models tested repeat exactly, with prompt reading at most about 5% slower.
 - The llama.cpp version used here gives wrong SYCL softmax results for rows of 481-496 and 961-1008 values. The patch fixes
@@ -47,7 +48,7 @@ Single user, one reply at a time, temperature 0.
 |---|---|---|
 | Qwen3-8B | Q4_K_M | 74 tok/s (71 before the attention change) |
 | Qwen3-8B | Q8_0 | 58 tok/s (56 before) |
-| Inkling 2 Mini | Q8_0 | 36.5 tok/s (22 before the patch) |
+| Inkling 2 Mini | Q8_0 | 36.5 tok/s without drafting (22 before the patch) |
 | Ouro 2.6B Thinking | Q8_0 | 27.6 tok/s (24.5 before) |
 
 Ouro needed new architecture support in llama.cpp, which is part of the patch. It runs its 48 layers four times per
@@ -194,11 +195,7 @@ drafting, but not always, most likely because passes of several tokens round the
   even at 5,000 tokens. On hardware where long chats lose speed, setting `LLAMA_SPEC_CHAT_MAX` makes the patched server stop
   drafting at that many tokens, even in the middle of a reply.
 - **Memory:** the draft model takes about 2.7 GB of the card.
-- **Inkling 2 Mini:** its DFlash2 model guessed well (54% accepted on math), but the average fell from 36.7 to 33.2 tok/s. A
-  pass over several tokens costs Inkling about four times a single token, since most of the combined steps above are for single
-  tokens and each expert was multiplied on its own. The grouped expert setting below changes this: with 7 guesses the
-  average rose to 47.1 tok/s, against 36.7 without drafting. Code, math and editing gained (47-63 tok/s), but a plain chat
-  question fell from 37 to 31, and long chats are not tested. It is still left off.
+- **Inkling 2 Mini:** drafting only pays off with the grouped expert setting and a confidence limit, both described below.
 
 ### Multiplying all experts in one launch
 
@@ -226,9 +223,32 @@ short, so there is no figure to compare it with. Qwen3-8B and Ouro gave identica
 way, so it does not remove the 8-bit rounding described above. F16 was not tried: the llama.cpp documentation warns that
 large activations can overflow.
 
+### Drafting on Inkling
+
+Before the grouped expert setting, Inkling's DFlash2 model lowered the average from 36.7 to 33.2 tok/s, because a pass over
+several tokens cost about four times a single token. With the setting on, drafting wins on average, but wrong guesses still
+cost time. `--spec-draft-p-min` makes the drafter stop guessing once its confidence drops below a limit.
+
+| Inkling 2 Mini Q8_0, tok/s | No drafting | 7 guesses, no limit | Limit 0.3 | Limit 0.5 | Limit 0.7 |
+|---|---|---|---|---|---|
+| Explain tides | 36.5 | 31.5 | 32.4 | 35.2 | 36.6 |
+| Short story | 36.5 | 41.3 | 41.4 | 46.5 | 43.6 |
+| Advice on adopting a dog | 36.7 | 38.3 | 39.0 | 42.4 | 41.5 |
+| Code | 36.5 | 47.1 | 52.5 | 53.3 | 49.7 |
+| Math | 36.5 | 62.9 | 63.1 | 65.1 | 64.2 |
+| Fixing text | 36.5 | 52.7 | 52.7 | 57.2 | 50.7 |
+| Question on a 4,850-token text | 31.8 | 30.9 | 31.5 | 38.0 | 37.3 |
+| Question on a 9,700-token text | 30.8 | 28.4 | 29.5 | 32.2 | 36.1 |
+
+The app uses 7 guesses with a limit of 0.7, the only one tried that was not slower than no drafting on any question. A limit of
+0.5 was about 1% faster overall. These are single 200-token replies at temperature 0, so differences of a few percent may be
+noise. Longer chats and higher temperatures are not tested. `DRAFT_SETTINGS` in
+[gguf_engine.py](../server/gguf_engine.py) holds the numbers.
+
 The app loads `gguf/draft/<model name>.<type>.gguf` with every model file whose name starts with `<model name>`, where the type is
 llama-server's `--spec-type` without `draft-`. [fetch_drafter.py](../server/fetch_drafter.py) downloads and converts the one for
-Qwen3-8B.
+Qwen3-8B. The one for Inkling 2 Mini was converted by hand with llama.cpp's `convert_hf_to_gguf.py`; the setup script does not
+fetch it yet.
 
 | Tokens in the chat | Q8_0, no drafting | Q8_0, 4 guesses | Q4_K_M, no drafting | Q4_K_M, 4 guesses |
 |---|---|---|---|---|
