@@ -26,7 +26,7 @@ files where the shortcut is certain to apply.
 | 10 | State-space scan + cache write | Scan, copy | 8 | Mamba-style models. |
 | 11 | Limit on vector length (L2 clip) | L2 norm, scale, and the multiplies around them | 7 | Inkling's attention uses it. |
 | 12 | SiTU activation | Scales, tanh, sigmoid, multiplies | 4 | **Done in this project's patch.** About 3-4% faster replies on Inkling. Kimi's experts use it too, not tested. |
-| 13 | DeepSeek V4 hyper-connections | Sigmoid, scales, custom step | up to 9 | The Intel backend runs the custom step but does not combine it. |
+| 13 | DeepSeek V4 hyper-connections | Sigmoid, scales, custom step | up to 9 | The Intel backend runs the custom step but does not combine it. Qwen4's version is **done in this project's patch**, about 2% faster replies. DeepSeek V4's is not. |
 | 14 | Snake activation | Multiply, sine, square, multiply, add | audio models | |
 | 15 | Flash attention with an indexed position bias | Bias lookup, mask, sink, softmax and both multiplies | Inkling | **Done in this project's patch**, for f16 caches. Not a fusion: CUDA's flash attention accepts the bias, Intel's refused it. Long prompts about 40-50% faster. |
 

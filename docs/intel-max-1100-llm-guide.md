@@ -50,6 +50,7 @@ Single user, one reply at a time, temperature 0.
 | Qwen3-8B | Q8_0 | 58 tok/s (56 before) |
 | Inkling 2 Mini | Q8_0 | 36.5 tok/s without drafting (22 before the patch) |
 | Ouro 2.6B Thinking | Q8_0 | 27.6 tok/s (24.5 before) |
+| Qwen4-35B-A3B | Q4_K_M | 54 tok/s (52 before the three changes below) |
 
 Ouro needed new architecture support in llama.cpp, which is part of the patch. It runs its 48 layers four times per
 token, so it is slow for its size on any hardware.
@@ -302,6 +303,31 @@ All 6,312 matrix-multiply cases pass with it. Perplexity over 8-token passes was
 short, so there is no figure to compare it with. Qwen3-8B and Ouro gave identical quality scores and the same speed either
 way, so it does not remove the 8-bit rounding described above. F16 was not tried: the llama.cpp documentation warns that
 large activations can overflow.
+
+### Qwen4: fewer steps were not enough
+
+Qwen4-35B-A3B keeps four parallel streams (hyper-connections) and mixes them before and after every attention and expert block. That
+took 9 small kernels, 80 times per token. Three changes took replies from 51.8 to 54.1 tok/s, faster in all 10 paired runs. Long
+prompts did not change.
+
+- **Stream mixing in 3 kernels** (`GGML_SYCL_FUSE_HC`). This cut a token from 2,020 to 1,492 steps, but gave only about 2%. The
+  CPU handed over its work 3 ms sooner, but the card finished at nearly the same time. VTune showed why: the 8-bit multiplies being
+  replaced were already fast (7.8 us each), so the combined kernels only matched them. It runs for one token, Q8_0 mixing weights
+  and Max cards. Other cases use the separate steps.
+- **Joining short rows.** When an input is not stored contiguously, `CONCAT` started one work-group per row. Qwen4 joins 8,192 rows of 4
+  values for each convolution, 15 us each time. The work-groups are now filled across rows.
+- **Expert scores.** Small f32 products with long rows now use block reads. A 256 x 2,048 product took 6.2 us instead of 13.0 in a
+  separate test.
+
+In that test, large registers (`grf_size<256>`) halved the time of the kernel that reads the mixing weights from memory (about 21 to
+10 us), most likely because half as many threads compete for memory. They slowed the f32 products down, so test each kernel both ways.
+
+Qwen3-8B Q4_K_M and Ouro gave identical answers at the same speed on this build, and Inkling's plain passes took the same time (24.9 against
+25.0 ms).
+
+The lesson is to profile the card before combining steps. A token spends about 17 of its 18-19 ms computing on the card, so here
+the kernels themselves have to get faster. The largest left are the 8-bit multiplies (4.1 ms), the expert multiplies (2.6 ms) and
+expert selection (0.6 ms).
 
 ### Drafting on Inkling
 
