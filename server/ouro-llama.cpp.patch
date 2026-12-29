@@ -67,7 +67,7 @@ index 0000000..7e3b2c5
 +            return
 +        yield from super().modify_tensors(data_torch, name, bid)
 diff --git a/ggml/src/ggml-sycl/common.hpp b/ggml/src/ggml-sycl/common.hpp
-index 236f538..bb3151f 100644
+index 236f538..505cea8 100644
 --- a/ggml/src/ggml-sycl/common.hpp
 +++ b/ggml/src/ggml-sycl/common.hpp
 @@ -71,6 +71,7 @@ void ggml_sycl_host_free(void* ptr);
@@ -78,17 +78,18 @@ index 236f538..bb3151f 100644
  extern int g_ggml_sycl_fuse_conv_window;
  extern int g_ggml_sycl_enable_esimd;
  extern int g_ggml_sycl_mmid_esimd;
-@@ -153,6 +154,9 @@ static inline bool ggml_sycl_src1_f16_ok(const ggml_tensor * dst) {
+@@ -153,6 +154,10 @@ static inline bool ggml_sycl_src1_f16_ok(const ggml_tensor * dst) {
  extern int g_ggml_sycl_enable_flash_attention;
  extern int g_ggml_sycl_dev2dev_memcpy;
  extern int g_ggml_sycl_fa_onednn;
 +extern int g_ggml_sycl_fa_one;
++extern int g_ggml_sycl_fa_bias;
 +extern int g_ggml_sycl_fa_one_tokens;
 +extern int g_ggml_sycl_fa_one_chunk;
  extern int g_ggml_sycl_fa_onednn_max_kv;
  extern int g_ggml_sycl_enable_mkl_fa;
  extern int g_ggml_sycl_fa_dpas;
-@@ -273,14 +277,18 @@ static inline bool ggml_sycl_xmx_supports_type(ggml_type type) {
+@@ -273,14 +278,18 @@ static inline bool ggml_sycl_xmx_supports_type(ggml_type type) {
      }
  }
  
@@ -111,7 +112,7 @@ index 236f538..bb3151f 100644
      return type == GGML_TYPE_Q2_K || type == GGML_TYPE_Q3_K || type == GGML_TYPE_Q4_K ? 1 : 2;
  }
  
-@@ -379,6 +387,27 @@ static inline bool ggml_sycl_xmx_enabled(int device) {
+@@ -379,6 +388,27 @@ static inline bool ggml_sycl_xmx_enabled(int device) {
      return g_ggml_sycl_enable_xmx_esimd && ggml_sycl_xmx_supports_arch(ggml_sycl_info().devices[device].hw_info.arch);
  }
  
@@ -139,12 +140,256 @@ index 236f538..bb3151f 100644
  static constexpr size_t SYCL_BUFFER_ALIGNMENT = 128;
  
  struct ggml_sycl_pool {
+diff --git a/ggml/src/ggml-sycl/fattn-bias.cpp b/ggml/src/ggml-sycl/fattn-bias.cpp
+new file mode 100644
+index 0000000..342bac3
+--- /dev/null
++++ b/ggml/src/ggml-sycl/fattn-bias.cpp
+@@ -0,0 +1,221 @@
++// Flash attention with an indexed bias for any number of query tokens.
++//
++// The two matrix products run as oneMKL gemm calls on the matrix units, one per cache head. One kernel between them adds the
++// bias, the mask and the sink and does the softmax of all query heads together.
++
++#include "fattn-bias.hpp"
++
++#include <oneapi/mkl.hpp>
++
++#include <algorithm>
++#include <cfloat>
++
++int g_ggml_sycl_fa_bias = 1;
++
++static constexpr int     FA_BIAS_SG        = 32;
++static constexpr int64_t FA_BIAS_MAX_CELLS = 32 * 1024 * 1024; // scores in memory at the same time
++static constexpr int64_t FA_BIAS_THREADS   = 3584;             // sub-groups in flight on a Max 1100
++
++bool ggml_sycl_flash_attn_ext_bias_supported(int device, const ggml_tensor * dst) {
++    const ggml_tensor * Q     = dst->src[0];
++    const ggml_tensor * K     = dst->src[1];
++    const ggml_tensor * V     = dst->src[2];
++    const ggml_tensor * mask  = dst->src[3];
++    const ggml_tensor * sinks = dst->src[4];
++    const ggml_tensor * bias  = dst->src[6];
++    const ggml_tensor * idxs  = dst->src[7];
++
++    if (!g_ggml_sycl_fa_bias || !g_ggml_sycl_enable_flash_attention || !bias || !idxs || !mask || dst->src[5]) {
++        return false;
++    }
++    // GGML_SYCL_FA_BIAS=2 also uses it on GPUs where it has not been measured
++    const gpu_arch arch = ggml_sycl_info().devices[device].hw_info.arch;
++    if (g_ggml_sycl_fa_bias < 2 && arch != gpu_arch::intel_gpu_pvc && arch != gpu_arch::intel_gpu_pvc_vg) {
++        return false;
++    }
++
++    float max_bias, logit_softcap;
++    memcpy(&max_bias,      (const float *) dst->op_params + 1, sizeof(float));
++    memcpy(&logit_softcap, (const float *) dst->op_params + 2, sizeof(float));
++    if (max_bias != 0.0f || logit_softcap != 0.0f) {
++        return false;
++    }
++
++    const int64_t D = Q->ne[0];
++    if (D % 64 != 0 || D > 512 || K->ne[0] != D || V->ne[0] != D || V->ne[1] != K->ne[1] || V->ne[2] != K->ne[2] ||
++        Q->ne[2] % K->ne[2] != 0 || (K->ne[3] != 1 && K->ne[3] != Q->ne[3]) || V->ne[3] != K->ne[3]) {
++        return false;
++    }
++    if (Q->type != GGML_TYPE_F32 || Q->nb[0] != sizeof(float) || dst->type != GGML_TYPE_F32 || !ggml_is_contiguous(dst)) {
++        return false;
++    }
++    for (const ggml_tensor * t : { K, V }) {
++        if (t->type != GGML_TYPE_F16 || t->nb[0] != sizeof(sycl::half) || t->nb[1] % sizeof(sycl::half) != 0 ||
++            t->nb[1] < t->ne[0] * sizeof(sycl::half)) {
++            return false;
++        }
++    }
++    if (mask->type != GGML_TYPE_F16 || !ggml_is_contiguous(mask) || mask->ne[0] != K->ne[1] || mask->ne[1] < Q->ne[1] ||
++        mask->ne[2] != 1 || (mask->ne[3] != 1 && mask->ne[3] != Q->ne[3])) {
++        return false;
++    }
++    if (bias->type != GGML_TYPE_F32 || !ggml_is_contiguous(bias) || bias->ne[1] != Q->ne[2] || bias->ne[2] != Q->ne[1] * Q->ne[3] ||
++        idxs->type != GGML_TYPE_I32 || !ggml_is_contiguous(idxs) || idxs->ne[0] != K->ne[1] || idxs->ne[1] != Q->ne[1] * Q->ne[3]) {
++        return false;
++    }
++    return !sinks || (sinks->type == GGML_TYPE_F32 && ggml_is_contiguous(sinks) && sinks->ne[0] == Q->ne[2]);
++}
++
++struct fa_bias_args {
++    float *            score;  // [n_pad, n_q, n_head_q], replaced by the biased scores
++    sycl::half *       weight; // [n_pad, n_q, n_head_q]
++    float *            sum;    // [n_q, n_head_q]
++    const sycl::half * mask;
++    const int32_t *    idxs;
++    const float *      bias;
++    const float *      sinks;
++    int64_t            n_kv, n_pad, n_q, n_head_q, n_bins;
++};
++
++// weight = exp(score - maximum of the row), sum = sum of the row and its sink
++static void fa_bias_softmax(queue_ptr stream, const fa_bias_args a) {
++    const int64_t rows   = a.n_q * a.n_head_q;
++    const int64_t max_sg = std::min<int64_t>(16, (a.n_kv + FA_BIAS_SG - 1) / FA_BIAS_SG);
++    const int64_t local  = FA_BIAS_SG * std::clamp<int64_t>(FA_BIAS_THREADS / rows, 1, max_sg);
++    stream->parallel_for(
++        sycl::nd_range<1>(rows * local, local), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(FA_BIAS_SG)]] {
++            const int64_t      row    = it.get_group(0);
++            const int64_t      q      = row % a.n_q;
++            const int64_t      h      = row / a.n_q;
++            const int64_t      i0     = it.get_local_id(0);
++            float *            score  = a.score + row * a.n_pad;
++            sycl::half *       weight = a.weight + row * a.n_pad;
++            const sycl::half * mask   = a.mask + q * a.n_kv;
++            const int32_t *    idxs   = a.idxs + q * a.n_kv;
++            const float *      bias   = a.bias + (q * a.n_head_q + h) * a.n_bins;
++            const float        sink   = a.sinks ? a.sinks[h] : -FLT_MAX / 2.0f;
++
++            float max_s = sink;
++            for (int64_t i = i0; i < a.n_kv; i += local) {
++                const int32_t bin = idxs[i];
++                float         s   = score[i] + (float) mask[i];
++                if (bin >= 0 && bin < a.n_bins) {
++                    s += bias[bin];
++                }
++                score[i] = s;
++                max_s    = sycl::max(max_s, s);
++            }
++            max_s = sycl::reduce_over_group(it.get_group(), max_s, sycl::maximum<float>());
++
++            float sum = 0.0f;
++            for (int64_t i = i0; i < a.n_kv; i += local) {
++                // a row that sees no key must keep the sum at 0
++                const float w = score[i] > -FLT_MAX / 2.0f ? sycl::exp(sycl::max(score[i] - max_s, -100.0f)) : 0.0f;
++                weight[i] = sycl::half(w);
++                sum += w;
++            }
++            sum = sycl::reduce_over_group(it.get_group(), sum, sycl::plus<float>());
++            if (i0 == 0) {
++                a.sum[row] = sum + (a.sinks ? sycl::exp(sycl::max(sink - max_s, -100.0f)) : 0.0f);
++            }
++        });
++}
++
++void ggml_sycl_flash_attn_ext_bias(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
++    using oneapi::mkl::transpose;
++    using oneapi::mkl::blas::column_major::gemm;
++
++    const ggml_tensor * Q     = dst->src[0];
++    const ggml_tensor * K     = dst->src[1];
++    const ggml_tensor * V     = dst->src[2];
++    const ggml_tensor * mask  = dst->src[3];
++    const ggml_tensor * sinks = dst->src[4];
++    const ggml_tensor * bias  = dst->src[6];
++    const ggml_tensor * idxs  = dst->src[7];
++
++    scope_op_debug_print scope_dbg_print(__func__, dst, /*num_src=*/4);
++
++    float scale;
++    memcpy(&scale, (const float *) dst->op_params + 0, sizeof(float));
++
++    const int64_t D         = Q->ne[0];
++    const int64_t n_q       = Q->ne[1];
++    const int64_t n_head_q  = Q->ne[2];
++    const int64_t n_kv      = K->ne[1];
++    const int64_t n_head_kv = K->ne[2];
++    const int64_t ratio     = n_head_q / n_head_kv;
++    const int64_t n_pad     = GGML_PAD(n_kv, (int64_t) 32);
++    const int64_t n_bins    = bias->ne[0];
++    const int64_t tile      = std::clamp<int64_t>(FA_BIAS_MAX_CELLS / (n_pad * n_head_q), 1, n_q);
++
++    queue_ptr stream = ctx.stream();
++
++    ggml_sycl_pool_alloc<sycl::half> q_alloc(ctx.pool(), tile * n_head_q * D);
++    ggml_sycl_pool_alloc<float>      score_alloc(ctx.pool(), tile * n_head_q * n_pad);
++    ggml_sycl_pool_alloc<sycl::half> weight_alloc(ctx.pool(), tile * n_head_q * n_pad);
++    ggml_sycl_pool_alloc<float>      out_alloc(ctx.pool(), tile * n_head_q * D);
++    ggml_sycl_pool_alloc<float>      sum_alloc(ctx.pool(), tile * n_head_q);
++
++    sycl::half * q16    = q_alloc.get();
++    float *      score  = score_alloc.get();
++    sycl::half * weight = weight_alloc.get();
++    float *      out    = out_alloc.get();
++    float *      sum    = sum_alloc.get();
++
++    const int64_t q_row  = Q->nb[1];
++    const int64_t q_head = Q->nb[2];
++
++    for (int64_t s = 0; s < Q->ne[3]; ++s) {
++        const char * k_data = (const char *) K->data + (K->ne[3] == 1 ? 0 : s) * K->nb[3];
++        const char * v_data = (const char *) V->data + (V->ne[3] == 1 ? 0 : s) * V->nb[3];
++
++        for (int64_t q0 = 0; q0 < n_q; q0 += tile) {
++            const int64_t n    = std::min(tile, n_q - q0);
++            const int64_t cols = n * ratio; // query rows per cache head
++
++            const char * q_data = (const char *) Q->data + s * Q->nb[3] + q0 * q_row;
++            stream->parallel_for(sycl::range<3>(n_head_q, n, D), [=](sycl::item<3> it) {
++                const int64_t h = it.get_id(0);
++                const int64_t q = it.get_id(1);
++                const int64_t d = it.get_id(2);
++                q16[(h * n + q) * D + d] = sycl::half(((const float *) (q_data + h * q_head + q * q_row))[d] * scale);
++            });
++
++            for (int64_t h = 0; h < n_head_kv; ++h) {
++                gemm(*stream, transpose::trans, transpose::nontrans, n_kv, cols, D, 1.0f,
++                     (const sycl::half *) (k_data + h * K->nb[2]), K->nb[1] / sizeof(sycl::half),
++                     q16 + h * cols * D, D, 0.0f, score + h * cols * n_pad, n_pad);
++            }
++
++            fa_bias_args a;
++            a.score    = score;
++            a.weight   = weight;
++            a.sum      = sum;
++            a.mask     = (const sycl::half *) ((const char *) mask->data + (mask->ne[3] == 1 ? 0 : s) * mask->nb[3] + q0 * mask->nb[1]);
++            a.idxs     = (const int32_t *) idxs->data + (s * n_q + q0) * n_kv;
++            a.bias     = (const float *) bias->data + (s * n_q + q0) * n_head_q * n_bins;
++            a.sinks    = sinks ? (const float *) sinks->data : nullptr;
++            a.n_kv     = n_kv;
++            a.n_pad    = n_pad;
++            a.n_q      = n;
++            a.n_head_q = n_head_q;
++            a.n_bins   = n_bins;
++            fa_bias_softmax(stream, a);
++
++            for (int64_t h = 0; h < n_head_kv; ++h) {
++                gemm(*stream, transpose::nontrans, transpose::nontrans, D, cols, n_kv, 1.0f,
++                     (const sycl::half *) (v_data + h * V->nb[2]), V->nb[1] / sizeof(sycl::half),
++                     weight + h * cols * n_pad, n_pad, 0.0f, out + h * cols * D, D);
++            }
++
++            float * res = (float *) ((char *) dst->data + s * dst->nb[3]) + q0 * n_head_q * D;
++            stream->parallel_for(sycl::range<3>(n, n_head_q, D), [=](sycl::item<3> it) {
++                const int64_t q   = it.get_id(0);
++                const int64_t h   = it.get_id(1);
++                const int64_t d   = it.get_id(2);
++                const int64_t row = h * n + q;
++                res[(q * n_head_q + h) * D + d] = sum[row] > 0.0f ? out[row * D + d] / sum[row] : 0.0f;
++            });
++        }
++    }
++}
+diff --git a/ggml/src/ggml-sycl/fattn-bias.hpp b/ggml/src/ggml-sycl/fattn-bias.hpp
+new file mode 100644
+index 0000000..535bbed
+--- /dev/null
++++ b/ggml/src/ggml-sycl/fattn-bias.hpp
+@@ -0,0 +1,11 @@
++#ifndef GGML_SYCL_FATTN_BIAS_HPP
++#define GGML_SYCL_FATTN_BIAS_HPP
++
++#include "common.hpp"
++
++// Flash attention with an indexed bias (ggml_flash_attn_ext_set_bias) on an f16 cache.
++bool ggml_sycl_flash_attn_ext_bias_supported(int device, const ggml_tensor * dst);
++
++void ggml_sycl_flash_attn_ext_bias(ggml_backend_sycl_context & ctx, ggml_tensor * dst);
++
++#endif // GGML_SYCL_FATTN_BIAS_HPP
 diff --git a/ggml/src/ggml-sycl/fattn-one.cpp b/ggml/src/ggml-sycl/fattn-one.cpp
 new file mode 100644
-index 0000000..b9b37e9
+index 0000000..c073347
 --- /dev/null
 +++ b/ggml/src/ggml-sycl/fattn-one.cpp
-@@ -0,0 +1,348 @@
+@@ -0,0 +1,382 @@
 +// Flash attention of one or a few query tokens, for decode and speculative decoding on Xe-HPC (Data Center GPU Max).
 +//
 +// The TILE and VEC kernels run one work-group per query head for a single token, which leaves most of a large GPU idle and
@@ -203,10 +448,13 @@ index 0000000..b9b37e9
 +    size_t             q_head, q_token, mask_token, k_cell, k_head, v_cell, v_head;
 +    int64_t            cells, chunk, n_chunk, n_token;
 +    float              scale;
++    const float *      bias; // [n_bins, n_head_q, n_token], optional
++    const int32_t *    idxs; // [cells, n_token]
++    int64_t            n_bins;
 +};
 +
 +// R query heads per sub-group, head size D = B*16
-+template <int R, int B>
++template <int R, int B, bool BIAS>
 +static void fa_one_chunks(queue_ptr stream, const fa_one_args a, const int64_t n_head_kv, const int64_t groups_per_head) {
 +    constexpr int D      = B * FA_ONE_SG;
 +    constexpr int UNROLL = R * B <= 16 ? 4 : 2; // cells loaded together
@@ -287,6 +535,17 @@ index 0000000..b9b37e9
 +                    }
 +                }
 +
++                if constexpr (BIAS) {
++                    const int32_t bin = a.idxs[token * a.cells + cb + lane];
++                    if (bin >= 0 && bin < a.n_bins) {
++                        const float * bias = a.bias + (token * groups * R + head_q) * a.n_bins + bin;
++#pragma unroll
++                        for (int r = 0; r < R; ++r) {
++                            s[r] += bias[r * a.n_bins];
++                        }
++                    }
++                }
++
 +                float w[R];
 +#pragma unroll
 +                for (int r = 0; r < R; ++r) {
@@ -343,7 +602,7 @@ index 0000000..b9b37e9
 +}
 +
 +static void fa_one_combine(queue_ptr stream, const float * part, float * dst, const int64_t D, const int64_t n_chunk,
-+                           const int64_t n_head_q) {
++                           const int64_t n_head_q, const float * sinks, const int64_t n_sinks) {
 +    stream->submit([&](sycl::handler & cgh) {
 +        sycl::local_accessor<float, 1> w(sycl::range<1>(n_chunk), cgh);
 +        cgh.parallel_for(
@@ -354,7 +613,8 @@ index 0000000..b9b37e9
 +                const int64_t d   = it.get_local_id(1);
 +                const float * p   = part + h * n_chunk * row;
 +
-+                float max_s = -FLT_MAX / 2.0f;
++                const float sink  = sinks ? sinks[h % n_sinks] : -FLT_MAX / 2.0f;
++                float       max_s = sink;
 +                for (int64_t j = d; j < n_chunk; j += D) {
 +                    max_s = sycl::max(max_s, p[j * row + D]);
 +                }
@@ -367,6 +627,9 @@ index 0000000..b9b37e9
 +                    sum += f * p[j * row + D + 1];
 +                }
 +                sum = sycl::reduce_over_group(it.get_group(), sum, sycl::plus<float>());
++                if (sinks) {
++                    sum += sycl::exp(sycl::max(sink - max_s, -100.0f));
++                }
 +                it.barrier(sycl::access::fence_space::local_space);
 +
 +                float acc = 0.0f;
@@ -384,8 +647,10 @@ index 0000000..b9b37e9
 +    const ggml_tensor * K    = dst->src[1];
 +    const ggml_tensor * V    = dst->src[2];
 +    const ggml_tensor * mask = dst->src[3];
++    const ggml_tensor * sinks = dst->src[4];
++    const ggml_tensor * bias = dst->src[6];
 +
-+    if (!g_ggml_sycl_fa_one || ggml_sycl_flash_attn_ext_one_scratch(dst) == 0 || dst->src[4]) {
++    if (!g_ggml_sycl_fa_one || ggml_sycl_flash_attn_ext_one_scratch(dst) == 0 || dst->src[5]) {
 +        return false;
 +    }
 +    // GGML_SYCL_FA_ONE=2 also uses it on GPUs where it has not been measured
@@ -426,6 +691,10 @@ index 0000000..b9b37e9
 +    }
 +    if (mask && (mask->type != GGML_TYPE_F16 || mask->nb[0] != sizeof(sycl::half) || mask->ne[0] < cells || mask->ne[1] < n_token || mask->ne[2] != 1 ||
 +                 mask->ne[3] != 1)) {
++        return false;
++    }
++
++    if (sinks && (sinks->type != GGML_TYPE_F32 || !ggml_is_contiguous(sinks) || sinks->ne[0] != n_head_q)) {
 +        return false;
 +    }
 +
@@ -472,11 +741,20 @@ index 0000000..b9b37e9
 +    a.chunk   = chunk;
 +    a.n_chunk = (cells + chunk - 1) / chunk;
 +    a.scale   = scale;
++    a.bias    = bias ? (const float *) bias->data : nullptr;
++    a.idxs    = bias ? (const int32_t *) dst->src[7]->data : nullptr;
++    a.n_bins  = bias ? bias->ne[0] : 0;
 +
 +    scope_op_debug_print scope_dbg_print(__func__, dst, /*num_src=*/4);
 +    queue_ptr stream = ctx.stream();
 +
-+    const auto run = [&](auto r, auto b) { fa_one_chunks<r(), b()>(stream, a, n_head_kv, groups_per_head); };
++    const auto run = [&](auto r, auto b) {
++        if (bias) {
++            fa_one_chunks<r(), b(), true>(stream, a, n_head_kv, groups_per_head);
++        } else {
++            fa_one_chunks<r(), b(), false>(stream, a, n_head_kv, groups_per_head);
++        }
++    };
 +    const auto pick = [&](auto b) {
 +        switch (R) {
 +            case 1: run(std::integral_constant<int, 1>{}, b); break;
@@ -490,7 +768,8 @@ index 0000000..b9b37e9
 +        case 128: pick(std::integral_constant<int, 8>{});  break;
 +        case 256: pick(std::integral_constant<int, 16>{}); break;
 +    }
-+    fa_one_combine(stream, a.part, (float *) dst->data, D, a.n_chunk, n_head_q * n_token);
++    fa_one_combine(stream, a.part, (float *) dst->data, D, a.n_chunk, n_head_q * n_token,
++                   sinks ? (const float *) sinks->data : nullptr, n_head_q);
 +    return true;
 +}
 diff --git a/ggml/src/ggml-sycl/fattn-one.hpp b/ggml/src/ggml-sycl/fattn-one.hpp
@@ -513,18 +792,31 @@ index 0000000..dcf7bb4
 +
 +#endif // GGML_SYCL_FATTN_ONE_HPP
 diff --git a/ggml/src/ggml-sycl/fattn.cpp b/ggml/src/ggml-sycl/fattn.cpp
-index 0395ca3..c4bd2a8 100644
+index 0395ca3..5e3911d 100644
 --- a/ggml/src/ggml-sycl/fattn.cpp
 +++ b/ggml/src/ggml-sycl/fattn.cpp
-@@ -21,6 +21,7 @@
+@@ -21,6 +21,8 @@
  #include "fattn-onednn.hpp"
  #include "fattn-sparse.hpp"
  #include "fattn-dpas.hpp"
 +#include "fattn-one.hpp"
++#include "fattn-bias.hpp"
  
  #define FATTN_VEC_CASE(D, type_K, type_V)                                                                        \
      {                                                                                                            \
-@@ -325,6 +326,11 @@ void ggml_sycl_flash_attn_ext(ggml_backend_sycl_context & ctx, ggml_tensor * dst
+@@ -320,11 +322,23 @@ void ggml_sycl_flash_attn_ext(ggml_backend_sycl_context & ctx, ggml_tensor * dst
+         V->ne[2] = n_heads;
+     }
+ 
++    if (ggml_flash_attn_ext_has_bias(dst)) {
++        if (!ggml_sycl_flash_attn_ext_one(ctx, dst)) {
++            ggml_sycl_flash_attn_ext_bias(ctx, dst);
++        }
++        return;
++    }
++
+     // sparse nodes are gathered down to n_kv_max rows and re-dispatched here
+     if (ggml_sycl_flash_attn_ext_sparse(ctx, dst)) {
          return;
      }
  
@@ -536,7 +828,17 @@ index 0395ca3..c4bd2a8 100644
      // n_kv watchdog: log when n_kv differs from the last FA call with
      // the same D — helps detect cache-truncation issues.
      static int nkv_debug = ggml_sycl_get_env("GGML_SYCL_MKL_FA_DEBUG", 0);
-@@ -500,6 +506,7 @@ ggml_sycl_fattn_extra ggml_sycl_fattn_get_extra(const ggml_tensor * dst) {
+@@ -429,6 +443,9 @@ void ggml_sycl_flash_attn_ext(ggml_backend_sycl_context & ctx, ggml_tensor * dst
+ }
+ 
+ bool ggml_sycl_flash_attn_ext_supported(int device, const ggml_tensor * dst) {
++    if (ggml_flash_attn_ext_has_bias(dst)) {
++        return ggml_sycl_flash_attn_ext_bias_supported(device, dst);
++    }
+     return ggml_sycl_get_best_fattn_kernel(device, dst) != BEST_FATTN_KERNEL_NONE;
+ }
+ 
+@@ -500,6 +517,7 @@ ggml_sycl_fattn_extra ggml_sycl_fattn_get_extra(const ggml_tensor * dst) {
                         : ggml_sycl_fattn_reserve_halves(extra, need_V);
      extra.scale_buffer_ptr = ggml_sycl_fattn_reserve_halves(extra, need_scale);
      extra.out_buffer_ptr   = ggml_sycl_fattn_reserve_halves(extra, need_out);
@@ -571,7 +873,7 @@ index f6e153c..7ed8f27 100644
  #ifdef GGML_SYCL_F16
          primitive_attr.set_fpmath_mode(dnnl::fpmath_mode::f16);
 diff --git a/ggml/src/ggml-sycl/ggml-sycl.cpp b/ggml/src/ggml-sycl/ggml-sycl.cpp
-index 1ed3f87..d39e865 100644
+index 1ed3f87..6ef8b2f 100644
 --- a/ggml/src/ggml-sycl/ggml-sycl.cpp
 +++ b/ggml/src/ggml-sycl/ggml-sycl.cpp
 @@ -106,6 +106,8 @@ int g_ggml_sycl_fa_tile_debug = 0;
@@ -614,7 +916,7 @@ index 1ed3f87..d39e865 100644
          g_ggml_sycl_fa_onednn = ggml_sycl_get_env("GGML_SYCL_FA_ONEDNN", 1);
          g_ggml_sycl_fa_onednn_max_kv = ggml_sycl_get_env("GGML_SYCL_FA_ONEDNN_MAX_KV", 0);
          g_ggml_sycl_enable_mkl_fa = ggml_sycl_get_env("GGML_SYCL_ENABLE_MKL_FA", 1);
-@@ -452,11 +465,23 @@ static void ggml_check_sycl() try {
+@@ -452,11 +465,24 @@ static void ggml_check_sycl() try {
          g_ggml_sycl_enable_vmm = ggml_sycl_get_env("GGML_SYCL_ENABLE_VMM", 1);
          g_ggml_sycl_enable_fusion = ggml_sycl_get_env("GGML_SYCL_ENABLE_FUSION", 1);
          g_ggml_sycl_fuse_conv_window = ggml_sycl_get_env("GGML_SYCL_FUSE_CONV_WINDOW", 1);
@@ -628,6 +930,7 @@ index 1ed3f87..d39e865 100644
 +        g_ggml_sycl_fuse_situ = ggml_sycl_get_env("GGML_SYCL_FUSE_SITU", 1);
 +        g_ggml_sycl_fuse_rope_cache = ggml_sycl_get_env("GGML_SYCL_FUSE_ROPE_CACHE", 1);
 +        g_ggml_sycl_fa_one = ggml_sycl_get_env("GGML_SYCL_FA_ONE", 1);
++        g_ggml_sycl_fa_bias = ggml_sycl_get_env("GGML_SYCL_FA_BIAS", 1);
 +        g_ggml_sycl_fa_one_tokens = ggml_sycl_get_env("GGML_SYCL_FA_ONE_TOKENS", 8);
 +        g_ggml_sycl_fa_one_chunk = ggml_sycl_get_env("GGML_SYCL_FA_ONE_CHUNK", 0);
          g_ggml_sycl_enable_esimd = ggml_sycl_get_env("GGML_SYCL_ENABLE_ESIMD", 1);
@@ -639,7 +942,7 @@ index 1ed3f87..d39e865 100644
          g_ggml_sycl_xmx_glu_max_cols =
              std::clamp(ggml_sycl_get_env("GGML_SYCL_XMX_GLU_MAX_COLS", GGML_SYCL_XMX_GLU_MAX_COLS), 0, GGML_SYCL_XMX_GLU_MAX_COLS);
          g_ggml_sycl_prioritize_dmmv = ggml_sycl_get_env("GGML_SYCL_PRIORITIZE_DMMV", 0);
-@@ -2673,6 +2698,27 @@ static void scale_f32_sycl(const float *x, float *dst, const float scale, const
+@@ -2673,6 +2699,27 @@ static void scale_f32_sycl(const float *x, float *dst, const float scale, const
  }
  
  
@@ -667,7 +970,7 @@ index 1ed3f87..d39e865 100644
  static void sum_rows_f32_sycl(const float *x, float *dst, const int ncols,
                                const int nrows, queue_ptr stream) {
      const sycl::range<3> block_dims(1, 1, WARP_SIZE);
-@@ -3291,6 +3337,44 @@ catch (sycl::exception const &exc) {
+@@ -3291,6 +3338,44 @@ catch (sycl::exception const &exc) {
  #if GGML_SYCL_DNNL
  // F32 GEMMs below this size (row_diff * src1_ncols * ne10) call oneMKL directly instead of oneDNN
  static constexpr int64_t SYCL_F32_DNNL_MIN_GEMM_FLOPS = 256 * 256 * 256;
@@ -712,7 +1015,7 @@ index 1ed3f87..d39e865 100644
  #endif
  
  inline void ggml_sycl_op_mul_mat_sycl(
-@@ -3443,6 +3527,15 @@ inline void ggml_sycl_op_mul_mat_sycl(
+@@ -3443,6 +3528,15 @@ inline void ggml_sycl_op_mul_mat_sycl(
  #if GGML_SYCL_DNNL
              const int64_t gemm_flops = (int64_t)row_diff * src1_ncols * ne10;
              const bool use_mkl_direct = gemm_flops < SYCL_F32_DNNL_MIN_GEMM_FLOPS;
@@ -728,7 +1031,7 @@ index 1ed3f87..d39e865 100644
              if (g_ggml_sycl_enable_dnn && !use_mkl_direct && ggml_sycl_dnnl_has_optimized_gemm(ggml_sycl_get_device())) {
                  DnnlGemmWrapper::row_gemm(ctx, row_diff, src1_ncols, ne10, src0_ddf_i,
                                            DnnlGemmWrapper::to_dt<float>(), src1_ddf1_i, DnnlGemmWrapper::to_dt<float>(),
-@@ -3662,6 +3755,11 @@ inline void ggml_sycl_op_scale(ggml_backend_sycl_context & ctx, ggml_tensor * ds
+@@ -3662,6 +3756,11 @@ inline void ggml_sycl_op_scale(ggml_backend_sycl_context & ctx, ggml_tensor * ds
      memcpy(&scale, (float *) dst->op_params + 0, sizeof(float));
      memcpy(&bias,  (float *) dst->op_params + 1, sizeof(float));
  
@@ -740,7 +1043,7 @@ index 1ed3f87..d39e865 100644
      // the kernel indexes in 32-bit
      GGML_ASSERT(ggml_nelements(dst->src[0]) <= INT32_MAX);
  
-@@ -4065,6 +4163,149 @@ static void ggml_sycl_group_norm(ggml_backend_sycl_context & ctx, ggml_tensor *
+@@ -4065,6 +4164,149 @@ static void ggml_sycl_group_norm(ggml_backend_sycl_context & ctx, ggml_tensor *
      ggml_sycl_op_group_norm(ctx, dst);
  }
  
@@ -890,7 +1193,7 @@ index 1ed3f87..d39e865 100644
  static void ggml_sycl_mul_mat_vec_p021(ggml_backend_sycl_context & ctx, const ggml_tensor *src0,
                                         const ggml_tensor *src1,
                                         ggml_tensor *dst) try {
-@@ -5173,7 +5414,7 @@ static bool can_use_xmx_batch(int device, const ggml_tensor * src0, const ggml_t
+@@ -5173,7 +5415,7 @@ static bool can_use_xmx_batch(int device, const ggml_tensor * src0, const ggml_t
  #ifdef GGML_SYCL_MMVQ_HAS_XMX
      const auto * extra = static_cast<const ggml_tensor_extra_gpu *>(src0->extra);
      return ggml_sycl_xmx_enabled(device) && ggml_sycl_xmx_supports_type(src0->type) && extra &&
@@ -899,7 +1202,7 @@ index 1ed3f87..d39e865 100644
             src1->ne[3] == 1;
  #else
      GGML_UNUSED(device);
-@@ -5185,7 +5426,7 @@ static bool can_use_xmx_batch(int device, const ggml_tensor * src0, const ggml_t
+@@ -5185,7 +5427,7 @@ static bool can_use_xmx_batch(int device, const ggml_tensor * src0, const ggml_t
  
  static bool can_use_mul_mat_vec_q(int device, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
      return ggml_is_quantized(src0->type) && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
@@ -908,7 +1211,7 @@ index 1ed3f87..d39e865 100644
  }
  
  static bool can_use_mul_mat_q(const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
-@@ -5217,6 +5458,26 @@ static void ggml_sycl_mul_mat(ggml_backend_sycl_context & ctx, const ggml_tensor
+@@ -5217,6 +5459,26 @@ static void ggml_sycl_mul_mat(ggml_backend_sycl_context & ctx, const ggml_tensor
      }
  
      const bool split = ggml_backend_buffer_is_sycl_split(src0->buffer);
@@ -935,7 +1238,7 @@ index 1ed3f87..d39e865 100644
      int64_t min_compute_capability = INT_MAX;
  
      if (split) {
-@@ -5239,7 +5500,7 @@ static void ggml_sycl_mul_mat(ggml_backend_sycl_context & ctx, const ggml_tensor
+@@ -5239,7 +5501,7 @@ static void ggml_sycl_mul_mat(ggml_backend_sycl_context & ctx, const ggml_tensor
  
      // check data types and tensor shapes for custom matrix multiplication kernels:
      bool use_dequantize_mul_mat_vec = can_use_dequantize_mul_mat_vec(src0, src1, dst);
@@ -944,7 +1247,7 @@ index 1ed3f87..d39e865 100644
          use_dequantize_mul_mat_vec = false;
      }
  #ifdef GGML_SYCL_F16
-@@ -5274,7 +5535,9 @@ static void ggml_sycl_mul_mat(ggml_backend_sycl_context & ctx, const ggml_tensor
+@@ -5274,7 +5536,9 @@ static void ggml_sycl_mul_mat(ggml_backend_sycl_context & ctx, const ggml_tensor
          if (src0->ne[3] == 1 && src1->ne[3] == 1) {
              // KQ single-batch
              // mmv p021 was specific for these dimensions
@@ -955,7 +1258,7 @@ index 1ed3f87..d39e865 100644
          } else {
              // The kernel from the if path is faster for that specific case, but does not support all mul mats.
              ggml_sycl_mul_mat_batched_sycl(ctx, src0, src1, dst);
-@@ -5446,7 +5709,7 @@ static bool ggml_sycl_mul_mat_glu_fused(ggml_backend_sycl_context & ctx, ggml_cg
+@@ -5446,7 +5710,7 @@ static bool ggml_sycl_mul_mat_glu_fused(ggml_backend_sycl_context & ctx, ggml_cg
  
      // gate and up of one type the XMX kernel handles, it needs the reorder layout like the unfused mmvq path
      if (wg->type == wu->type && ggml_sycl_xmx_supports_type(wu->type) && gate->src[1] == act &&
@@ -964,7 +1267,7 @@ index 1ed3f87..d39e865 100644
          opt_for_reorder(&ctx, wu, act, up, mul_mat_algo::MMVQ);
          opt_for_reorder(&ctx, wg, act, gate, mul_mat_algo::MMVQ);
          if (can_use_xmx_batch(ctx.device, wu, act) && can_use_xmx_batch(ctx.device, wg, act) &&
-@@ -6871,6 +7134,1207 @@ static int ggml_sycl_try_gdn_cache_fusion(const ggml_cgraph * cgraph, int node_i
+@@ -6871,6 +7135,1207 @@ static int ggml_sycl_try_gdn_cache_fusion(const ggml_cgraph * cgraph, int node_i
      return skip;
  }
  
@@ -2172,7 +2475,7 @@ index 1ed3f87..d39e865 100644
  static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * sycl_ctx, ggml_cgraph * cgraph) {
      ggml_sycl_conv_window_match conv_window;
      for (int i = 0; i < cgraph->n_nodes; i++) {
-@@ -6882,6 +8346,22 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
+@@ -6882,6 +8347,22 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
              continue;
          }
  
@@ -2195,7 +2498,7 @@ index 1ed3f87..d39e865 100644
          // Run the window and cache updates at the convolution.
          if (conv_window.concat == nullptr && node->op == GGML_OP_CONCAT &&
              ggml_sycl_match_conv_window(cgraph, i, conv_window)) {
-@@ -6900,6 +8380,42 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
+@@ -6900,6 +8381,42 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
              }
          }
  
@@ -2238,7 +2541,7 @@ index 1ed3f87..d39e865 100644
          const int nodes_to_skip = ggml_sycl_fuse(*sycl_ctx, cgraph, i);
          if (nodes_to_skip != 0) {
              i += nodes_to_skip;
-@@ -7386,6 +8902,76 @@ static void ggml_backend_sycl_graph_optimize(ggml_backend_t backend, ggml_cgraph
+@@ -7386,6 +8903,76 @@ static void ggml_backend_sycl_graph_optimize(ggml_backend_t backend, ggml_cgraph
                                                ggml_backend_graph_optimize_params * params) {
      GGML_UNUSED(backend);
      for (int i = 0; i < cgraph->n_nodes; ++i) {
@@ -2315,7 +2618,7 @@ index 1ed3f87..d39e865 100644
          ggml_sycl_conv_window_match match;
          if (cgraph->nodes[i]->op != GGML_OP_CONCAT || !ggml_sycl_match_conv_window(cgraph, i, match)) {
              continue;
-@@ -7855,8 +9441,9 @@ static bool do_ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, cons
+@@ -7855,8 +9442,9 @@ static bool do_ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, cons
          case GGML_OP_RMS_NORM_BACK:
              return ggml_is_contiguous(op->src[0]);
          case GGML_OP_SCALE:
@@ -2327,6 +2630,17 @@ index 1ed3f87..d39e865 100644
          case GGML_OP_CONT:
              return true;
          case GGML_OP_TRI:
+@@ -7966,8 +9554,8 @@ static bool do_ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, cons
+         case GGML_OP_SOLVE_TRI:
+             return op->src[0]->ne[0] <= SYCL_SOLVE_TRI_MAX_N && op->src[1]->ne[0] <= SYCL_SOLVE_TRI_MAX_K;
+         case GGML_OP_FLASH_ATTN_EXT:
+-            // K/V row lists and bias are not supported
+-            return op->src[5] == nullptr && !ggml_flash_attn_ext_has_bias(op) && ggml_sycl_flash_attn_ext_supported(device, op);
++            // K/V row lists are not supported
++            return op->src[5] == nullptr && ggml_sycl_flash_attn_ext_supported(device, op);
+         default:
+             return false;
+     }
 diff --git a/ggml/src/ggml-sycl/mmvq.cpp b/ggml/src/ggml-sycl/mmvq.cpp
 index 614b38b..3d3cbce 100644
 --- a/ggml/src/ggml-sycl/mmvq.cpp
@@ -3645,7 +3959,7 @@ index 0000000..59fe406
 +    res->t_logits = cur;
 +}
 diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
-index 7e6c63a..f809240 100644
+index 7e6c63a..4016621 100644
 --- a/tests/test-backend-ops.cpp
 +++ b/tests/test-backend-ops.cpp
 @@ -4828,6 +4828,8 @@ struct test_situ : public test_case {
@@ -3972,7 +4286,19 @@ index 7e6c63a..f809240 100644
      test_cases.emplace_back(new test_flash_attn_ext(72, 64, 4, {1, 1}, 256, 2, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
      test_cases.emplace_back(new test_flash_attn_ext(64, 72, 4, {1, 1}, 256, 2, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
      test_cases.emplace_back(new test_flash_attn_ext(65, 67, 4, {1, 1}, 113, 75, true, true, 8.0f, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false, 0, 3));
-@@ -15969,6 +16214,20 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+@@ -15557,6 +15802,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+     }
+     test_cases.emplace_back(new test_flash_attn_ext_bias_indexed(128, 8, 3, 1100, 256, 2, 33, false, true, GGML_TYPE_F16, 0.0f, false, true));
+     test_cases.emplace_back(new test_flash_attn_ext_bias_indexed(128, 2, 3, 1100,   7, 2, 33, false, true, GGML_TYPE_Q8_0));
++    for (int64_t nb : {1, 2, 5, 8, 9, 31, 512}) {
++        for (int64_t kv : {256, 1536, 6656}) {
++            test_cases.emplace_back(new test_flash_attn_ext_bias_indexed(128, 8, 3, kv, nb, 1, 1025, false, true, GGML_TYPE_F16, 0.0f, false, true));
++        }
++    }
+     test_cases.emplace_back(new test_flash_attn_ext_bias_indexed(72, 2, 3, 545, 65, 1, 17, false, true, GGML_TYPE_F16, 10.0f, true));
+ 
+     // Head and KV tails in non-causal vision attention.
+@@ -15969,6 +16219,20 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
      test_cases.emplace_back(new test_moe_reduce(63,   12, 33, true,  true, true));
      test_cases.emplace_back(new test_moe_reduce(2048, 15, 40, false, true));
      test_cases.emplace_back(new test_moe_reduce(2048, 16, 32, false, true));

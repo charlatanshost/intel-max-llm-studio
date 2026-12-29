@@ -118,6 +118,26 @@ the backend now multiplies the rows of all tokens at once. That applies to any f
 Qwen3-8B and Ouro gave identical quality scores and the same speed. All 78 layer-mix cases pass, from 1 to 512 tokens (75 combined,
 and 3 with too many states correctly not), and so do all 2,870 matrix-multiply cases.
 
+**Attention with a position bias.** Inkling adds a learned bias to every attention score, looked up by distance. llama.cpp's flash
+attention supports this, and the CUDA backend runs it, but the Intel backend refused it, so each layer ran as a chain of separate
+steps that copied and converted the full score table. The patch adds it: 1 to 8 tokens use the few-token kernel (see Flash
+attention below), and any other number uses two matrix products on the matrix units with one softmax kernel for all heads
+between them.
+
+| Inkling 2 Mini, Q8_0 | Separate steps | Combined |
+|---|---|---|
+| 512-token chunk | 638 ms | 426 ms |
+| Reading a 4,850-token prompt | 814 tok/s | 1,141 tok/s |
+| Reading a 9,700-token prompt | 782 tok/s | 1,191 tok/s |
+| Pass of 1 / 2 / 5 / 8 tokens | 28.0 / 42.8 / 55.3 / 66.3 ms | 25.2 / 38.5 / 51.4 / 61.0 ms |
+| Short drafted replies, average | about 45 tok/s | 50.6 tok/s |
+| Perplexity, passes of 512 / 8 / 5 tokens | 3.4856 / 3.4855 / 3.4843 | 3.4858 / 3.4854 / 3.4850 |
+
+The chunk and pass times come from one build with the step on and off; the other rows compare with the previous build. It needs an
+f16 cache and no logit softcap, and it is only on by default on Max cards. `GGML_SYCL_FA_BIAS=0` turns it off, and
+`GGML_SYCL_FA_BIAS=2` allows it on other Intel GPUs, where it is untested. All 46 supported test cases pass, 21 of them in Inkling's
+layout with 1 to 512 tokens and up to 6,656 cells. 34 more, with other cache types, row lists or a softcap, are still refused.
+
 **Short convolutions.** 192 per token, each a chain of about six kernels that also stores state for the next token. Each
 is now one kernel. This is a port of the CUDA backend's version.
 
@@ -129,7 +149,7 @@ mixture-of-experts models. It has not been timed on another one yet.
 of the CUDA version adds the bias, additive normalization, DeepSeek's scoring, expert groups (up to 16) and 288, 384
 and 576 experts. On Inkling, 8 kernels became one, 48 times per token.
 
-**Attention in longer chats.** Inkling does not use llama.cpp's flash attention path here. For every token, each layer
+**Attention in longer chats.** Inkling did not use llama.cpp's flash attention path at this point (it does now, see the position bias above). For every token, each layer
 copied its part of the value cache just to transpose it, and the cost grew with the chat. The multiply now reads the
 cache directly. The key-query step also works in groups of 32 cells instead of one, but only above 1,024 cells, because
 it was slower below that. This applies to single-token steps on an f16 cache without flash attention.
@@ -169,7 +189,7 @@ A second, short kernel combines the chunks. The result is exact apart from round
 
 These are medians of 60 tokens per setting from a test program, alternating token by token in one chat. Through the server's
 own engine code, short replies are slightly slower (see Results). The kernel needs an f16 cache, a head size of 64, 128 or
-256, and no attention sinks, ALiBi or logit softcap; other cases use the original kernels. It is only on by default on Max
+256, and no ALiBi or logit softcap; other cases use the original kernels. It is only on by default on Max
 cards. `GGML_SYCL_FA_ONE=0` turns it off, and `GGML_SYCL_FA_ONE=2` allows it on other Intel GPUs, where it is untested.
 
 **Matrix units (XMX).** For more than 8 tokens in one pass, the backend unpacked the compressed weights to full size and then
@@ -414,6 +434,8 @@ mean the graph needs combining. Profile again after each round. Here the biggest
   the cause is not proven.
 - **GLM-4.7 Flash attention can crash.** `test-backend-ops` aborts in `fattn-tile.hpp` for its layout (head size 576) with
   attention sinks. The crash is in the original code and is not fixed here. The model itself has not been tried.
+- **The first long prompt after loading is slower.** It costs about 0.2 to 1 second extra, once per load (Inkling 820 tok/s, then
+  1,200). The likely cause is the driver compiling the kernels for wide passes on first use; this is not confirmed.
 - **Direct I/O does not work** for loading to this card. `--load-mode dio` falls back to normal reads.
 - **One unexplained PCIe crash.** The machine rebooted once during testing with a fatal PCIe error, and one model weight
   had reached the card damaged earlier that evening. The PyTorch engine now verifies its weights after upload.
