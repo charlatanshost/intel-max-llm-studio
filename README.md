@@ -8,6 +8,8 @@ and chat, all in one browser window. The aim is to run models as their authors d
 ## What works
 
 - Loading, chatting with and unloading models, with live card memory, power, temperature and error counts
+- Finding and downloading models: 40 popular ones and Hugging Face search, checked against the card's memory, with filters for type,
+  format, size and family. We have only tested the models marked "Tested on the Max"
 - Compressed GGUF models through llama.cpp, with a patch that speeds up its Intel backend
 - Full-size Qwen3 and Ouro through a faster PyTorch engine, and other Hugging Face models through the standard one
 

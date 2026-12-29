@@ -16,6 +16,7 @@ NVIDIA card in this machine, even though it is faster for a single chat.
 import http.client
 import json
 import os
+import re
 import socket
 import struct
 import subprocess
@@ -51,7 +52,7 @@ DRAFT_SETTINGS = {"inkling-2-mini": (7, 0.7)}
 
 def drafter(model: Path) -> tuple[Path, str] | None:
     """The draft model for this model and its type, or None."""
-    name, best = model.stem.lower(), None
+    name, best = SPLIT.sub("", model.stem).lower(), None
     for p in sorted((GGUF_DIR / "draft").glob("*.*.gguf")):
         target, kind = p.name[:-len(".gguf")].rsplit(".", 1)
         target = target.lower()
@@ -64,7 +65,28 @@ def drafter(model: Path) -> tuple[Path, str] | None:
 def discover() -> dict[str, Path]:
     if not GGUF_DIR.is_dir():
         return {}
-    return {p.stem.lower(): p for p in sorted(GGUF_DIR.glob("*.gguf"))}
+    found = {}
+    for p in sorted(GGUF_DIR.glob("*.gguf")):
+        split = SPLIT.search(p.stem)
+        if not split:
+            found[p.stem.lower()] = p
+        elif int(split[1]) == 1 and all(x.exists() for x in parts(p)):
+            found[SPLIT.sub("", p.stem).lower()] = p
+    return found
+
+
+# A large model can be split into name-00001-of-00003.gguf and so on. llama.cpp is given
+# the first file and finds the rest next to it.
+SPLIT = re.compile(r"-(\d{5})-of-(\d{5})$")
+
+
+def parts(path: Path) -> list[Path]:
+    """Every file of this model, first to last."""
+    split = SPLIT.search(path.stem)
+    if not split:
+        return [path]
+    base = SPLIT.sub("", path.stem)
+    return [path.with_name(f"{base}-{i:05d}-of-{split[2]}.gguf") for i in range(1, int(split[2]) + 1)]
 
 
 _info_cache: dict[tuple, dict] = {}
@@ -238,11 +260,12 @@ class Engine:
         a 28 GB model fills RAM, and on 2026-12-27 the kernel (6.8.0-146, the newest
         that supports this card) crashed while reclaiming it. --load-mode dio does not
         help: it cannot read into the SYCL upload buffers and falls back."""
-        fd = os.open(self.path, os.O_RDONLY)
-        try:
-            os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
-        finally:
-            os.close(fd)
+        for path in parts(self.path):
+            fd = os.open(path, os.O_RDONLY)
+            try:
+                os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+            finally:
+                os.close(fd)
 
     def _wait_ready(self, limit: int = 300) -> None:
         end = time.time() + limit

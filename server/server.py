@@ -37,6 +37,7 @@ from fastapi.responses import HTMLResponse, StreamingResponse
 from starlette.concurrency import iterate_in_threadpool
 from pydantic import BaseModel
 
+import catalog as hub
 import gguf_engine
 import max_card
 import max_engine
@@ -71,16 +72,6 @@ def _models_dir() -> Path:
 
 
 MODELS_DIR = _models_dir()
-
-# Offered in the installer. Sizes are approximate download sizes.
-SUGGESTED = [
-    {"repo": "Qwen/Qwen3-8B",              "size": "16 GB", "note": "General purpose, thinking model"},
-    {"repo": "Qwen/Qwen3-14B",             "size": "28 GB", "note": "Stronger reasoning, slower"},
-    {"repo": "Qwen/Qwen3-4B",              "size": "8 GB",  "note": "Fast, lighter quality"},
-    {"repo": "Qwen/Qwen2.5-Coder-7B-Instruct", "size": "15 GB", "note": "Coding focused"},
-    {"repo": "ByteDance/Ouro-2.6B-Thinking",   "size": "5 GB",  "note": "Looped recurrent-depth LM"},
-    {"repo": "microsoft/Phi-4-mini-instruct",  "size": "8 GB",  "note": "Small and capable"},
-]
 
 app = FastAPI()
 
@@ -154,7 +145,7 @@ def describe(path: Path) -> dict:
 
 def dir_size(path: Path) -> int:
     if path.is_file():
-        return path.stat().st_size
+        return sum(p.stat().st_size for p in gguf_engine.parts(path))
     total = 0
     for root, _dirs, files in os.walk(path):
         for f in files:
@@ -321,6 +312,15 @@ def health():
     return {"status": True, "loaded": sorted(_loaded), "available": sorted(discover())}
 
 
+def _mglru() -> bool:
+    """Whether the kernel's newer memory reclaim is on. With it, kernel 6.8.0-146 crashed
+    while a model near half the size of the RAM was loading."""
+    try:
+        return int(Path("/sys/kernel/mm/lru_gen/enabled").read_text(), 16) != 0
+    except (OSError, ValueError):
+        return False
+
+
 @app.get("/stats")
 def stats():
     """Everything the manager page displays: GPU, models, throughput."""
@@ -378,6 +378,8 @@ def stats():
             }
             for n, p in models.items()
         ],
+        "ram": os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE"),
+        "mglru": _mglru(),
         "disk_free": shutil.disk_usage(MODELS_DIR).free if MODELS_DIR.exists() else 0,
     }
 
@@ -683,15 +685,37 @@ def admin_unload(name: str):
     return {"ok": True, "model": name, "loaded": sorted(_loaded)}
 
 
+def _described(found) -> list[dict]:
+    """Hugging Face records as the Discover page shows them."""
+    from transformers.models.auto.configuration_auto import CONFIG_MAPPING_NAMES
+    try:
+        vram = torch.xpu.get_device_properties(0).total_memory
+    except Exception:                                            # noqa: BLE001
+        vram = 0
+    disk = shutil.disk_usage(MODELS_DIR).free if MODELS_DIR.exists() else 0
+    installed = set(discover())
+    out = []
+    for m in found:
+        r = hub.describe(m, vram, disk, CONFIG_MAPPING_NAMES)
+        for v in r["versions"]:
+            v["installed"] = _gguf_name(v["files"][0]) in installed
+        r["installed"] = m.id.split("/")[-1].lower() in installed
+        out.append(r)
+    return out
+
+
+def _gguf_name(file: str) -> str:
+    """The name an installed GGUF file gets in the model list."""
+    return gguf_engine.SPLIT.sub("", Path(file).stem).lower()
+
+
 @app.get("/admin/catalog")
 def catalog():
-    installed = set(discover())
-    return {
-        "suggested": [
-            {**s, "installed": s["repo"].split("/")[-1].lower() in installed}
-            for s in SUGGESTED
-        ],
-    }
+    """Popular models that suit this card."""
+    found = hub.popular()
+    if not found:
+        return {"ok": False, "error": "Hugging Face could not be reached."}
+    return {"ok": True, "results": _described(found)}
 
 
 @app.get("/admin/events")
@@ -700,58 +724,30 @@ def events():
 
 
 @app.get("/admin/search")
-def search(q: str = "", limit: int = 30):
-    """Search Hugging Face, judging each result against what this server can run:
-    unquantised safetensors, an architecture this transformers knows, and a
-    bfloat16 footprint that fits the card."""
-    from huggingface_hub import HfApi
-    from transformers.models.auto.configuration_auto import CONFIG_MAPPING_NAMES
-
+def search(q: str = "", limit: int = 24):
+    """Search Hugging Face, judging each result against what this server can run."""
     try:
-        found = list(HfApi().list_models(
-            search=q.strip() or None, pipeline_tag="text-generation",
-            sort="downloads", direction=-1, limit=max(1, min(60, limit)),
-            expand=["downloads", "likes", "tags", "gated", "safetensors",
-                    "config", "lastModified"],
-        ))
+        return {"ok": True, "results": _described(hub.search(q.strip(), max(1, min(40, limit))))}
     except Exception as exc:                                     # noqa: BLE001
         return {"ok": False, "error": f"Hugging Face search failed: {str(exc)[:200]}"}
 
-    try:
-        vram = torch.xpu.get_device_properties(0).total_memory
-    except Exception:                                            # noqa: BLE001
-        vram = 0
-    disk = shutil.disk_usage(MODELS_DIR).free if MODELS_DIR.exists() else 0
-    installed = set(discover())
-    width = {"F64": 8, "I64": 8, "F32": 4, "I32": 4, "U32": 4, "F16": 2, "BF16": 2}
 
-    results = []
-    for m in found:
-        tags, cfg = set(m.tags or []), m.config or {}
-        st = m.safetensors
-        counts = (st.parameters if st else None) or {}
-        # Some repos publish a wrong total, so trust whichever is larger.
-        params = max((st.total if st else 0) or 0, sum(counts.values()))
-        size = int(sum(n * width.get(k, 1) for k, n in counts.items()))
-        arch, custom = cfg.get("model_type"), "custom_code" in tags
-        problem = None
-        if not counts:
-            problem = f"No safetensors weights. To use a GGUF model, copy its file into {gguf_engine.GGUF_DIR}"
-        elif cfg.get("quantization_config") or "mlx" in tags:
-            problem = "Quantised build; this server needs the original weights"
-        elif arch and arch not in CONFIG_MAPPING_NAMES and not custom:
-            problem = f"Architecture {arch} is not supported by the installed transformers"
-        elif vram and params * 2 * 1.1 > vram:
-            problem = "Too large for this GPU"
-        elif size > disk:
-            problem = "Not enough free disk space"
-        results.append({
-            "repo": m.id, "downloads": m.downloads, "likes": m.likes,
-            "params": params, "size": size, "arch": arch,
-            "gated": bool(m.gated), "custom_code": custom, "problem": problem,
-            "installed": m.id.split("/")[-1].lower() in installed,
-        })
-    return {"ok": True, "results": results}
+def _gguf_worker(key: str, repo: str, files: list[str], dest: Path) -> None:
+    """Download into a folder of its own, then move the finished files into place, so a
+    half-finished model never shows up in the list. A retry continues where it stopped."""
+    rec = _downloads[key]
+    try:
+        from huggingface_hub import hf_hub_download
+        rec["status"] = "downloading"
+        done = [Path(hf_hub_download(repo, f, local_dir=str(dest))) for f in files]
+        for p in done:
+            os.replace(p, gguf_engine.GGUF_DIR / p.name)
+        shutil.rmtree(dest, ignore_errors=True)
+        rec.update(status="done", downloaded=rec["total"])
+        log("download", f"{key} installed")
+    except Exception as exc:                                     # noqa: BLE001
+        rec.update(status="error", error=str(exc)[:300])
+        log("error", f"download of {key} failed: {rec['error']}")
 
 
 def _download_worker(repo: str, dest: Path) -> None:
@@ -791,8 +787,8 @@ def _download_worker(repo: str, dest: Path) -> None:
 
 
 @app.post("/admin/install")
-def admin_install(repo: str):
-    """Download a Hugging Face model into the models directory."""
+def admin_install(repo: str, version: str = ""):
+    """Download a Hugging Face model. version is the first file of a GGUF version."""
     # Strict on purpose: the last segment becomes a directory name, and a failed
     # download removes that directory. "Qwen/" would name MODELS_DIR itself.
     if not REPO_RE.fullmatch(repo):
@@ -800,6 +796,24 @@ def admin_install(repo: str):
     active = [r for r, d in _downloads.items() if d["status"] in ("starting", "downloading")]
     if active:
         return {"ok": False, "error": f"already downloading {active[0]}"}
+
+    if version:
+        # Only files that Hugging Face lists for this repo are ever asked for.
+        found = hub.details([repo])
+        r = _described(found)[0] if found else {"versions": [], "problem": "Hugging Face does not have this model"}
+        v = next((v for v in r["versions"] if v["files"][0] == version), None)
+        if r["problem"] or not v or v["problem"]:
+            return {"ok": False, "error": r["problem"] or (v or {}).get("problem") or "no such version"}
+        if v["installed"]:
+            return {"ok": False, "error": "this version is already installed"}
+        key, dest = f"{repo} {v['label']}", gguf_engine.GGUF_DIR / ".incoming" / _gguf_name(version)
+        dest.mkdir(parents=True, exist_ok=True)
+        log("download", f"starting {key}")
+        _downloads.pop(key, None)
+        _downloads[key] = {"repo": key, "status": "starting", "total": v["size"],
+                           "downloaded": 0, "dest": str(dest), "started": time.time()}
+        threading.Thread(target=_gguf_worker, args=(key, repo, v["files"], dest), daemon=True).start()
+        return {"ok": True, "repo": key}
 
     dest = MODELS_DIR / repo.split("/")[-1]
     if dest.exists() and not (dest / INCOMPLETE).exists():
@@ -838,7 +852,8 @@ def admin_delete(name: str):
     if name in _loaded:
         return {"ok": False, "error": "unload it before deleting"}
     if models[name].is_file():
-        models[name].unlink()
+        for p in gguf_engine.parts(models[name]):
+            p.unlink(missing_ok=True)
     else:
         shutil.rmtree(models[name], ignore_errors=True)
     log("model", f"deleted {name} from disk")

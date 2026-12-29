@@ -118,6 +118,10 @@
   .hw { display: grid; grid-template-columns: repeat(auto-fit, minmax(250px, 1fr)); gap: 22px; } .hw .bar { margin: 6px 0; }
   pre.block { background: var(--side); border: 1px solid var(--line); border-radius: 8px; }
   #events { height: 260px; white-space: pre-wrap; }
+  .item select { width: auto; max-width: 230px; }
+  #kinds { display: flex; flex-wrap: wrap; gap: 6px; margin: 14px 0 12px; }
+  #kinds button[aria-pressed=true] { background: var(--raise); border-color: var(--accent); }
+  #filters { display: flex; flex-wrap: wrap; gap: 10px; align-items: end; } #filters label { font-size: 13px; flex: 1 1 150px; max-width: 230px; }
   .inline { display: flex; gap: 10px; align-items: end; flex-wrap: wrap; } .inline label { font-size: 13px; width: 120px; }
   #toast { position: fixed; bottom: 42px; left: 50%; transform: translateX(-50%); background: var(--fg); color: var(--bg); padding: 8px 16px; border-radius: 8px; max-width: 80vw; z-index: 9; }
   @media (max-width: 900px) {
@@ -194,10 +198,18 @@
 
   <section id="discover" class="page" hidden><div>
     <h1>Discover</h1>
-    <p class="muted">Search Hugging Face. Results are checked against this GPU before you download.</p>
+    <p class="muted">Popular models that fit this card, or search all of Hugging Face.</p>
     <form id="sform" class="inline" style="flex-wrap:nowrap"><input id="q" type="search" placeholder="Search models, or paste owner/name" aria-label="Search models"><button class="pri">Search</button></form>
+    <div id="kinds" role="group" aria-label="Model type"></div>
+    <div id="filters">
+      <label>Format<select id="ffmt"><option value="">Any</option><option value="gguf">Compressed (GGUF), fastest</option><option value="full">Full size</option></select></label>
+      <label>Size<select id="fsize"><option value="">Any</option><option value="0-6">Up to 6 GB</option><option value="6-16">6 to 16 GB</option><option value="16-28">16 to 28 GB</option><option value="28-999">Over 28 GB</option></select></label>
+      <label>Family<select id="ffamily"></select></label>
+      <label>Sort by<select id="fsort"><option value="downloads">Most downloaded</option><option value="created">Newest</option><option value="small">Smallest</option><option value="large">Largest</option></select></label>
+      <button id="fclear" hidden>Clear filters</button>
+    </div>
     <label style="display:block;margin:10px 0"><input type="checkbox" id="onlyok" checked> Only show models that can run here</label>
-    <div id="dl"></div><h2 id="rhead">Suggested</h2><div id="results"></div>
+    <div id="dl"></div><h2 id="rhead">Popular models</h2><div id="results"></div>
   </div></section>
 </main>
 
@@ -280,6 +292,8 @@ function renderStatus() {
 async function load(name) {
   if (stats.loading) return toast(`${stats.loading.name} is still loading.`);
   if (running) return toast('Stop the current reply before switching models.');
+  const size = stats.models.find(m => m.name === name)?.size || 0;
+  if (stats.mglru && size > .4 * stats.ram && !confirm(`${name} is large, and a Linux memory setting called MGLRU is on. On our test machine that combination crashed the whole computer while loading.\n\nTo turn it off until the next restart, press Cancel and run this in a terminal:\necho 0 | sudo tee /sys/kernel/mm/lru_gen/enabled\n\nLoad it anyway?`)) return;
   picked = name; store('studio.model', name); $('pickdlg').close();
   stats.loading = {name, phase: 'weights', elapsed: 0}; renderStatus();
   try {
@@ -551,37 +565,84 @@ function renderModels() {
 }
 
 /* ---------- discover ---------- */
-let found = [], searchNo = 0;
+let found = [], searchNo = 0, kind = '';
+const chosen = {};             // repo -> version picked in its list
+const KINDS = {chat: ['Chat', 'General conversation and writing'], coding: ['Coding', 'Made for programming'], reasoning: ['Reasoning', 'Can think before it answers'],
+  moe: ['Mixture of experts', 'Uses a small part of the model for each word, so large models still reply quickly'], looped: ['Looped', 'Runs its layers several times for each word']};
+const bits = l => { const m = l.match(/Q(\d)/i); return m ? m[1] + '-bit' : /MXFP4/i.test(l) ? '4-bit' : /F16/i.test(l) ? '16-bit' : ''; };
+// The version offered first: 4-bit, the fastest on the Max, or the smallest that can run.
+const usable = r => r.versions.filter(v => !v.problem);
+const inSize = b => { const [lo, hi] = ($('fsize').value || '0-9999').split('-'); return b / 1e9 > lo && b / 1e9 <= hi; };
+const pickOf = r => {
+  const ok = usable(r), fit = ok.filter(v => inSize(v.size)), from = fit.length ? fit : ok;
+  return from.find(v => v.files[0] === chosen[r.repo]) || from.find(v => /Q4_K_M|MXFP4$/.test(v.label)) || from.find(v => /Q4|MXFP4/.test(v.label)) || from[0] || r.versions[0];
+};
+const sizeOf = r => (r.versions.length ? pickOf(r).size : r.size) || 0;
+const title = r => r.repo.split('/')[1].replace(/-gguf$/i, '');
 function resultEl(r) {
-  const facts = [r.params && big(r.params) + ' parameters', r.sizeText || (r.size && gb(r.size) + ' download'), r.arch, r.downloads != null && big(r.downloads) + ' downloads', r.note].filter(Boolean).join(', ');
-  return h('div', {className: 'item'}, h('div', {}, h('b', {textContent: r.repo}), r.gated && h('span', {className: 'tag warn', textContent: 'Needs Hugging Face access'}), r.custom_code && h('span', {className: 'tag warn', textContent: 'Runs its own code'}), h('div', {className: 'sub', textContent: facts}), r.problem && h('div', {className: 'sub', style: 'color:var(--warn)', textContent: r.problem})),
-    h('div', {className: 'go'}, h('a', {href: 'https://huggingface.co/' + r.repo, target: '_blank', rel: 'noopener noreferrer', textContent: 'Model card', style: 'align-self:center;margin-right:6px'}),
-      h('button', {className: r.installed || r.problem ? '' : 'pri', textContent: r.installed ? 'Installed' : 'Download', disabled: r.installed || !!r.problem, onclick: () => install(r)})));
+  const v = r.versions.length ? pickOf(r) : null, inst = v ? v.installed : r.installed, bad = r.problem || (v && v.problem);
+  const facts = [r.format === 'gguf' ? 'Compressed (GGUF)' : 'Full size', r.params && big(r.params) + ' parameters', !v && r.size && gb(r.size), r.context && r.context.toLocaleString() + ' token context', r.downloads != null && big(r.downloads) + ' downloads'].filter(Boolean).join(', ');
+  const btn = h('button', {className: inst || bad ? '' : 'pri', textContent: inst ? 'Installed' : 'Download', disabled: inst || !!bad, onclick: () => install(r, v)});
+  const sel = v && h('select', {ariaLabel: 'Version of ' + title(r), onchange: () => { chosen[r.repo] = sel.value; renderResults(); const again = [...document.querySelectorAll('#results select')].find(x => x.ariaLabel === 'Version of ' + title(r)); if (again) again.focus(); }},
+    ...r.versions.map(x => h('option', {value: x.files[0], selected: x === v, disabled: !!x.problem && !r.problem, textContent: [bits(x.label), x.label, gb(x.size)].filter(Boolean).join(', ') + (x.installed ? ' (installed)' : x.problem === 'Not enough free disk space' ? ' (not enough disk space)' : x.problem ? ' (too large)' : '')})));
+  return h('div', {className: 'item'}, h('div', {}, h('b', {textContent: title(r)}), 
+      r.tested && h('span', {className: 'tag ok', textContent: 'Tested on the Max', title: 'We have run this model on a Max 1100'}),
+      ...r.kinds.filter(k => k !== 'chat').map(k => h('span', {className: 'tag', textContent: KINDS[k][0], title: KINDS[k][1]})),
+      r.gated && h('span', {className: 'tag warn', textContent: 'Needs Hugging Face access'}), r.custom_code && h('span', {className: 'tag warn', textContent: 'Runs its own code'}),
+      h('div', {className: 'sub', textContent: facts}), h('div', {className: 'sub'}, h('a', {href: 'https://huggingface.co/' + r.repo, target: '_blank', rel: 'noopener noreferrer', textContent: r.repo})),
+      bad && h('div', {className: 'sub', style: 'color:var(--warn)', textContent: bad})),
+    h('div', {className: 'go'}, sel, btn));
 }
+const FILTERS = {
+  kind: r => !kind || r.kinds.includes(kind),
+  fmt: r => !$('ffmt').value || r.format === $('ffmt').value,
+  size: r => !$('fsize').value || (r.versions.length ? (r.problem ? r.versions : usable(r)).some(v => inSize(v.size)) : inSize(r.size || 0)),
+  family: r => !$('ffamily').value || r.family === $('ffamily').value,
+};
+const passes = (r, except) => Object.entries(FILTERS).every(([k, f]) => k === except || f(r));
+const SORTS = {downloads: (a, b) => (b.downloads || 0) - (a.downloads || 0), created: (a, b) => b.created - a.created, small: (a, b) => sizeOf(a) - sizeOf(b), large: (a, b) => sizeOf(b) - sizeOf(a)};
 function renderResults() {
-  const list = $('onlyok').checked ? found.filter(r => !r.problem) : found, hidden = found.length - list.length;
+  const can = $('onlyok').checked ? found.filter(r => !r.problem) : found, hidden = found.length - can.length;
+  // Each filter shows how many models it would give together with the others.
+  const forKind = can.filter(r => passes(r, 'kind'));
+  $('kinds').replaceChildren(...[['', ['All', '']], ...Object.entries(KINDS)].map(([k, [name, tip]]) => {
+    const n = k ? forKind.filter(r => r.kinds.includes(k)).length : forKind.length;
+    return h('button', {textContent: `${name} (${n})`, title: tip, ariaPressed: String(kind === k), disabled: !n && kind !== k, onclick: () => { kind = k; renderResults(); [...$('kinds').children].find(b => b.ariaPressed === 'true').focus(); }});
+  }));
+  const who = $('ffamily').value, families = {};
+  for (const r of can.filter(r => passes(r, 'family'))) families[r.family] = (families[r.family] || 0) + 1;
+  if (who) families[who] ||= 0;
+  $('ffamily').replaceChildren(h('option', {value: '', textContent: 'Any'}), ...Object.keys(families).sort((a, b) => a.localeCompare(b)).map(m => h('option', {value: m, textContent: `${m} (${families[m]})`, selected: m === who})));
+  $('fclear').hidden = !(kind || $('ffmt').value || $('fsize').value || who);
+  const list = can.filter(r => passes(r)).sort(SORTS[$('fsort').value]);
   $('results').replaceChildren(...list.map(resultEl));
-  if (!list.length) $('results').append(h('p', {className: 'muted', textContent: found.length ? 'None of the matches can run here.' : 'No models found. Try a shorter search.'}));
+  if (!list.length) $('results').append(h('p', {className: 'muted', textContent: can.length ? 'No models match these filters.' : found.length ? 'None of the matches can run here.' : 'No models found. Try a shorter search.'}));
   if (hidden) $('results').append(h('p', {className: 'muted', textContent: `${hidden} hidden because they cannot run on this server.`}));
 }
-async function suggested() {
-  try { found = (await get('/admin/catalog')).suggested.map(s => ({...s, size: 0, sizeText: s.size + ' download'})); $('rhead').textContent = 'Suggested'; renderResults(); } catch {}
-}
-$('sform').onsubmit = async e => {
-  e.preventDefault();
-  const q = $('q').value.trim(), no = ++searchNo;
-  if (!q) return suggested();
-  $('rhead').textContent = 'Searching…'; $('results').replaceChildren();
-  let d; try { d = await get('/admin/search?q=' + encodeURIComponent(q)); } catch (err) { d = {ok: false, error: err.message}; }
+function clearFilters() { kind = ''; for (const f of ['ffmt', 'fsize', 'ffamily']) $(f).value = ''; }
+$('fclear').onclick = () => { clearFilters(); renderResults(); };
+for (const f of ['ffmt', 'fsize', 'ffamily', 'fsort']) $(f).onchange = renderResults;
+async function lookup(url, busy, head) {
+  const no = ++searchNo;
+  $('rhead').textContent = busy; $('results').replaceChildren();
+  let d; try { d = await get(url); } catch (err) { d = {ok: false, error: err.message}; }
   if (no !== searchNo) return;
-  $('rhead').textContent = d.ok ? 'Results' : 'Search failed';
+  $('rhead').textContent = d.ok ? head : 'That did not work';
   if (!d.ok) return $('results').replaceChildren(h('p', {className: 'muted', textContent: d.error}));
   found = d.results; renderResults();
+}
+const suggested = () => lookup('/admin/catalog', 'Loading popular models…', 'Popular models');
+$('sform').onsubmit = e => {
+  e.preventDefault();
+  const q = $('q').value.trim();
+  clearFilters();
+  if (q) lookup('/admin/search?q=' + encodeURIComponent(q), 'Searching…', 'Results for ' + q); else suggested();
 };
+$('q').oninput = () => { if (!$('q').value && $('rhead').textContent !== 'Popular models') suggested(); };
 $('onlyok').onchange = renderResults;
-async function install(r) {
+async function install(r, v) {
   if (r.custom_code && !confirm(`${r.repo} includes its own Python code, which will run on this machine when you load it. Only continue if you trust the publisher.`)) return;
-  const d = await post('/admin/install', {repo: r.repo});
+  const d = await post('/admin/install', v ? {repo: r.repo, version: v.files[0]} : {repo: r.repo});
   if (!d.ok) return toast(d.error);
   pollDl();
 }
@@ -598,7 +659,7 @@ async function pollDl() {
   } else if (last && last.status === 'error') $('dl').append(h('div', {className: 'note bad', textContent: `${last.repo} failed to download: ${last.error}`}));
   if (!active && watching) {
     watching = false;
-    if (last.status === 'done') { toast(last.repo + ' is installed'); for (const r of found) if (r.repo === last.repo) r.installed = true; renderResults(); }
+    if (last.status === 'done') { toast(last.repo + ' is installed'); for (const r of found) { if (r.repo === last.repo) r.installed = true; for (const v of r.versions) if (`${r.repo} ${v.label}` === last.repo) v.installed = true; } renderResults(); }
     tick();
   }
 }
