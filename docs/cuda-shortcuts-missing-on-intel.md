@@ -62,5 +62,6 @@ shows no reason for leaving it disconnected: it came over with a port of the CUD
 Not a CUDA shortcut, but the same kind of gap: the SYCL backend's matrix-unit (XMX) multiply for compressed weights was not
 allowed on Max cards. The patch allows it, which about doubled prompt reading on Qwen3-8B. Mixture-of-experts
 models gain from a separate setting, `GGML_SYCL_DYNAMIC_PRECISION=BF16`, which multiplies all experts in one launch
-(Inkling's long prompts: 322 to about 393-415 tok/s). See
+(Inkling's long prompts: 322 to about 393-415 tok/s). The multiply also ran 64 tokens per launch, one launch after another.
+Running them side by side made 512-token chunks 18-24% shorter on Qwen3-8B and Ouro. See
 [the guide](intel-max-1100-llm-guide.md).

@@ -86,7 +86,8 @@ Each fix was compared with itself switched off in the same build:
 about 27 microseconds each. The replacement gives every dot product its own work-group. It applies to any model with
 f32 products of this shape.
 
-**Loop controllers.** Each controller was a chain of about 12 kernels, run 96 times per token. It is now two kernels.
+**Loop controllers.** Each controller was a chain of about 12 kernels, run 96 times per token. It is now two kernels. For more than
+8 tokens per pass it is two kernels around three matrix products, see Wide passes below.
 
 **Layer mixing.** Attention over earlier layers' outputs, about six kernels each. It is now two, for any number of
 tokens per pass. The first version only handled one token. With more, the engine went back to a loop over the tokens, which also
@@ -140,6 +141,37 @@ layout with 1 to 512 tokens and up to 6,656 cells. 34 more, with other cache typ
 
 **Short convolutions.** 192 per token, each a chain of about six kernels that also stores state for the next token. Each
 is now one kernel. This is a port of the CUDA backend's version.
+
+**Wide passes.** A profile of 512-token chunks showed three more gaps:
+
+- The loop controllers were only combined for up to 8 tokens. Longer passes now run one kernel for both norms, three matrix
+  products and one kernel for the mix.
+- The short convolutions fell back to separate steps above 8 tokens, because the state is updated in place and one work-item could
+  overwrite what another still has to read. The kernel now reads a small copy of the old state in that case.
+- The matrix-unit multiply for compressed weights handled 64 tokens per launch, so a 512-token chunk ran as 8 launches in a row.
+  On Inkling's matrices each used at most 960 of the card's roughly 3,600 threads. All full groups of 64 now run in one launch.
+  This one helps every model that uses the path.
+
+| 512-token chunk | Before | After |
+|---|---|---|
+| Qwen3-8B Q8_0 | 246 ms | 186 ms |
+| Qwen3-8B Q4_K_M | 277 ms | 215 ms |
+| Ouro 2.6B Q8_0 | 576 ms | 471 ms |
+| Inkling 2 Mini Q8_0, all three | 435 ms | 363 ms |
+
+| Reading a prompt, through the server's own engine code | Before | After |
+|---|---|---|
+| Qwen3-8B Q8_0, 2,750 tokens | 2,555 tok/s | 3,310 tok/s |
+| Qwen3-8B Q4_K_M, 2,750 tokens | 2,205 tok/s | 2,816 tok/s |
+| Ouro 2.6B Q8_0, 2,750 tokens | 1,194 tok/s | 1,488 tok/s |
+| Inkling 2 Mini Q8_0, 4,850 tokens | 1,141 tok/s | 1,332 tok/s |
+| Inkling 2 Mini Q8_0, 9,700 tokens | 1,191 tok/s | 1,404 tok/s |
+
+The chunk times were taken just before a last change to how the launch is indexed, which removed a 4% slowdown in Inkling's
+passes of 2 to 8 tokens. With the wide launch on or off, perplexity on Qwen3-8B and Ouro is the same to every printed digit at 8, 200 and
+512 tokens per pass. Inkling scores 3.4864 / 3.4854 / 3.4850 at 512 / 8 / 5. Passes of 1 to 8 tokens take the same time as before.
+`GGML_SYCL_XMX_MERGE_CHUNKS=0` goes back to one launch per 64 tokens. `test-backend-ops` barely covers this multiply at wide
+passes, so the check rests on the scores above.
 
 **Expert sum.** Each mixture-of-experts layer weighted its 8 expert outputs and added them one by one. It is now one
 kernel, ported from the CUDA backend. The gain on Inkling is small, but the pattern is shared by most
@@ -214,7 +246,7 @@ keep the old path, because XMX made Inkling read prompts a third slower.
 | Ouro 2.6B Q8_0 | 757 tok/s | 1,185 tok/s |
 | Inkling 2 Mini Q8_0 (before the grouped expert setting below) | 323 tok/s | 321 tok/s |
 
-These are the second and third long prompts after loading, through the server's own engine code. The first one is slower (about
+These numbers are from before the wide launches described above. They are the second and third long prompts after loading, through the server's own engine code. The first one is slower (about
 1,160 tok/s on Qwen3-8B Q8_0), most likely because the GPU code compiles on first use. The XMX kernel rounds its inputs to 8 bits,
 as the backend already did for 2-8 tokens. On 5,884 tokens of real text, read 512 at a time, perplexity went from 7.349 to 7.348 (Q8_0)
 and from 7.635 to 7.655 (Q4_K_M). The rounding is not
@@ -434,8 +466,7 @@ mean the graph needs combining. Profile again after each round. Here the biggest
   the cause is not proven.
 - **GLM-4.7 Flash attention can crash.** `test-backend-ops` aborts in `fattn-tile.hpp` for its layout (head size 576) with
   attention sinks. The crash is in the original code and is not fixed here. The model itself has not been tried.
-- **The first long prompt after loading is slower.** It costs about 0.2 to 1 second extra, once per load (Inkling 820 tok/s, then
-  1,200). The likely cause is the driver compiling the kernels for wide passes on first use; this is not confirmed.
+- **The first long prompt after loading is slower.** It costs about 0.2 to 1 second extra, once per load (Qwen3-8B Q8_0 2,600 tok/s, then 3,310). The likely cause is the driver compiling the kernels for wide passes on first use; this is not confirmed.
 - **Direct I/O does not work** for loading to this card. `--load-mode dio` falls back to normal reads.
 - **One unexplained PCIe crash.** The machine rebooted once during testing with a fatal PCIe error, and one model weight
   had reached the card damaged earlier that evening. The PyTorch engine now verifies its weights after upload.
