@@ -51,9 +51,20 @@ check() {
     fi
     if [[ -f $SETVARS ]]; then ok "oneAPI toolkit"; else bad "oneAPI toolkit" "Install it from Intel: compiler, oneMKL and oneDNN."; fi
     local c
-    for c in git cmake make curl python3; do
+    for c in git cmake make g++ curl python3 pkg-config; do
         command -v "$c" >/dev/null || bad "$c" "sudo apt install $c"
     done
+    if command -v python3 >/dev/null && ! python3 -c 'import ensurepip, venv' 2>/dev/null; then
+        bad "Python virtual environments" "sudo apt install python3-venv"
+    fi
+    # Without these the engine still builds, but gives up direct access to the card's memory and says nothing.
+    if command -v pkg-config >/dev/null && ! pkg-config --exists level-zero; then
+        bad "Level Zero development files" "sudo apt install libze-dev   (from Intel's GPU driver repository)"
+    fi
+    if ! engine_ready || ! env_ready; then
+        local free=$(( $(df --output=avail -B1G "$ROOT" | tail -1) ))
+        (( free >= 15 )) || bad "15 GB of free disk space, without models ($free GB free)" "Free some space, or move this folder to a larger disk."
+    fi
     if python3 -c 'import sys; sys.exit(sys.version_info < (3, 12))' 2>/dev/null; then
         ok "Python 3.12 or newer"
     else
@@ -76,7 +87,8 @@ check() {
 python_env() {
     env_ready && return
     step "Installing Python packages"
-    [[ -x $PY ]] || python3 -m venv "$ROOT/xpu-env"
+    # a venv that failed halfway has a python but no pip
+    "$PY" -m pip --version >/dev/null 2>&1 || python3 -m venv --clear "$ROOT/xpu-env"
     "$PY" -m pip install "$TORCH" --index-url "$TORCH_INDEX"
     "$PY" -m pip install -r "$ROOT/requirements.txt"
 }

@@ -25,7 +25,13 @@ and chat, all in one browser window. The aim is to run models as their authors d
 
 ## Setup
 
-You need a working Intel GPU driver, Python 3.12 or newer and the oneAPI toolkit. Then:
+You need Ubuntu 24.04 or similar, a working Intel GPU driver, the oneAPI toolkit, about 15 GB of free disk space, and these packages:
+
+```bash
+sudo apt install git cmake g++ make curl pkg-config python3-venv libze-dev
+```
+
+`libze-dev` comes from Intel's GPU driver repository. Without it the engine builds, but loses direct access to the card's memory. Then:
 
 ```bash
 ./setup.sh --check   # shows what is ready and what is missing, changes nothing
@@ -34,7 +40,9 @@ You need a working Intel GPU driver, Python 3.12 or newer and the oneAPI toolkit
 
 It installs the Python packages, builds the patched llama.cpp, and adds the service and an app icon. It skips anything that
 is already done, and asks before using sudo. It also offers optional draft models that speed up
-Qwen3-8B and Inkling 2 Mini, and an optional fix for a CPU slowdown. **It has not been run from start to finish on a fresh machine yet.**
+Qwen3-8B and Inkling 2 Mini, and an optional fix for a CPU slowdown. From a fresh copy it took about
+7 minutes on a fast connection and a 56-core CPU. **It has not been run on a freshly installed system yet**, only from a fresh copy
+on the machine it was written on.
 
 Put single-file `.gguf` models in `gguf/` and Hugging Face model folders in `models/`, then open <http://localhost:8001>.
 To do the steps by hand, see the [guide](docs/intel-max-1100-llm-guide.md#building-the-patched-llamacpp) and the

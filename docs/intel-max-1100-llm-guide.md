@@ -432,7 +432,7 @@ cmake --build build -j --target llama-server test-backend-ops
 ONEAPI_DEVICE_SELECTOR=level_zero:gpu build/bin/test-backend-ops test -b SYCL0 -o SHORT_CONV
 ```
 
-The first reply on a new build can pause for several seconds, most likely while the GPU code compiles.
+The first reply on a new build can pause for about half a minute while the GPU code compiles, see Problems to know about.
 
 ## How fast the memory really is
 
@@ -466,7 +466,11 @@ mean the graph needs combining. Profile again after each round. Here the biggest
   the cause is not proven.
 - **GLM-4.7 Flash attention can crash.** `test-backend-ops` aborts in `fattn-tile.hpp` for its layout (head size 576) with
   attention sinks. The crash is in the original code and is not fixed here. The model itself has not been tried.
-- **The first long prompt after loading is slower.** It costs about 0.2 to 1 second extra, once per load (Qwen3-8B Q8_0 2,600 tok/s, then 3,310). The likely cause is the driver compiling the kernels for wide passes on first use; this is not confirmed.
+- **First use of a new install or engine build is slow.** The driver compiles the GPU code when it is first needed and keeps the
+  result in `~/.cache/neo_compiler_cache`. With an empty cache, Qwen3-8B Q4_K_M took about 60 s to load instead of 18 s, and the first
+  reply started after about 33 s. A smaller part, about 0.2 to 1 second, comes back with the first long prompt after every load. The
+  server now runs two short practice prompts while a model loads. The first load ever took 96 s with them and later loads about
+  20 s, and replies then started after 0.03 s. With llama.cpp's own server, send it a short and a long prompt first.
 - **Direct I/O does not work** for loading to this card. `--load-mode dio` falls back to normal reads.
 - **One unexplained PCIe crash.** The machine rebooted once during testing with a fatal PCIe error, and one model weight
   had reached the card damaged earlier that evening. The PyTorch engine now verifies its weights after upload.

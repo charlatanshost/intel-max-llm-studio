@@ -199,9 +199,24 @@ class Engine:
         try:
             self._wait_ready()
             self.context = self._get("/props")["default_generation_settings"]["n_ctx"]
+            self._warm_up()
         except BaseException:
             self.close()
             raise
+
+    def _warm_up(self) -> None:
+        """Practice on a short and a long prompt. The driver compiles the GPU code when it is
+        first needed: over 30 s on a new machine or engine build, about a second per load later.
+        Here that happens while the app shows the model as loading, not in the first reply."""
+        for prompt in ("Count to ten.", "One two three four five six seven. " * 90):
+            try:
+                for _ in self.chat({"messages": [{"role": "user", "content": prompt}],
+                                    "max_tokens": 24, "temperature": 0, "cache_prompt": False}):
+                    pass
+            except (OSError, RuntimeError, http.client.HTTPException) as exc:
+                if not self.alive():
+                    raise RuntimeError("llama-server stopped during its first prompt") from exc
+                return      # a model that cannot chat this way may still work otherwise
 
     def alive(self) -> bool:
         return self.proc.poll() is None
