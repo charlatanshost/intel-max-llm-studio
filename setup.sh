@@ -39,17 +39,17 @@ check() {
         found=1
         ok "Intel card with $(( ($(cat "${d%/device}/lmem_total_bytes") + 536870912) / 1073741824 )) GB of its own memory"
     done
-    (( found )) || bad "Intel Max card with the i915 driver" "Install Intel's GPU driver, then reboot."
+    (( found )) || bad "Intel Max card with Intel's own i915 kernel driver" "Ubuntu's built-in i915 does not run these cards. Install intel-i915-dkms, see the README, then reboot."
     if compgen -G '/dev/dri/renderD*' >/dev/null; then
         local r denied=0
         for r in /dev/dri/renderD*; do [[ -r $r && -w $r ]] || denied=1; done
         if (( denied )); then
-            bad "Permission to use the card" "sudo usermod -aG render,video $USER   then log out and back in"
+            bad "Permission to use the card" "sudo usermod -aG render,video $(id -un)   then log out and back in"
         else
             ok "Permission to use the card"
         fi
     fi
-    if [[ -f $SETVARS ]]; then ok "oneAPI toolkit"; else bad "oneAPI toolkit" "Install it from Intel: compiler, oneMKL and oneDNN."; fi
+    if [[ -f $SETVARS ]]; then ok "oneAPI toolkit"; else bad "oneAPI toolkit" "deploy/ubuntu-packages.sh installs it on Ubuntu 24.04. By hand: Intel's compiler, oneMKL and oneDNN."; fi
     local c
     for c in git cmake make g++ curl python3 pkg-config; do
         command -v "$c" >/dev/null || bad "$c" "sudo apt install $c"
@@ -59,7 +59,7 @@ check() {
     fi
     # Without these the engine still builds, but gives up direct access to the card's memory and says nothing.
     if command -v pkg-config >/dev/null && ! pkg-config --exists level-zero; then
-        bad "Level Zero development files" "sudo apt install libze-dev   (from Intel's GPU driver repository)"
+        bad "Level Zero development files" "deploy/ubuntu-packages.sh installs them. By hand: sudo apt install libze-dev, from Intel's GPU driver repository."
     fi
     if ! engine_ready || ! env_ready; then
         local free=$(( $(df --output=avail -B1G "$ROOT" | tail -1) ))
@@ -179,4 +179,8 @@ drafter inkling-2-mini Inkling-2-Mini "It makes Inkling 2 Mini reply about 20% f
 service
 clock
 icon
-printf '\nDone. Open Local LLM Studio from your apps, or go to http://localhost:8001\n'
+if [[ -f $UNIT ]]; then
+    printf '\nDone. Open Local LLM Studio from your apps, or go to http://localhost:8001\n'
+else
+    printf '\nDone. Once the server is running, go to http://localhost:8001\n'
+fi

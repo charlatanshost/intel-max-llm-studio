@@ -25,13 +25,31 @@ and chat, all in one browser window. The aim is to run models as their authors d
 
 ## Setup
 
-You need Ubuntu 24.04 or similar, a working Intel GPU driver, the oneAPI toolkit, about 15 GB of free disk space, and these packages:
+You need Ubuntu 24.04, about 15 GB of free disk space for the app, 5 GB for Intel's toolkit, and more for models.
+
+**1. Packages.** This adds Intel's source for GPU libraries, then installs those, the build tools and the parts of the oneAPI toolkit
+the engine needs, in the versions we tested. It asks for your password:
 
 ```bash
-sudo apt install git cmake g++ make curl pkg-config python3-venv libze-dev
+deploy/ubuntu-packages.sh
 ```
 
-`libze-dev` comes from Intel's GPU driver repository. Without it the engine builds, but loses direct access to the card's memory. Then:
+**2. The kernel driver.** Max cards need Intel's own i915 driver, `intel-i915-dkms`. It is built for the kernel you run and replaces the
+i915 that comes with Ubuntu, which does not run these cards. If your card already works, skip this step. Otherwise:
+
+```bash
+sudo apt install linux-headers-$(uname -r) intel-i915-dkms intel-fw-gpu
+sudo apt-mark hold linux-generic linux-image-generic linux-headers-generic
+sudo reboot
+```
+
+- Our test machine runs Ubuntu's 6.8.0-146 kernel with driver 1.25.2.57.250224.65. That is the newest kernel we could use with this driver.
+- The second line holds back kernel updates, so that an update cannot leave the card without a driver. It also holds back kernel
+  security fixes, so check now and then whether the driver supports a newer kernel.
+- With Secure Boot on, the driver has to be signed with a key your machine trusts. The install asks you to set one up.
+- We have not tested this step on a new machine: the driver was already working on ours.
+
+**3. The app.**
 
 ```bash
 ./setup.sh --check   # shows what is ready and what is missing, changes nothing
@@ -40,9 +58,13 @@ sudo apt install git cmake g++ make curl pkg-config python3-venv libze-dev
 
 It installs the Python packages, builds the patched llama.cpp, and adds the service and an app icon. It skips anything that
 is already done, and asks before using sudo. It also offers optional draft models that speed up
-Qwen3-8B and Inkling 2 Mini, and an optional fix for a CPU slowdown. From a fresh copy it took about
-7 minutes on a fast connection and a 56-core CPU. **It has not been run on a freshly installed system yet**, only from a fresh copy
-on the machine it was written on.
+Qwen3-8B and Inkling 2 Mini, and an optional fix for a CPU slowdown. It took about 7 minutes on
+a fast connection and a 56-core CPU. The first time you load a model takes longer, about a minute and a half for Qwen3-8B, because
+the card's driver compiles and saves its programs.
+
+Steps 1 and 3 were tested in a clean Ubuntu 24.04 container: the packages, the build, a chat on the card, and the service, including
+starting again after a restart. The service was tested without the card. A container uses the kernel of the machine it runs on, so
+step 2 was not part of that test.
 
 Put single-file `.gguf` models in `gguf/` and Hugging Face model folders in `models/`, then open <http://localhost:8001>.
 To do the steps by hand, see the [guide](docs/intel-max-1100-llm-guide.md#building-the-patched-llamacpp) and the
