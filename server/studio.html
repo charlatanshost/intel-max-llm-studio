@@ -123,6 +123,7 @@
   #kinds button[aria-pressed=true] { background: var(--raise); border-color: var(--accent); }
   #filters { display: flex; flex-wrap: wrap; gap: 10px; align-items: end; } #filters label { font-size: 13px; flex: 1 1 150px; max-width: 230px; }
   .inline { display: flex; gap: 10px; align-items: end; flex-wrap: wrap; } .inline label { font-size: 13px; width: 120px; }
+  details.speed { font-size: 12.5px; color: var(--muted); margin-top: 4px; } details.speed summary { cursor: pointer; } details.speed p { margin: 8px 0; } details.speed table { font-variant-numeric: tabular-nums; }
   #toast { position: fixed; bottom: 42px; left: 50%; transform: translateX(-50%); background: var(--fg); color: var(--bg); padding: 8px 16px; border-radius: 8px; max-width: 80vw; z-index: 9; }
   @media (max-width: 900px) {
     #chat, #chat.nochats, #chat.noparams, #chat.nochats.noparams { grid-template-columns: minmax(0,1fr); position: relative; }
@@ -282,7 +283,8 @@ function renderStatus() {
     : picked ? picked + (up === picked ? '' : ' (not loaded)') : s.models.length ? 'Select a model to load' : 'No models installed';
   $('pbar').style.width = l ? Math.min(96, 100 * l.elapsed / (times[l.name] || (loadsFast(l.name) ? 15 : 90))) + '%' : '0';
   $('eject').hidden = !up || !!l; $('eject').title = up ? 'Unload ' + up : '';
-  $('f_state').textContent = l ? 'Loading' : up ? up + ' ready' : 'No model loaded';
+  const c = s.checking;
+  $('f_state').textContent = l ? 'Loading' : up ? up + ' ready' + (c && c.name === up ? `, checking speed ${Math.round(100 * c.done / c.total)}% (you can chat)` : '') : 'No model loaded';
   $('f_speed').textContent = s.throughput.last ? `Last reply ${s.throughput.last.tok_s} tok/s` : '';
   $('f_disk').textContent = gb(s.disk_free) + ' disk free';
   $('thinkrow').hidden = !(model() && model().can_toggle_thinking);
@@ -549,15 +551,36 @@ $('preset').onclick = () => { cur.params = {}; save(); renderParams(); };
 
 /* ---------- models ---------- */
 let modelsKey = '';
+const speedOpen = new Set();       // models whose speed details are open
+const OPS = {MUL_MAT: 'Multiply', MUL_MAT_ID: 'Multiply experts', FLASH_ATTN_EXT: 'Attention', SOFT_MAX: 'Softmax', GET_ROWS: 'Look up rows', SET_ROWS: 'Store rows', CPY: 'Copy', CONT: 'Copy', ADD: 'Add', MUL: 'Scale', RMS_NORM: 'Normalize', ROPE: 'Position', GATED_DELTA_NET: 'Linear attention', SSM_CONV: 'Convolution', ARGSORT: 'Sort', TOP_K: 'Pick the largest', CONCAT: 'Join'};
+function speedEl(m) {
+  const c = stats.checking, s = m.speed;
+  if (c && c.name === m.name) return h('div', {className: 'sub num', textContent: `Checking speed, ${Math.round(100 * c.done / c.total)}%. It waits while you chat.`});
+  const again = m.loaded && m.engine === 'llama.cpp' && h('button', {className: 'bare', textContent: s ? 'Check again' : 'Check speed', disabled: !!c, onclick: async () => { const d = await post('/admin/speedcheck', {name: m.name}); if (!d.ok) toast(d.error); tick(); }});
+  if (!s) return again ? h('div', {}, again) : null;
+  if (s.error) return h('div', {className: 'sub'}, h('span', {style: 'color:var(--warn)', textContent: s.error + ' '}), again);
+  const pct = v => v > 0 ? `${v}% faster` : v < 0 ? `${-v}% slower` : 'no change';
+  const row = (...cells) => h('tr', {}, ...cells.map(t => h('td', {textContent: t})));
+  const table = (head, rows) => h('div', {className: 'tw'}, h('table', {}, h('tr', {}, ...head.map(t => h('th', {textContent: t}))), ...rows));
+  const d = h('details', {className: 'speed', open: speedOpen.has(m.name), ontoggle: () => d.open ? speedOpen.add(m.name) : speedOpen.delete(m.name)},
+    h('summary', {className: 'num', textContent: `Speed on this card: replies ${s.reply} tok/s, prompts ${s.prompt.toLocaleString()} tok/s`}),
+    s.warning && h('p', {style: 'color:var(--warn)', textContent: s.warning}),
+    h('p', {textContent: 'What each speedup does for this model. Studio keeps the ones that help.'}),
+    table(['Speedup', 'Replies', 'Prompts', 'Used'], s.speedups.map(x => row(x.name, pct(x.reply), pct(x.prompt), x.off ? 'No' : 'Yes'))),
+    s.steps && h('p', {textContent: `Where the time of a reply goes: ${s.steps.per_token.toLocaleString()} steps for each token. ${s.steps.short_share}% of the time is in very short steps, which could be combined.`}),
+    s.steps && table(['Step', 'Times per token', 'Each', 'Share'], s.steps.top.map(x => row(`${OPS[x.op] || x.op.toLowerCase().replaceAll('_', ' ')} (${x.name})`, x.per_token, x.us + ' µs', x.share + '%'))),
+    h('p', {textContent: 'Checked ' + new Date(s.at * 1000).toLocaleString() + '. Timing each step slows the model down, so use the shares, not the exact times.'}), again);
+  return d;
+}
 function renderModels() {
   if (!stats) return;
-  const key = JSON.stringify([stats.models, stats.loading?.name, stats.disk_free >> 20]);
+  const key = JSON.stringify([stats.models, stats.loading?.name, stats.disk_free >> 20, stats.checking]);
   if (key === modelsKey && $('mlist').children.length) return;   // keep focus between polls
   modelsKey = key;
   $('msum').textContent = `${stats.models.length} installed, ${gb(stats.models.reduce((a, m) => a + m.size, 0))} on disk, ${gb(stats.disk_free)} free. One model is loaded at a time.`;
   $('mlist').replaceChildren(...stats.models.map(m => {
     const facts = [m.engine === 'llama.cpp' ? 'Compressed (GGUF)' + (m.device ? ', on the ' + m.device : '') : m.engine === 'max' ? 'Full size, tuned for the Max 1100' : 'Full size', m.arch, m.context && m.context.toLocaleString() + ' token context', m.layers && m.layers + ' layers', gb(m.size)].filter(Boolean).join(', ');
-    return h('div', {className: 'item'}, h('div', {}, h('b', {textContent: m.name}), m.loaded && h('span', {className: 'tag ok', textContent: 'Loaded'}), m.custom_code && h('span', {className: 'tag warn', textContent: 'Runs its own code', title: 'This model ships Python code that runs on this machine when loaded'}), h('div', {className: 'sub', textContent: facts}), h('div', {className: 'sub mono', textContent: m.path})),
+    return h('div', {className: 'item'}, h('div', {}, h('b', {textContent: m.name}), m.loaded && h('span', {className: 'tag ok', textContent: 'Loaded'}), m.custom_code && h('span', {className: 'tag warn', textContent: 'Runs its own code', title: 'This model ships Python code that runs on this machine when loaded'}), h('div', {className: 'sub', textContent: facts}), h('div', {className: 'sub mono', textContent: m.path}), speedEl(m)),
       h('div', {className: 'go'}, h('button', {className: m.loaded ? '' : 'pri', textContent: m.loaded ? 'Eject' : 'Load', disabled: !!stats.loading, onclick: () => m.loaded ? eject(m.name) : load(m.name)}),
         h('button', {textContent: 'Delete', disabled: m.loaded || !!stats.loading, onclick: async () => { if (!confirm(`Delete ${m.name} (${gb(m.size)}) from disk? To use it again you would have to download it again.`)) return; const d = await post('/admin/delete', {name: m.name}); toast(d.ok ? m.name + ' deleted' : d.error); tick(); }})));
   }));

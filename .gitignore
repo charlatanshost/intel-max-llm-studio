@@ -14,3 +14,6 @@ __pycache__/
 .webui_secret_key
 # This machine's own choice of who can connect.
 /server/listen-address
+# Written while the app runs.
+/server/speed-checks.json
+/server/llama-server.control*

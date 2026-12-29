@@ -12,6 +12,8 @@ driver step has not been done on a new machine.
 - Finding and downloading models: 40 popular ones and Hugging Face search, checked against the card's memory, with filters for type,
   format, size and family. We have only tested the models marked "Tested on the Max"
 - Compressed GGUF models through llama.cpp, with a patch that speeds up its Intel backend
+- A speed check the first time a GGUF model loads: it measures the model, switches off any speedup that slows it down or changes
+  its answers, and shows which steps take the most time. It takes about 15 to 60 seconds in the background and waits while you chat
 - Full-size Qwen3 and Ouro through a faster PyTorch engine, and other Hugging Face models through the standard one
 
 | Model | Format | Reply speed on a Max 1100 | Reading a long prompt |

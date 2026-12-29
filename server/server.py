@@ -28,6 +28,7 @@ import threading
 import time
 import uuid
 from collections import deque
+from contextlib import contextmanager
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -43,6 +44,7 @@ import catalog as hub
 import gguf_engine
 import max_card
 import max_engine
+import speedcheck
 from transformers import (
     AutoConfig,
     AutoModelForCausalLM,
@@ -224,6 +226,79 @@ def _engine_memory() -> tuple[int, int]:
     return _mem_cache["used"], torch.xpu.get_device_properties(0).total_memory
 
 
+# ---------- speed check ----------
+_checking: dict = {}                # {name, done, total} while a speed check runs
+_chats_waiting = 0                  # chats running or waiting for the model
+_last_chat = 0.0
+_chat_count_lock = threading.Lock()
+QUIET = 5                           # seconds without a chat before the check goes on
+
+
+class _chat_turn:
+    """Holds the model for one chat. The speed check stays out of the way meanwhile."""
+
+    def __enter__(self):
+        global _chats_waiting
+        with _chat_count_lock:
+            _chats_waiting += 1
+        _gen_lock.acquire()
+
+    def __exit__(self, *_):
+        global _chats_waiting, _last_chat
+        _gen_lock.release()
+        with _chat_count_lock:
+            _chats_waiting -= 1
+            _last_chat = time.time()
+
+
+def start_speed_check(name: str, engine, path: Path) -> bool:
+    """Check this model in the background. False if one is running already."""
+    with _chat_count_lock:
+        if _checking:
+            return False
+        _checking.update(name=name, done=0, total=1)
+
+    @contextmanager
+    def turn():
+        while True:
+            while _chats_waiting or time.time() - _last_chat < QUIET:
+                if _loaded.get(name) is not engine:
+                    raise speedcheck.Interrupted("unloaded")
+                time.sleep(0.2)
+            with _gen_lock:
+                if _loaded.get(name) is not engine:
+                    raise speedcheck.Interrupted("unloaded")
+                if not _chats_waiting:
+                    yield
+                    return
+
+    def work():
+        t0 = time.time()
+        try:
+            result = speedcheck.check(
+                engine, turn, lambda done, total: _checking.update(done=done, total=total))
+            speedcheck.save(path, gguf_engine.SYCL_BIN, result)
+            engine.switches = result["switches"]
+            engine.set_switches(engine.switches)
+            log("speed", f"{name}: replies {result['reply']} tok/s, prompts {result['prompt']} tok/s, "
+                         f"checked in {time.time() - t0:.0f}s")
+        except speedcheck.Interrupted as exc:
+            if _loaded.get(name) is engine and not engine.alive():
+                # Saved, so that it is not tried again at every load.
+                speedcheck.save(path, gguf_engine.SYCL_BIN, {
+                    "at": time.time(), "switches": {}, "error": "The engine stopped during the check."})
+                log("error", f"{name}: the engine stopped during the speed check")
+            else:
+                log("speed", f"{name}: speed check not finished: {exc}")
+        except Exception as exc:                                 # noqa: BLE001
+            log("error", f"{name}: speed check failed: {exc}")
+        finally:
+            _checking.clear()
+
+    threading.Thread(target=work, daemon=True).start()
+    return True
+
+
 def _unload_locked(name: str) -> None:
     if name in _loaded:
         entry = _loaded.pop(name)
@@ -266,7 +341,11 @@ def get_model(name: str):
         finally:
             _loading.clear()
         log("model", f"loaded {name} in {time.time() - t_load:.0f}s")
-        return _loaded[name]
+        entry = _loaded[name]
+        if isinstance(entry, gguf_engine.Engine) and os.environ.get("SPEED_CHECK") != "0" \
+                and not speedcheck.saved(models[name], gguf_engine.SYCL_BIN):
+            start_speed_check(name, entry, models[name])
+        return entry
 
 
 def _load(name: str, path: str):
@@ -275,7 +354,9 @@ def _load(name: str, path: str):
         _unload_locked(other)
 
     if path.endswith(".gguf"):
-        return gguf_engine.Engine(Path(path), Path(__file__).parent / "llama-server.log")
+        found = speedcheck.saved(Path(path), gguf_engine.SYCL_BIN) or {}
+        return gguf_engine.Engine(Path(path), Path(__file__).parent / "llama-server.log",
+                                  found.get("switches"))
 
     if max_engine.supports(Path(path)):
         return max_engine.MaxEngine(Path(path))
@@ -403,6 +484,7 @@ def stats():
         "loading": ({"name": _loading.get("name"), "phase": _loading.get("phase"),
                      "elapsed": round(time.time() - _loading.get("started", time.time()), 1)}
                     if _loading else None),
+        "checking": dict(_checking) or None,
         "uptime_seconds": int(time.time() - _started_at),
         "throughput": {
             "last": _recent[-1] if _recent else None,
@@ -418,6 +500,7 @@ def stats():
                 "loaded": n in _loaded,
                 "path": str(p),
                 **describe(p),
+                "speed": speedcheck.saved(p, gguf_engine.SYCL_BIN) if p.suffix == ".gguf" else None,
                 # A loaded GGUF reports the context that actually fitted.
                 **({"context": e.context, "device": gguf_engine.LABEL}
                    if isinstance(e := _loaded.get(n), gguf_engine.Engine) else {}),
@@ -722,6 +805,17 @@ def admin_load(name: str):
             "load_seconds": round(time.time() - t0, 1), "loaded": sorted(_loaded)}
 
 
+@app.post("/admin/speedcheck")
+def admin_speedcheck(name: str):
+    """Check a loaded GGUF model's speed again."""
+    engine, path = _loaded.get(name), discover().get(name)
+    if not isinstance(engine, gguf_engine.Engine) or not path:
+        return {"ok": False, "error": "Load the model first. Only GGUF models can be checked."}
+    if not start_speed_check(name, engine, path):
+        return {"ok": False, "error": "A speed check is already running"}
+    return {"ok": True}
+
+
 @app.post("/admin/unload")
 def admin_unload(name: str):
     if name not in _loaded:
@@ -1013,7 +1107,7 @@ def chat(req: ChatRequest):
 
     if engine and not req.stream:
         parts, done = [], {}
-        with _gen_lock:
+        with _chat_turn():
             t0 = time.time()
             try:
                 for kind, item in engine.chat(_engine_body(req)):
@@ -1046,7 +1140,7 @@ def chat(req: ChatRequest):
             }) + "\n\n"
 
         def gen_engine():
-            with _gen_lock:
+            with _chat_turn():
                 t0, pieces, upstream = time.time(), 0, engine.chat(_engine_body(req))
                 finished = False
                 try:
@@ -1070,7 +1164,7 @@ def chat(req: ChatRequest):
                                     f"{time.time() - t0:.1f}s (stopped by client)")
 
         def gen():
-            with _gen_lock:
+            with _chat_turn():
                 try:
                     inputs, kwargs = _prepare(req, tok, model)
                 except Exception as exc:                         # noqa: BLE001
@@ -1146,7 +1240,7 @@ def chat(req: ChatRequest):
 
         return StreamingResponse(guarded(), media_type="text/event-stream")
 
-    with _gen_lock:
+    with _chat_turn():
         inputs, kwargs = _prepare(req, tok, model)
         t0 = time.time()
         with torch.no_grad():

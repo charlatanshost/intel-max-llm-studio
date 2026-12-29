@@ -15,6 +15,7 @@ NVIDIA card in this machine, even though it is faster for a single chat.
 
 import http.client
 import json
+import math
 import os
 import re
 import socket
@@ -30,9 +31,10 @@ GGUF_DIR = Path(os.environ.get("GGUF_DIR", ROOT / "gguf"))
 # position into the cache, repeatable oneDNN. build-situ is the same without the last two speedups.
 # build-bias: all of the above, faster prompts and Inkling's position bias inside flash attention
 # build-wide: all of the above, Inkling's controllers and convolutions combined for long passes, wide XMX launches
-# Fallbacks, newest first: build-bias, build-prompt (no position bias in flash attention), build-conv (results vary slightly per run), build-mix (no convolutions), build-dev (no layer
+# build-check: all of the above, and speed switches that can change while a model is loaded
+# Fallbacks, newest first: build-wide, build-bias, build-prompt (no position bias in flash attention), build-conv (results vary slightly per run), build-mix (no convolutions), build-dev (no layer
 # mixing), build-next (small-multiply kernel only), build-sycl (none of them)
-SYCL_BIN = ROOT / "llama.cpp/build-wide/bin/llama-server"
+SYCL_BIN = ROOT / "llama.cpp/build-check/bin/llama-server"
 SETVARS = "/opt/intel/oneapi/setvars.sh"
 LABEL = "Max 1100"
 # Ouro caches every loop separately, about 1.6 MB per token of context, so its
@@ -182,8 +184,13 @@ class _InklingThoughts:
 class Engine:
     """One running llama-server."""
 
-    def __init__(self, path: Path, log_path: Path):
+    def __init__(self, path: Path, log_path: Path, switches: dict | None = None):
         self.path = path
+        # Speed settings found by speedcheck.py. The engine reads this file while it runs.
+        self.switches = dict(switches or {})
+        self.control = log_path.with_name("llama-server.control")
+        self.steps_file = log_path.with_name("llama-server.control.steps")
+        self.set_switches(self.switches)
         self.log_path = log_path
         self.arch = describe(path)["arch"]
         with socket.socket() as s:
@@ -212,6 +219,7 @@ class Engine:
         # Multiplies all experts of a pass in one launch on the matrix units, in bf16.
         # llama.cpp's default here (F32) runs them one at a time.
         env.setdefault("GGML_SYCL_DYNAMIC_PRECISION", "BF16")
+        env["GGML_SYCL_CONTROL"] = str(self.control)
         cmd = ["bash", "-c", f'source {SETVARS} >/dev/null 2>&1; exec "$0" "$@"',
                str(SYCL_BIN), *args]
         with open(log_path, "w") as log:
@@ -239,6 +247,32 @@ class Engine:
                 if not self.alive():
                     raise RuntimeError("llama-server stopped during its first prompt") from exc
                 return      # a model that cannot chat this way may still work otherwise
+
+    def set_switches(self, switches: dict, profile: bool = False) -> None:
+        """Change speed settings from the next pass on. Anything not named is at its default."""
+        lines = [f"{k} {v}" for k, v in switches.items()] + (["PROFILE 1"] if profile else [])
+        tmp = self.control.with_suffix(".tmp")
+        tmp.write_text("\n".join(lines) + "\n")
+        os.replace(tmp, self.control)
+
+    def complete(self, prompt: str, tokens: int, probs: int = 0, cache: bool = False) -> dict:
+        """Continue a text without a chat template, for measuring. Always the likeliest word."""
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=120)
+        try:
+            conn.request("POST", "/completion", json.dumps({
+                "prompt": prompt, "n_predict": tokens, "temperature": 0, "ignore_eos": True,
+                "cache_prompt": cache, "n_probs": probs}), {"Content-Type": "application/json"})
+            r = conn.getresponse()
+            body = r.read()
+        finally:
+            conn.close()
+        if r.status != 200:
+            raise RuntimeError(_message(body))
+        d = json.loads(body)
+        words = [{"id": w["id"], "p": {t["id"]: math.exp(t["logprob"]) for t in w["top_logprobs"]}}
+                 for w in d.get("completion_probabilities") or []]
+        return {"text": d["content"], "words": words, "reply": d["timings"]["predicted_per_second"],
+                "prompt": d["timings"]["prompt_per_second"]}
 
     def alive(self) -> bool:
         return self.proc.poll() is None

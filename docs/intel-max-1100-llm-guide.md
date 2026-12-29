@@ -417,6 +417,37 @@ the same bug on 2026-12-25 (#35708), after the commit listed above.
    With the matrix units on, all 6,312 matrix-multiply cases pass, including the fused and mixture-of-experts ones.
 4. **Other models.** Qwen3 and Ouro are rerun on every new build.
 
+## The automatic speed check
+
+The first time a GGUF model is loaded, the server checks it in the background and saves the result. It runs again when the model
+file or the engine changes. Code: [speedcheck.py](../server/speedcheck.py), with [a test](../server/tests/speedcheck_test.py) that needs no GPU.
+
+1. **Answers.** It compares the probabilities of 32 words after each of three prompts, with every switchable speedup on and with
+   all of them off. The same maths in another order always moves these a little, so it also measures how far they move when a prompt
+   is read in two parts, with the speedups off. The limit is twice that, or 0.03 if that is larger. Past the limit, the switchable
+   speedups are turned off for that model.
+2. **Speed.** It times a reply and a long prompt with each speedup switched off in turn, using the same texts for every setting. A speedup
+   is only dropped if the model is at least 5% faster without it in all four rounds, and still passes the answer check.
+3. **Slow steps.** It times every step of a short reply and lists the largest.
+
+| Model | Change in answers | Limit | Time taken |
+|---|---|---|---|
+| Qwen3-8B Q4_K_M | 0.005 | 0.030 | 15 s |
+| Qwen3-8B Q8_0 | 0.004 | 0.030 | 18 s |
+| Ouro 2.6B Thinking Q8_0 | 0.003 | 0.030 | 61 s |
+| Inkling 2 Mini Q8_0 | 0.013 | 0.034 | 51 s |
+| Qwen4-35B-A3B Q4_K_M | 0.019 | 0.057 | 40 s |
+
+For comparison, changing one word in each prompt moved Qwen3-8B by 0.08 (4-bit) and 0.11 (8-bit). This is a quick check for clear
+faults, not a replacement for the tests above. The default settings were kept on all five models.
+
+It only chooses between speedups that already exist. It cannot write a combined kernel for a new kind of model, but its list of slow steps
+shows where one is needed. Reply speeds here include the draft model, if there is one, and an easy text, so they can be higher than in a chat.
+
+The engine reads the settings from the file named in `GGML_SYCL_CONTROL`, one `NAME VALUE` per line, and picks up changes while it
+runs. `PROFILE 1` in that file times each step and writes the totals to `<file>.steps`. Set `SPEED_CHECK=0` to turn the automatic
+check off.
+
 ## Building the patched llama.cpp
 
 The patch is [ouro-llama.cpp.patch](../server/ouro-llama.cpp.patch). It contains Ouro support as well as the speed work.
@@ -489,7 +520,7 @@ separate, and each optimization has to be ported. The plan for closing that gap:
 1. Port the combined kernels that `ggml-cuda` has and `ggml-sycl` lacks, starting with those that help the most models.
    See [the list](cuda-shortcuts-missing-on-intel.md).
 2. Combine chains of small element-wise steps automatically, so new models benefit without hand-written kernels.
-3. Compile GPU code and test safe settings the first time a model is loaded, so the first long prompt is fast too.
+3. Compile GPU code and test safe settings the first time a model is loaded. Done, see The automatic speed check.
 4. Offer the general fixes to llama.cpp: the matrix-unit path for Max cards, the single- and few-token attention kernel, the small-product kernel and deterministic oneDNN first, since they
    are not tied to one model.
 
