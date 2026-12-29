@@ -38,7 +38,7 @@ CUDA also combines runs of more than two adds, and runs of multiplies.
 - RMS norm with multiply, add or scale
 - Pairs of adds, and an activation followed by a multiply
 - State-space convolution with SiLU, and gated delta net with its cache write
-- With this project's patch: Inkling's loop controllers, layer mixing (one token at a time), short convolutions, the expert output sum, expert selection with a routing bias, the SiTU activation, and single-token attention that reads the value cache without copying it
+- With this project's patch: Inkling's loop controllers, layer mixing (any number of tokens), short convolutions, the expert output sum, expert selection with a routing bias, the SiTU activation, and single-token attention that reads the value cache without copying it
 
 ## Why this order
 

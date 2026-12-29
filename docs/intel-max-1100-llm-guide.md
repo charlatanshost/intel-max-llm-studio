@@ -88,7 +88,20 @@ f32 products of this shape.
 
 **Loop controllers.** Each controller was a chain of about 12 kernels, run 96 times per token. It is now two kernels.
 
-**Layer mixing.** Attention over earlier layers' outputs, about six kernels each. It is now two. Single-token only.
+**Layer mixing.** Attention over earlier layers' outputs, about six kernels each. It is now two, for any number of
+tokens per pass. The first version only handled one token. With more, the engine went back to a loop over the tokens, which also
+slowed prompt reading:
+
+| Inkling 2 Mini, Q8_0, with the grouped expert setting below | One token only | Any number of tokens |
+|---|---|---|
+| Reading a 4,850-token prompt | 397 tok/s | 606 tok/s |
+| Reading a 9,700-token prompt | 388 tok/s | 589 tok/s |
+| Pass of 2 tokens | 43.1 ms | 40.8 ms |
+| Pass of 5 tokens | 60.9 ms | 56.1 ms |
+| Pass of 8 tokens | 75.7 ms | 68.6 ms |
+| Perplexity, passes of 512 / 8 / 5 tokens | 3.4853 / 3.4873 / 3.4886 | 3.4855 / 3.4872 / 3.4848 |
+
+All 48 test cases pass, from 1 to 512 tokens: 45 combined, and 3 with too many states correctly not.
 
 **Short convolutions.** 192 per token, each a chain of about six kernels that also stores state for the next token. Each
 is now one kernel. This is a port of the CUDA backend's version.
@@ -215,7 +228,7 @@ Studio sets this for you. Set the variable yourself to override it.
 | Pass of 2 tokens | 57.6 ms | 43.3 ms |
 | Pass of 5 tokens | 85.9 ms | 61.0 ms |
 | Pass of 8 tokens | 112.8 ms | 75.8 ms |
-| Reading a 1,470-token prompt | 322 tok/s | 393-415 tok/s |
+| Reading a 1,470-token prompt (before layer mixing was combined for several tokens) | 322 tok/s | 393-415 tok/s |
 | Perplexity, 512-token passes | 3.4847 | 3.4853 |
 
 All 6,312 matrix-multiply cases pass with it. Perplexity over 8-token passes was 3.4873 with BF16; the F32 run was cut
@@ -240,8 +253,11 @@ cost time. `--spec-draft-p-min` makes the drafter stop guessing once its confide
 | Question on a 4,850-token text | 31.8 | 30.9 | 31.5 | 38.0 | 37.3 |
 | Question on a 9,700-token text | 30.8 | 28.4 | 29.5 | 32.2 | 36.1 |
 
-The app uses 7 guesses with a limit of 0.7, the only one tried that was not slower than no drafting on any question. A limit of
-0.5 was about 1% faster overall. These are single 200-token replies at temperature 0, so differences of a few percent may be
+The app uses 7 guesses with a limit of 0.7, the only one tried that was not slower than no drafting on any question in this run.
+A limit of 0.5 was about 1% faster overall. This table was measured before layer mixing was combined for several tokens. With that
+in place the average stayed at about 43 tok/s: small rounding differences changed the wording, and with it how many guesses were
+accepted. Six questions got 3-12% faster, the short story fell to 37.3, and the question on the 4,850-token text fell to 30.5,
+just below the 31.5 without drafting. So drafting helps on average, but not on every reply. These are single 200-token replies at temperature 0, so differences of a few percent may be
 noise. Longer chats and higher temperatures are not tested. `DRAFT_SETTINGS` in
 [gguf_engine.py](../server/gguf_engine.py) holds the numbers.
 

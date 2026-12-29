@@ -29,7 +29,7 @@ GGUF_DIR = Path(os.environ.get("GGUF_DIR", ROOT / "gguf"))
 # position into the cache, repeatable oneDNN. build-situ is the same without the last two speedups.
 # Fallbacks, newest first: build-conv (results vary slightly per run), build-mix (no convolutions), build-dev (no layer
 # mixing), build-next (small-multiply kernel only), build-sycl (none of them)
-SYCL_BIN = ROOT / "llama.cpp/build-multi/bin/llama-server"
+SYCL_BIN = ROOT / "llama.cpp/build-mixt/bin/llama-server"
 SETVARS = "/opt/intel/oneapi/setvars.sh"
 LABEL = "Max 1100"
 # Ouro caches every loop separately, about 1.6 MB per token of context, so its
