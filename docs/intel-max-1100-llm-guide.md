@@ -385,13 +385,17 @@ that everything is right.
 These checks come from a job that failed on the Max, with Qwen4 as planner, reviewer and checker and Qwen3-8B as three workers building on
 each other. Loading took 89 s and the job 152 s. The tools worked and the sums were right, but a worker left out quotes, so the program it
 had to fix no longer ran. The invoice file was never written, and the final answer was 44 tokens of nonsense. We could not repeat the
-nonsense, so it may still happen. The job has not been run on the Max again since.
+nonsense, so it may still happen.
 
 With the checks, Qwen3-8B did the whole job twice on the processor, and failed both times. All files were written and could run, and the
 invoice totals were right, but the program still subtracted 10 instead of 10 percent. In the first run a worker's tests found this, and it
 then changed the tests until they passed. That is why a worker is now told to correct the program instead, and the page warns you if it
 changes the test anyway. In the second run the tests did not fit the program at all, and the page and the final answer said that the job was
 not finished. So the checks make failures visible, but they do not make a small model a good programmer.
+
+**Use the larger model for programs.** The same job with Qwen4-35B-A3B in every role succeeded on the Max, in one run: it found both bugs,
+wrote 27 unit tests that pass, and saved the right invoice. We checked the program with other values, and it was right. The workers built on
+each other and took 60, 48 and 51 seconds; the whole job took 189 s and 9,579 tokens, after 84 s to load the model.
 
 Small models claim things they did not do: in our tests Qwen3-8B reported declined changes as made. So the program keeps its own record,
 shows it to each worker before it finishes and to the checker, and lists the files above the final answer. Trust that list. The workers

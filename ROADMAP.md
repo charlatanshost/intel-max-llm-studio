@@ -14,7 +14,7 @@ The aim stays the same: run models as their authors designed them, as fast as a 
 - [x] Saved runs: each run is kept on the computer, to open it again, compare it with others or run its plan again
 - [x] Running programs: workers can test the code they write, in a sealed container without internet access. Python only
 - [x] A list of what is not finished, made by the program and not by a model
-- [ ] Repeat the file and program job on a Max card with these checks
+- [x] Repeat the file and program job on a Max card with these checks. Qwen4 did it right in one run
 - [ ] More in the container, such as pytest, NumPy, a C compiler or Node.js
 - [ ] A calculator for the reviewer. Only workers with a folder have one now
 
