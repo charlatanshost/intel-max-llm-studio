@@ -674,6 +674,18 @@ programs using it and Studio's last actions to `server/card.log`, and forces eve
 freeze. Ten times a second it also checks whether the card is being slowed down, and why.
 `deploy/card-log.service` starts it with the computer. `card-log.py run COMMAND` saves a command before running it.
 
+### Short slowdowns at the peak-power limit
+
+When a model starts working, the card can report `prochot`, sometimes with `pl4`, and drop from 1,550 to about 1,400 MHz for
+0.1 to 0.3 seconds. We logged five of these in one short session, about 0.8 seconds in total, with the card below 50 C.
+
+The likely reason is the limit on short power peaks. Intel's datasheet (document 817799) gives the Max 1100 a TDP of 300 W and
+a programmable peak of 1.2 to 2.0 times that, 1.52 by default. On the test card the driver's `curr1_crit` reads 37.8 A, which
+is about 453 W if the supply is 12 V, or 1.51 times the TDP. The slowdowns cost almost no speed, and the replies averaged about
+240 W or less, so we left the limit alone. Raising it does not raise the 300 W sustained limit, and it allows spikes of up to
+600 W that the power supply must handle. PROCHOT can also come from outside the GPU chip, and the log cannot tell which.
+We have found no link between these slowdowns and the freezes above.
+
 ## Why new models start slow on Intel
 
 llama.cpp's AMD backend is built from the CUDA source, so it inherits most CUDA optimizations. The SYCL backend is

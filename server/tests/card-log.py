@@ -10,7 +10,7 @@ when that starts and ends.
 
 Every line is forced onto the disk before the next one starts. It runs no model and changes no
 setting. The numbers come from files the driver provides. Only the card's temperature needs
-xpu-smi, which talks to the card, so it is read once a minute and only while the card is in use.
+xpu-smi, which wakes the card, so it is read once a minute and only while a model is working.
 --no-temperature turns that off.
 """
 
@@ -29,7 +29,7 @@ STUDIO = "http://127.0.0.1:8001/admin/events"
 LIMIT = 20_000_000          # then the log starts over and one older part is kept
 EVERY = 5                   # seconds
 FAST = 0.1                  # seconds between checks for a slowdown
-IN_USE = 200 * 2 ** 20      # memory taken before the card counts as in use
+IN_USE = 2 ** 30            # memory taken before a model counts as loaded; Studio alone keeps 0.5 GB
 
 _lock = threading.Lock()
 
@@ -158,6 +158,11 @@ class Watch(threading.Thread):
             time.sleep(FAST)
 
 
+def heat_due(used: int, awake: bool, since: float) -> bool:
+    """Whether to read the temperature: never when that would wake a sleeping card."""
+    return used > IN_USE and awake and since > 60
+
+
 def card_users() -> dict[int, str]:
     """This user's programs that have the card open."""
     out = {}
@@ -232,11 +237,12 @@ def log_forever(temperatures: bool) -> None:
         used = card.used()
         ram = {k: v for k, v in (s.split(":") for s in read("/proc/meminfo").splitlines())}
         heat = number(cpu / "temp1_input") if cpu else None
+        awake = bool(watch.clocks)
         write("card", f"{used / 2 ** 30:.1f} GB used, {card.watts()} W, "
                       f"{watch.summary()}, link {card.link()}, "
                       f"computer {int(ram['MemAvailable'].split()[0]) / 2 ** 20:.0f} GB free, "
                       f"cpu {heat // 1000 if heat else '?'} C")
-        if temperatures and used > IN_USE and t0 - warm > 60:
+        if temperatures and heat_due(used, awake, t0 - warm):
             warm = t0
             write("heat", temperature())
         time.sleep(max(0.5, EVERY - (time.monotonic() - t0)))

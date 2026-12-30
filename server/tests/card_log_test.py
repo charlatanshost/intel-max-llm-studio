@@ -56,3 +56,10 @@ with tempfile.TemporaryDirectory() as tmp:
         w.look(30 + i / 10)
     assert len(lines) <= 10 and w.summary().endswith("slowed 20 times"), (len(lines), lines)
     print("ok  a flood is counted but not all written")
+
+gb = 2 ** 30
+assert log.heat_due(9 * gb, True, 61)
+assert not log.heat_due(9 * gb, False, 61), "a loaded but sleeping card would be woken"
+assert not log.heat_due(gb // 2, True, 61), "Studio without a model counted as in use"
+assert not log.heat_due(9 * gb, True, 30)
+print("ok  the temperature is only read while a model is working")
