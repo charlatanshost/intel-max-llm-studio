@@ -54,6 +54,7 @@ import max_card
 import max_engine
 import speedcheck
 import swarm
+import sandbox
 import swarm_files
 from transformers import (
     StoppingCriteria,
@@ -1622,6 +1623,7 @@ class SwarmRequest(BaseModel):
     in_turn: bool = False               # one worker after the other
     build: bool = False                 # and each sees the results before its own
     folder: str = ""                    # the workers may use the files in it, see swarm_files.py
+    programs: bool = False              # and run programs on a copy of it, see sandbox.py
 
 
 _approvals = swarm_files.Approvals()
@@ -1635,7 +1637,7 @@ class Answer(BaseModel):
 
 @app.get("/swarm/folders")
 def swarm_folders():
-    return {"base": str(swarm_files.BASE), "folders": swarm_files.folders()}
+    return {"base": str(swarm_files.BASE), "folders": swarm_files.folders(), "no_programs": sandbox.problem()}
 
 
 @app.post("/swarm/folders")
@@ -1717,6 +1719,10 @@ def run_swarm(req: SwarmRequest):
             files = swarm_files.Folder(req.folder)
         except swarm_files.Refused as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if req.programs:
+        why = sandbox.problem() if files else "Choose a folder first."
+        if why:
+            raise HTTPException(status_code=400, detail=f"The workers cannot run programs. {why}")
     engines = get_models(wanted)
 
     def can_choose(name):
@@ -1768,7 +1774,8 @@ def run_swarm(req: SwarmRequest):
         contexts = {n: e.context for n, e in engines.items()}
         it = swarm.run(req.job, req.workers, contexts.get(req.model) or min(contexts.values()), ask,
                        lambda text: max(e.count(text) for e in engines.values()), req.tasks, req.plan_only,
-                       req.thinking or not all(map(can_choose, engines)), req.review, team, contexts, req.in_turn, files, _approvals, req.build)
+                       req.thinking or not all(map(can_choose, engines)), req.review, team, contexts, req.in_turn, files, _approvals, req.build,
+                       sandbox.run if req.programs else None)
         try:
             async for event in iterate_in_threadpool(it):
                 if event["type"] in ("failed", "error"):

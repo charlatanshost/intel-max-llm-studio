@@ -356,10 +356,27 @@ Without a folder the workers only write text. With one, they get tools for the f
 - They create or change text files only after you approve each change on the page, which shows exactly what would be written. If the
   file changed in the meantime, nothing is written. The version before each change is kept in `swarm-files/.history`.
 - If you decline without a reason, that file is not asked for again in the same run. With a reason, the worker may try once more.
-- They cannot delete files, run anything or use the internet. Folders are in `swarm-files/` (or `SWARM_FILES`). Paths that lead out
+- They cannot delete files or use the internet, and can only run programs if you allow it, see below. Folders are in `swarm-files/` (or `SWARM_FILES`). Paths that lead out
   of the folder, links and hidden files are refused; `server/tests/swarm_files_test.py` tries to get around this.
 
 They also get a calculator, which only does arithmetic.
+
+**Running programs.** With a folder chosen, you can tick "Let them run programs in a sealed container". Workers then run commands to test
+what they write, with Python 3.12 and a shell, without asking you each time (`server/sandbox.py`). `./setup.sh` adds what it needs: Podman,
+a 45 MB download, and permission for your account to keep background services without being logged in.
+
+- Programs get a copy of the folder in memory. They cannot change the real files, and what they create is thrown away.
+- No internet, no connection to this computer's own servers, no graphics card, no rights, and a read-only system.
+- At most 60 seconds, 2 GB of memory with the files, 4 CPU cores and 128 processes, and two programs at a time.
+- System calls for namespaces, mounts, tracing and kernel keys are blocked, on top of Podman's own list.
+
+`server/tests/sandbox_test.py` tries to get out and to use up the computer. All of its attempts failed on our machine. The container still
+shares the computer's kernel, so a flaw in the kernel could let a program out. Do not use it for programs you know to be harmful.
+
+A test that passes is not proof. In our runs Qwen3-8B first called a fix proven after a run that printed nothing. Now such runs are
+marked, and a command is not run again while no file has changed. In a later run it did test properly, but its fix was only right for the one
+example in the job. Give several examples, and read the change before you approve it. This was tried with the model on the processor,
+not yet on the Max.
 
 Small models claim things they did not do: in our tests Qwen3-8B reported declined changes as made. So the program keeps its own record,
 shows it to each worker before it finishes and to the checker, and lists the files above the final answer. Trust that list. The workers

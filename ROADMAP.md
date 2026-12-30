@@ -13,7 +13,9 @@ The aim stays the same: run models as their authors designed them, as fast as a 
 - [x] Workers can build on each other: each one sees the results before its own. Tried with a small model on the processor, not yet
       on a Max card
 - [x] Saved runs: each run is kept on the computer, to open it again, compare it with others or run its plan again
-- [ ] Running programs: let workers test the code they write, in a sealed container without internet access
+- [x] Running programs: workers can test the code they write, in a sealed container without internet access. Python only, and not
+      tried on a Max card yet
+- [ ] More in the container, such as pytest, NumPy, a C compiler or Node.js
 - [ ] A calculator for the reviewer. Only workers with a folder have one now
 
 ## Studio

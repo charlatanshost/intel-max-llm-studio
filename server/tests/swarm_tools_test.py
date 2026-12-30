@@ -101,4 +101,17 @@ for e in swarm.run("The job", 2, 16384, spy, count, tasks=[{"title": "One", "tas
     if e["type"] == "change":
         ap.answer(e["key"], True)
 two = next(t for t in told if "Your part: Two" in t); assert "I wrote nothing" in two and "new/b.txt was saved" in two
+# Programs: a made-up container.
+def box_run(command, files, stop):
+    return None if stop.is_set() else ("ended with exit code 1", "start " + "x " * 40000 + "TypeError: the reason")
+R = [("run_command", {"command": "python3\u202e  a.py\nls"})]
+ev, s = go([R, "It works"], programs=box_run); out = s["results"][0]
+assert "exit code 1" in out and "start" in out and "TypeError: the reason" in out and count(out) < 7000
+assert [e["text"] for e in ev if e["type"] == "tool"] == ["Ran python3 a.py ls: ended with exit code 1"]
+assert "`python3 a.py ls` ended with exit code 1" in s["final"][-1]["content"] and "can run programs" in s["plan"][0]["content"]
+ev, s = go([R, "Works"], programs=lambda *a: ("ended with exit code 0", "")); assert "tests nothing" in s["results"][0] and "from a import *" in s["results"][0] and "code 0, printed nothing" in s["final"][-1]["content"]
+ev, s = go([R, R, W, R, "ok"], [(True, "")], programs=box_run) if not (box.root / "new/b.txt").unlink() else 0
+assert "already ran" in s["results"][1] and "exit code 1" in s["results"][3], "only again after a change"
+ev, s = go(["Works"], programs=box_run); assert "No program was run or tested" in s["final"][-1]["content"]
+ev, s = go([R, "ok"]); assert "there is no tool run_command" in s["results"][0] and "cannot run anything" in s["plan"][0]["content"] and "run_command" not in s["worker"][0]["content"]
 print("all passed")

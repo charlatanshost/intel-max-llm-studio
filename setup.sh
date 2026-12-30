@@ -20,6 +20,8 @@ SRC=$ROOT/llama.cpp
 # The engine folder the server uses, so that both always agree.
 BUILD=$ROOT/$(sed -nE 's#^SYCL_BIN = ROOT / "(.*)/bin/llama-server"#\1#p' "$ROOT/server/gguf_engine.py")
 PY=$ROOT/xpu-env/bin/python
+# The container the server runs programs in, also from the server itself.
+BOX=$(sed -nE 's/^IMAGE = "([^"]*)".*/\1/p' "$ROOT/server/sandbox.py")
 
 missing=0
 ok()   { printf '  ok       %s\n' "$1"; }
@@ -94,6 +96,7 @@ check() {
     if env_ready; then ok "Python packages"; else todo "Python packages"; fi
     if engine_ready; then ok "Patched llama.cpp"; else todo "Patched llama.cpp"; fi
     if [[ -f $UNIT ]]; then ok "Service"; else todo "Service"; fi
+    if sandbox_ready; then ok "Sealed container for programs"; else note "The sealed container for programs is not set up. It is optional."; fi
 }
 
 python_env() {
@@ -171,6 +174,23 @@ clock() {
     fi
 }
 
+sandbox_ready() {
+    command -v podman >/dev/null && [[ -e /var/lib/systemd/linger/$(id -un) ]] && podman image exists "$BOX" 2>/dev/null
+}
+
+sandbox() {
+    sandbox_ready && return
+    step "Sealed container for programs (optional)"
+    echo "Lets swarm workers test programs they write, without internet and on a copy of your files."
+    echo "It needs Podman and a 45 MB download, and lets your account keep background services without being logged in."
+    if ask "Add it?"; then
+        { command -v podman >/dev/null || sudo apt install -y podman uidmap dbus-user-session; } &&
+            { [[ -e /var/lib/systemd/linger/$(id -un) ]] || sudo loginctl enable-linger "$(id -un)"; } &&
+            { podman image exists "$BOX" || podman pull "$BOX"; } ||
+            echo "That did not work. Everything else still does; run this again to retry."
+    fi
+}
+
 icon() {
     local f=$HOME/.local/share/applications/local-llm-studio.desktop
     [[ -f $f ]] && return
@@ -195,6 +215,7 @@ drafter qwen3-8b Qwen3-8B "It makes Qwen3-8B reply about 60% faster in short cha
 drafter inkling-2-mini Inkling-2-Mini "It makes Inkling 2 Mini reply about 20% faster on average. The download is about 1 GB."
 service
 clock
+sandbox
 icon
 if [[ -f $UNIT ]]; then
     printf '\nDone. Open Local LLM Studio from your apps, or go to http://localhost:8001\n'

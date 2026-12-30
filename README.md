@@ -28,7 +28,8 @@ driver step has not been done on a new machine.
 - A Swarm page: a planner splits a job, up to 8 workers do the parts, and a checker writes the final answer. The workers go side by side,
   one at a time, or building on each other's results. Runs are saved, so you can compare them or run a plan again. You can build teams with your own roles. Each role can use its own model if they fit on the card together, tested
   on the Max with Qwen4 and Qwen3-8B. The workers can read the files in one folder that you choose, and create or change text files there
-  after you approve each change. They cannot run anything. A reviewer can look for wrong sums and contradictions first. You can change the plan before the workers start. Tested with Qwen3-8B
+  after you approve each change. If you allow it, they can test Python programs on a copy of the folder, in a sealed container
+  without internet. A reviewer can look for wrong sums and contradictions first. You can change the plan before the workers start. Tested with Qwen3-8B
 - Optional use of system memory, up to a limit you set, for longer contexts and models that do not fit on the card (slower)
 
 | Model | Format | Reply speed on a Max 1100 | Reading a long prompt |
@@ -105,7 +106,7 @@ To do the steps by hand, see the [guide](docs/intel-max-1100-llm-guide.md#buildi
 
 **Security:** the server has no login, so by default only the computer it runs on can use it. To open it to your whole network, put
 `0.0.0.0` in `server/listen-address` and restart the server. Anyone on the network can then chat, and download, run or delete models,
-so only do this on a network you trust. Some models include their own Python code, which runs when you load them. Studio marks those.
+so only do this on a network you trust. If you added the sealed container, they can also run programs in it. Some models include their own Python code, which runs when you load them. Studio marks those.
 
 **Your chats** and swarm runs are plain files in `chats/`, readable by the account that runs the server. The computer itself opens them without asking.
 Another device on the network needs the code shown under Developer, and until it has it, that browser keeps its own chats. The code does
