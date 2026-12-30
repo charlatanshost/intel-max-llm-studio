@@ -12,6 +12,8 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+import full_models
+
 # Popular models that the engine supports and that fit a 48 GB card, chosen 2026-12-29 by
 # downloads. TESTED ones have been run on a Max 1100 by this project; the others have not.
 POPULAR = """
@@ -205,6 +207,17 @@ def details(repos: list[str]) -> list:
             return None
     with ThreadPoolExecutor(10) as pool:
         return [m for m in pool.map(one, repos) if m]
+
+
+def originals(found: list, transformers_arches) -> dict:
+    """Copies among these records that hold the same weights as another model but add their own
+    code, which the library does not need: {copy's name: record of the original}."""
+    base = {m.id: b for m in found
+            if "custom_code" in (m.tags or []) and (m.config or {}).get("model_type") in transformers_arches
+            and (b := full_models.base_of(m.card_data)) and b != m.id}
+    records = {m.id: m for m in details(sorted(set(base.values())))} if base else {}
+    return {m.id: o for m in found if (o := records.get(base.get(m.id)))
+            and full_models.same_weights(m, o) and not full_models.has_code(o)}
 
 
 _popular: tuple[float, list] = (0.0, [])

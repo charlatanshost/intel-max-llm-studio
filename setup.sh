@@ -29,7 +29,17 @@ note() { printf '  note     %s\n' "$1"; }
 step() { printf '\n== %s\n' "$1"; }
 ask()  { local a; read -r -p "$1 [y/N] " a </dev/tty && [[ $a == [yY]* ]]; }
 
-env_ready()    { [[ -x $PY ]] && "$PY" -c 'import torch, transformers, fastapi, uvicorn' 2>/dev/null; }
+env_ready()    { [[ -x $PY ]] && "$PY" -c 'import torch, transformers, fastapi, uvicorn' 2>/dev/null && packages_current && older_ready; }
+# After an update of Studio, the installed packages can be older than requirements.txt asks for.
+packages_current() {
+    "$PY" - "$ROOT/requirements.txt" 2>/dev/null <<'PYEND'
+import sys
+from importlib.metadata import version
+wanted = [s.split("==") for s in open(sys.argv[1]).read().split() if "==" in s and not s.startswith("torch")]
+sys.exit(any(version(name) != v for name, v in wanted))
+PYEND
+}
+older_ready() { [[ -d $ROOT/xpu-env/older/transformers ]]; }
 engine_ready() { [[ -x $BUILD/bin/llama-server ]]; }
 
 check() {
@@ -93,6 +103,7 @@ python_env() {
     "$PY" -m pip --version >/dev/null 2>&1 || python3 -m venv --clear "$ROOT/xpu-env"
     "$PY" -m pip install "$TORCH" --index-url "$TORCH_INDEX"
     "$PY" -m pip install -r "$ROOT/requirements.txt"
+    older_ready || "$PY" -m pip install --no-deps --target "$ROOT/xpu-env/older" -r "$ROOT/requirements-older.txt"
 }
 
 engine() {

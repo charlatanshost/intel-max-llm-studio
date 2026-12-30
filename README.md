@@ -17,6 +17,7 @@ driver step has not been done on a new machine.
 - A speed check the first time a GGUF model loads: it measures the model, switches off any speedup that slows it down or changes
   its answers, and shows which steps take the most time. It takes about 15 to 60 seconds in the background and waits while you chat
 - Full-size Qwen3 and Ouro through a faster PyTorch engine, and other Hugging Face models through the standard one
+- Copies of a model that somebody broke by changing its settings: Studio recognises the same weights and uses the original's settings
 - Attaching text, code, PDF and Word (.docx) files to a message. Studio takes the text out of them, so pictures and scanned pages are
   not read. The page shows how many tokens a file takes and how much of it the model has read
 - Chats saved on the computer, so they are the same in every browser

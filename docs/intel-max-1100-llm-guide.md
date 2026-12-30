@@ -539,6 +539,31 @@ the same bug on 2026-12-25 (#35708), after the commit listed above.
    With the matrix units on, all 6,312 matrix-multiply cases pass, including the fused and mixture-of-experts ones.
 4. **Other models.** Qwen3 and Ouro are rerun on every new build.
 
+## Making full-size models load the first time
+
+Nemotron Labs Dory 1.0 4B showed three ways a full-size model can fail before the card is even involved:
+
+- **The library was too old.** transformers 4.57.6 knows 421 model types, 5.27.1 knows 849, Dory among them.
+- **The download was a changed copy.** It had the original's weights, but its config listed 36 layer types for 72
+  layers, and it brought code that did not match the weights. Studio now prefers the library's own code. If a model
+  cannot load and its model card names an original with the same weights (compared by checksum), Studio fetches the
+  original's settings and keeps the replaced files in `replaced-files`. Discover offers the original instead of such a copy.
+- **The error suggested another download,** which would not have helped. Errors now say what is wrong and what to do.
+
+With the original's settings (2 loops) Dory writes about 14 tokens/s at full size and uses 8.1 GB on the card. With 4 loops it
+writes about 8 tokens/s.
+
+**Code written for transformers 4 can be silently wrong on version 5.** Ouro's own code loaded without an error and
+then wrote only `<think>`. Models that bring such code therefore run in a process of their own with transformers
+4.57.6 (`server/older_engine.py`), where Ouro's reply matches the earlier one. Studio's own Ouro engine does not use
+that code and is not affected.
+
+Every model now writes a short test reply while loading, so one that cannot write fails there and not in the first chat.
+The checks are in `server/tests/full_models_test.py`.
+
+**Open problem:** at temperature 0 the full-size engine does not always repeat itself. One of two test questions gave two
+different replies, four times each in eight tries, on both library versions.
+
 ## The automatic speed check
 
 The first time a GGUF model is loaded, the server checks it in the background and saves the result. It runs again when the model

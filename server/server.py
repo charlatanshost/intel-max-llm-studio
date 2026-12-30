@@ -12,6 +12,7 @@ Two XPU-specific requirements, learned from the MythOuro project:
 
 Three ways to run a model, all on the Max 1100:
   * gguf_engine.py  compressed GGUF models, through llama.cpp
+  * older_engine.py models that bring code written for transformers 4, in a process of its own
   * max_engine.py   full-size Ouro and Qwen3, in PyTorch with far fewer launches
   * transformers    everything else
 
@@ -44,15 +45,14 @@ from pydantic import BaseModel, model_validator
 import attachments
 import catalog as hub
 import chats
+import full_models
 import gguf_engine
 import memory_plan
+import older_engine
 import max_card
 import max_engine
 import speedcheck
 from transformers import (
-    AutoConfig,
-    AutoModelForCausalLM,
-    AutoTokenizer,
     StoppingCriteria,
     StoppingCriteriaList,
     TextIteratorStreamer,
@@ -98,7 +98,7 @@ def _pick_card() -> None:
 
 
 _pick_card()
-ENGINES = (gguf_engine.Engine, max_engine.MaxEngine)     # same interface
+ENGINES = (gguf_engine.Engine, max_engine.MaxEngine, older_engine.OlderEngine)     # same interface
 
 
 def _models_dir() -> Path:
@@ -357,7 +357,7 @@ def get_model(name: str):
     def current():
         entry = _loaded.get(name)
         # A llama-server that died is started again rather than reused.
-        if isinstance(entry, gguf_engine.Engine) and not entry.alive():
+        if isinstance(entry, (gguf_engine.Engine, older_engine.OlderEngine)) and not entry.alive():
             return None
         return entry
 
@@ -421,43 +421,22 @@ def _load(name: str, path: str):
     if max_engine.supports(Path(path)):
         return max_engine.MaxEngine(Path(path))
 
-    cfg = AutoConfig.from_pretrained(path, trust_remote_code=True)
-    if getattr(cfg, "pad_token_id", None) is None:
-        eos = getattr(cfg, "eos_token_id", None)
-        if isinstance(eos, (list, tuple)):
-            eos = eos[0] if eos else None
-        cfg.pad_token_id = eos if eos is not None else 0
-
-    tok = AutoTokenizer.from_pretrained(path, trust_remote_code=True)
-    model = AutoModelForCausalLM.from_pretrained(
-        path,
-        config=cfg,
-        dtype=torch.bfloat16,
-        trust_remote_code=True,
-        attn_implementation="eager",
-    ).to(DEVICE).eval()
-
-    # Warm the kernels through the same chat-template + sampling path real
-    # requests use, so the JIT cost lands here and not on the first prompt.
-    _loading["phase"] = "warmup"
+    found = full_models.load(
+        Path(path), lambda text: log("model", text),
+        lambda p: older_engine.OlderEngine(p, Path(__file__).parent / "older-engine.log"))
+    if isinstance(found, older_engine.OlderEngine):
+        return found
+    tok, model = found
     try:
-        t0 = time.time()
-        text = tok.apply_chat_template(
-            [{"role": "user", "content": "Write one short sentence about the sea."}],
-            tokenize=False, add_generation_prompt=True,
-        )
-        warm = tok(text, return_tensors="pt").to(DEVICE)
-        with torch.no_grad():
-            for _ in range(2):
-                model.generate(
-                    **warm, max_new_tokens=48,
-                    do_sample=True, temperature=0.7, top_p=0.9,
-                    pad_token_id=model.config.pad_token_id,
-                )
-        torch.xpu.synchronize()
-        print(f"[xpu] warmed {name} in {time.time() - t0:.0f}s", flush=True)
-    except Exception as exc:                                 # noqa: BLE001
-        print(f"[xpu] warmup skipped for {name}: {exc}", flush=True)
+        model = model.to(DEVICE).eval()
+    except torch.OutOfMemoryError as exc:
+        raise full_models.CannotLoad("It is too large for the free memory on the card. "
+                                     "Look for a GGUF version, which is smaller.") from exc
+
+    _loading["phase"] = "warmup"
+    t0 = time.time()
+    full_models.first_words(tok, model, DEVICE)
+    print(f"[xpu] warmed {name} in {time.time() - t0:.0f}s", flush=True)
 
     return tok, model
 
@@ -1039,11 +1018,20 @@ def _described(found) -> list[dict]:
     system = memory_plan.settings()["system_gb"] * 1024 ** 3
     installed = set(discover())
     out = []
+    originals = hub.originals(found, CONFIG_MAPPING_NAMES)
+    listed = {m.id for m in found}
     for m in found:
+        copy = None
+        if m.id in originals:
+            copy, m = m.id, originals[m.id]
+            if m.id in listed:
+                continue
+            listed.add(m.id)
         r = hub.describe(m, vram, disk, CONFIG_MAPPING_NAMES, system)
         for v in r["versions"]:
             v["installed"] = _gguf_name(v["files"][0]) in installed
         r["installed"] = m.id.split("/")[-1].lower() in installed
+        r["instead_of"] = copy
         out.append(r)
     return out
 
@@ -1159,6 +1147,10 @@ def admin_install(repo: str, version: str = ""):
         threading.Thread(target=_gguf_worker, args=(key, repo, v["files"], dest), daemon=True).start()
         return {"ok": True, "repo": key}
 
+    from transformers.models.auto.configuration_auto import CONFIG_MAPPING_NAMES
+    if original := hub.originals(hub.details([repo]), CONFIG_MAPPING_NAMES).get(repo):
+        log("download", f"{repo} is a copy of {original.id} with changed files, installing the original")
+        repo = original.id
     dest = MODELS_DIR / repo.split("/")[-1]
     if dest.exists() and not (dest / INCOMPLETE).exists():
         return {"ok": False, "error": f"{dest.name} is already installed"}
@@ -1432,7 +1424,8 @@ def chat(req: ChatRequest):
                 prompt_n = int(inputs["input_ids"].shape[1])
                 mon = _Monitor(prompt_n)
                 streamer = TextIteratorStreamer(tok, skip_prompt=True,
-                                                skip_special_tokens=True)
+                                                skip_special_tokens=False)
+                clean = full_models.cleaner(tok)
                 kwargs["streamer"] = streamer
                 kwargs["stopping_criteria"] = StoppingCriteriaList([mon])
                 failure = []
@@ -1452,8 +1445,10 @@ def chat(req: ChatRequest):
                 finished = False
                 thread.start()
                 try:
+                    if opening := full_models.opening(tok, inputs):
+                        yield event({"content": opening})
                     for piece in streamer:
-                        if not piece:
+                        if not (piece := clean(piece)):
                             continue
                         if ttft is None:
                             ttft = time.time() - t0
@@ -1505,7 +1500,7 @@ def chat(req: ChatRequest):
             out = model.generate(**kwargs)
         dt = time.time() - t0
         new = out[0][inputs["input_ids"].shape[1]:]
-        text = tok.decode(new, skip_special_tokens=True)
+        text = full_models.opening(tok, inputs) + full_models.cleaner(tok)(tok.decode(new, skip_special_tokens=False))
         prompt_n = int(inputs["input_ids"].shape[1])
         _record(name, int(len(new)), dt)
         log("chat", f"{name}: {prompt_n} prompt + {len(new)} generated tokens in {dt:.1f}s")

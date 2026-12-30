@@ -846,6 +846,7 @@ function resultEl(r) {
       ...r.kinds.filter(k => k !== 'chat').map(k => h('span', {className: 'tag', textContent: KINDS[k][0], title: KINDS[k][1]})),
       r.gated && h('span', {className: 'tag warn', textContent: 'Needs Hugging Face access'}), r.custom_code && h('span', {className: 'tag warn', textContent: 'Runs its own code'}),
       h('div', {className: 'sub', textContent: facts}), h('div', {className: 'sub'}, h('a', {href: 'https://huggingface.co/' + r.repo, target: '_blank', rel: 'noopener noreferrer', textContent: r.repo})),
+      r.instead_of && h('div', {className: 'sub', textContent: `The original of ${r.instead_of}, which has the same weights but changed files that this model does not need.`}),
       bad && h('div', {className: 'sub', style: 'color:var(--warn)', textContent: bad}),
       !bad && v && v.spill > 0 && h('div', {className: 'sub', style: 'color:var(--warn)', textContent: `Larger than the card. About ${mem(v.spill)} or more would go in system memory, so replies are slower.`})),
     h('div', {className: 'go'}, sel, btn));
