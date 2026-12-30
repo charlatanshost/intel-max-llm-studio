@@ -85,6 +85,50 @@ def listing(kind: str = "") -> list[dict]:
     return sorted(out, key=lambda c: -c["updated"])
 
 
+def _answer(text: str) -> str:
+    """A reply without its thoughts, split like the page does."""
+    if "</think>" in text:
+        return text.split("</think>", 1)[1]
+    return "" if text.lstrip().startswith("<think>") else text
+
+
+def _texts(chat: dict):
+    for m in chat["messages"]:
+        for f in m.get("files") or []:
+            yield f"{f.get('name') or ''}: {f.get('text') or ''}"
+        text = str(m.get("content") or "")
+        yield _answer(text) if m.get("role") == "assistant" else text
+
+
+def search(text: str) -> list[dict]:
+    """Chats that have every word in the title, messages or attached files, newest first, each with
+    a piece of the text around the best match. studio.html does the same for chats in the browser."""
+    words = [re.compile(re.escape(w), re.I) for w in dict.fromkeys(text.lower().split()[:20])]
+    if not words:
+        return []
+    phrase = re.compile(r"\s+".join(map(re.escape, text.split()[:20])), re.I)
+    out = []
+    for head in listing():
+        try:
+            chat = _read(_path(head["id"]))
+            missing, best, piece = [w for w in words if not w.search(head["title"])], 0, ""
+            for t in _texts(chat):
+                hits = [m for w in words if (m := w.search(t))]
+                if not hits:
+                    continue
+                missing = [w for w in missing if not w.search(t)]
+                whole = phrase.search(t)
+                score = len(words) + 1 if whole else len(hits)
+                if score > best:
+                    at = (whole or hits[0]).start()
+                    best, piece = score, ("…" if at > 30 else "") + " ".join(t[max(0, at - 30):at + 120].split())
+            if not missing:
+                out.append({"id": head["id"], "title": head["title"], "text": piece})
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            continue        # deleted meanwhile, or not one of ours
+    return out
+
+
 def load(chat: str, kind: str = "") -> dict | None:
     try:
         return _read(_path(chat, kind))

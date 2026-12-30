@@ -109,6 +109,10 @@
   .file.bad { color: var(--bad); }
   #chat.drop #box { border-color: var(--accent); border-style: dashed; }
   .sent details.think { background: none; margin-bottom: 6px; } .sent details.think div { max-height: 50vh; overflow: auto; font: 12.5px/1.5 var(--mono); }
+  #findnote { font-size: 12.5px; padding: 6px 9px 0; } #findnote:empty { display: none; }
+  .piece { font-size: 12px; color: var(--muted); white-space: normal; overflow-wrap: anywhere; display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; } .piece b { color: var(--fg); }
+  ::highlight(hunted) { background: #ffd54a; color: #1a1a1a; }
+  #tools select { width: auto; }
   #where { font-size: 12px; color: var(--muted); padding: 12px 9px; } #where button { margin-top: 6px; }
 
   #params label.f { display: block; margin: 14px 0; font-size: 13px; }
@@ -174,9 +178,9 @@
 
 <main>
   <section id="chat">
-    <aside id="chats"><button id="new" style="width:100%">New chat</button><div id="chatlist" style="margin-top:8px"></div><div id="where" hidden></div></aside>
+    <aside id="chats"><button id="new" style="width:100%">New chat</button><input type="search" id="chatfind" placeholder="Search chats" aria-label="Search chats" autocomplete="off" maxlength="500" style="width:100%;margin-top:8px"><div id="findnote" class="muted" role="status"></div><div id="chatlist" style="margin-top:8px"></div><div id="where" hidden></div></aside>
     <div id="convo">
-      <div id="tools"><button class="bare" id="tchats">Chats</button><button class="bare" id="tparams">Settings</button></div>
+      <div id="tools"><button class="bare" id="tchats">Chats</button><span style="flex:1"></span><select id="exportas" aria-label="Save this chat as a file"><option value="">Save as file…</option><option value="md">To read (Markdown)</option><option value="json">Everything (JSON)</option></select><button class="bare" id="tparams">Settings</button></div>
       <div id="log"><div class="col" id="msgs"></div></div>
       <div id="compose"><div class="col" id="box">
         <div id="files" aria-live="polite"></div>
@@ -602,12 +606,91 @@ function newChat() {
   if (!blank) chats.unshift(cur);
   save(); renderChat(); $('input').focus();
 }
+let hunt = null;                            // {words, hits: Map of chat id to a piece of its text}, while searching
 function renderList() {
-  $('chatlist').replaceChildren(...chats.map(c => h('div', {className: 'chatrow' + (c === cur ? ' sel' : '')},
-    h('button', {textContent: (runs.has(c) ? '● ' : '') + c.title, title: (runs.has(c) ? 'Answering. ' : '') + 'Double-click to rename', onclick: () => { if (c !== cur) open(c); },
-      ondblclick: async () => { const t = prompt('Rename chat', c.title); if (t && t.trim() && await open(c)) { c.title = t.trim(); save(c); renderList(); } }}),
+  const list = hunt ? chats.filter(c => hunt.hits.has(c.id)) : chats;
+  $('findnote').textContent = !hunt ? '' : hunt.error || (list.length ? `${list.length} chat${list.length === 1 ? '' : 's'} found` : 'No chat has all these words');
+  $('chatlist').replaceChildren(...list.map(c => h('div', {className: 'chatrow' + (c === cur ? ' sel' : '')},
+    h('button', {title: (runs.has(c) ? 'Answering. ' : '') + 'Double-click to rename', onclick: async () => { if (hunt) { const w = hunt.words; if (c === cur || await open(c) && c === cur) jumpTo(w); } else if (c !== cur) open(c); },
+      ondblclick: async () => { const t = prompt('Rename chat', c.title); if (t && t.trim() && await open(c)) { c.title = t.trim(); save(c); renderList(); } }}, (runs.has(c) ? '● ' : '') + c.title, hunt && hunt.hits.get(c.id) && h('div', {className: 'piece'}, ...bolded(hunt.hits.get(c.id), hunt.words))),
     h('button', {className: 'bare', textContent: 'Delete', ariaLabel: 'Delete ' + c.title, onclick: () => removeChat(c)}))));
 }
+const wordsOf = t => [...new Set(t.toLowerCase().split(/\s+/).filter(Boolean).slice(0, 20))];
+const literal = w => w.replace(/[.*+?^${}()|[\]\\/]/g, '\\$&');
+const anyOf = words => new RegExp([...words].sort((a, b) => b.length - a.length).map(literal).join('|'), 'giu');
+function bolded(text, words) {
+  const out = []; let at = 0;
+  for (const m of text.matchAll(anyOf(words))) { out.push(text.slice(at, m.index), h('b', {textContent: m[0]})); at = m.index + m[0].length; }
+  return [...out, text.slice(at)];
+}
+// The best message for the words, and whether the chat has all of them. chats.py does the same on the computer.
+function lookIn(c, typed) {
+  const words = wordsOf(typed).map(w => new RegExp(literal(w), 'iu')), phrase = new RegExp(typed.trim().split(/\s+/).slice(0, 20).map(literal).join('\\s+'), 'iu');
+  let missing = words.filter(w => !w.test(c.title)), best = 0, text = '', msg = -1;
+  c.messages.forEach((m, i) => {
+    for (const t of [...(m.files || []).map(f => f.name + ': ' + f.text), m.role === 'assistant' ? split(m.content).answer : m.content]) {
+      const hits = words.map(w => t.search(w)).filter(x => x >= 0);
+      if (!hits.length) continue;
+      missing = missing.filter(w => !w.test(t));
+      const whole = t.search(phrase), score = whole >= 0 ? words.length + 1 : hits.length, at = whole >= 0 ? whole : hits[0];
+      if (score > best) { best = score; msg = i; text = (at > 30 ? '…' : '') + t.slice(Math.max(0, at - 30), at + 120).trim().replace(/\s+/g, ' '); }
+    }
+  });
+  return {all: !missing.length, msg, text};
+}
+async function searchChats() {
+  const typed = $('chatfind').value.trim(), no = searchChats.no = (searchChats.no || 0) + 1;
+  if (!typed) { hunt = null; CSS.highlights?.delete('hunted'); return renderList(); }
+  const next = {words: wordsOf(typed), typed, hits: new Map()};
+  try {
+    if (home === 'browser') for (const c of chats) { const r = lookIn(c, typed); if (r.all) next.hits.set(c.id, r.text); }
+    else {
+      for (const x of (await api('/search', {method: 'POST', body: JSON.stringify({text: typed})})).chats) next.hits.set(x.id, x.text);
+      if ([...next.hits.keys()].some(id => !gone.has(id) && !chats.some(c => c.id === id))) await pull();
+    }
+  } catch (e) { next.error = 'The search did not work: ' + e.message; }
+  if (no === searchChats.no) { hunt = next; renderList(); }
+}
+$('chatfind').oninput = () => { clearTimeout(searchChats.timer); searchChats.timer = setTimeout(searchChats, 250); };
+$('chatfind').onkeydown = e => { if (e.key === 'Escape') { e.preventDefault(); $('chatfind').value = ''; searchChats(); } };
+// Show the best message and mark the words in the whole chat.
+function jumpTo(words) {
+  const el = $('msgs').children[lookIn(cur, words.join(' ') === hunt?.words.join(' ') ? hunt.typed : words.join(' ')).msg], marks = [], any = anyOf(words);
+  const walk = document.createTreeWalker($('msgs'), NodeFilter.SHOW_TEXT);
+  for (let t; (t = walk.nextNode()) && marks.length < 2000;) {
+    if (!t.parentElement.closest('.body') || t.parentElement.closest('details, button')) continue;
+    for (const m of t.data.matchAll(any)) { const r = new Range(); r.setStart(t, m.index); r.setEnd(t, m.index + m[0].length); marks.push(r); }
+  }
+  if (window.Highlight && CSS.highlights) CSS.highlights.set('hunted', new Highlight(...marks));
+  if (!el) return;
+  const to = marks.find(r => el.contains(r.startContainer)) || el;
+  $('log').scrollTop += to.getBoundingClientRect().top - $('log').getBoundingClientRect().top - 60;
+}
+
+/* ---------- a chat as a file ---------- */
+function asMarkdown(c) {
+  const out = ['# ' + c.title, `Saved from Studio on ${new Date().toLocaleString()}`];
+  if (c.system) out.push('## System prompt', c.system);
+  for (const m of c.messages) {
+    out.push('## ' + (m.role === 'user' ? 'You' : m.model || 'Assistant'));
+    if (m.files?.length) out.push(m.files.map(f => '- Attached file: ' + f.name).join('\n'));
+    const t = m.role === 'user' ? m.content : split(m.content).answer;
+    if (t) out.push(t);
+    const note = m.error || (m.finish === 'length' ? 'Stopped at the max tokens limit.' : m.finish === 'stopped' ? 'This reply was stopped.' : '');
+    if (note) out.push(`*${note}*`);
+  }
+  return out.join('\n\n') + '\n';
+}
+$('exportas').onchange = () => {
+  const as = $('exportas').value; $('exportas').value = '';
+  if (!as || busy()) return;
+  if (!cur.messages.length) return toast('This chat is empty.');
+  const text = as === 'md' ? asMarkdown(cur) : JSON.stringify(JSON.parse(bodyOf(cur)), null, 2) + '\n';
+  const name = cur.title.replace(/[\\/:*?"<>|\p{C}]+/gu, ' ').replace(/^[.\s]+|[.\s]+$/g, '').slice(0, 60).trim() || 'Chat';
+  const url = URL.createObjectURL(new Blob([text], {type: as === 'md' ? 'text/markdown' : 'application/json'}));
+  h('a', {href: url, download: `${name}.${as}`}).click();
+  setTimeout(() => URL.revokeObjectURL(url), 60000);
+};
 async function removeChat(c) {
   if (!(c.messages && !c.messages.length) && !confirm(`Delete "${c.title}"?`)) return;
   runs.get(c)?.ctl.abort();

@@ -40,6 +40,16 @@ with tempfile.TemporaryDirectory() as tmp:
     fails(chats.Conflict, chats.save, "abcdef1", run, 0, chats.RUNS); fails(ValueError, chats.load, "../abcdef1", chats.RUNS)
     assert mode(chats.FOLDER / "swarm") == 0o700 and mode(chats.FOLDER / "swarm/abcdef1.json") == 0o600
     chats.delete("abcdef1", chats.RUNS); assert chats.listing(chats.RUNS) == []
+    # Search: every word, in any case, anywhere in the chat. Thoughts are left out.
+    say = lambda *t: [{"role": r, "content": c} for r, c in zip(("user", "assistant") * 9, t)]
+    chats.save("search1", {"title": "Bread", "messages": say("How long does RYE\nflour rest?", "<think>secret plan</think>About 40 (forty) minutes. " + "x " * 99 + "Then bake.")}, 0)
+    chats.save("search2", {"title": "Notes", "messages": [{"role": "user", "content": "", "files": [{"name": "bill.txt", "text": "Rye total 9.50"}]}]}, 0)
+    chats.save("search3", {"title": "Odd", "messages": ["not a message"]}, 0); chats.save("search3", run, 0, chats.RUNS)
+    ids = lambda t: [c["id"] for c in chats.search(t)]
+    assert ids("rye") == ["search2", "search1"] and ids("bake RYE bread") == ["search1"] and ids("rye pasta") == []
+    assert ids("secret") == ids("  ") == ids(".*") == ids("job") == [] and ids("(forty)") == ["search1"] and ids("9.50 BILL") == ["search2"]
+    assert chats.search("rye flour")[0]["text"] == "How long does RYE flour rest?" and chats.search("bread")[0]["text"] == ""
+    assert chats.search("bake")[0]["text"].startswith("…x x") and chats.search("bake")[0]["text"].endswith("Then bake.")
     code = chats.code()
     assert code == chats.code() and len(code) == 14 and mode(chats.FOLDER / "code") == 0o600
     assert chats.allowed("127.0.0.1", "localhost", "") and chats.allowed("192.168.1.5", "box", f" {code.upper()} ")

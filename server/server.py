@@ -574,6 +574,18 @@ def chat_list(request: Request):
     return {"ok": True, "chats": chats.listing(), "code": None if HOST in LOCAL_NAMES else chats.code()}
 
 
+@app.post("/chats/search")          # POST, so that the words do not end up in the server's log
+async def chat_search(request: Request):
+    _chat_owner(request)
+    try:
+        text = json.loads(await _body(request, 1024 ** 2))["text"]
+        if not isinstance(text, str):
+            raise ValueError("not text")
+    except (ValueError, KeyError, TypeError) as exc:
+        raise HTTPException(status_code=400, detail="Send the words to look for as text") from exc
+    return {"ok": True, "chats": await run_in_threadpool(chats.search, text[:500])}
+
+
 @app.get("/chats/{chat}")
 def chat_load(chat: str, request: Request):
     _chat_owner(request)
