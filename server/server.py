@@ -45,6 +45,7 @@ from pydantic import BaseModel, StrictBool, model_validator
 import attachments
 import catalog as hub
 import chats
+import downloads
 import full_models
 import gguf_engine
 import memory_plan
@@ -174,13 +175,11 @@ _loaded: dict[str, tuple] = {}      # name -> (tokenizer, model)
 _load_lock = threading.Lock()
 _turns = turns.Turns()
 _recent = deque(maxlen=20)          # recent generation metrics
-_downloads: dict[str, dict] = {}    # repo -> progress record
 _started_at = time.time()
 _loading: dict = {}                 # {name, phase, started} while a load runs
 _events = deque(maxlen=300)         # activity log for the Developer tab
 
-# A directory holding this file is a download that has not finished.
-INCOMPLETE = ".incomplete"
+INCOMPLETE = downloads.NOTE
 REPO_RE = re.compile(r"[A-Za-z0-9][\w.-]*/[A-Za-z0-9][\w.-]*")
 
 
@@ -189,6 +188,9 @@ def log(kind: str, text: str) -> None:
     the endpoint that serves these has no authentication."""
     _events.append({"at": time.time(), "kind": kind, "text": text})
     print(f"[{kind}] {text}", flush=True)
+
+
+_downloads = downloads.Downloads(log)
 
 # Applied when a chat request leaves them unset.
 DEFAULTS = {"temperature": 0.7, "top_p": 0.9, "max_tokens": 1024}
@@ -1157,58 +1159,20 @@ def search(q: str = "", limit: int = 24):
         return {"ok": False, "error": f"Hugging Face search failed: {str(exc)[:200]}"}
 
 
-def _gguf_worker(key: str, repo: str, files: list[str], dest: Path) -> None:
-    """Download into a folder of its own, then move the finished files into place, so a
-    half-finished model never shows up in the list. A retry continues where it stopped."""
-    rec = _downloads[key]
-    try:
-        from huggingface_hub import hf_hub_download
-        rec["status"] = "downloading"
-        done = [Path(hf_hub_download(repo, f, local_dir=str(dest))) for f in files]
-        for p in done:
-            os.replace(p, gguf_engine.GGUF_DIR / p.name)
-        shutil.rmtree(dest, ignore_errors=True)
-        rec.update(status="done", downloaded=rec["total"])
-        log("download", f"{key} installed")
-    except Exception as exc:                                     # noqa: BLE001
-        rec.update(status="error", error=str(exc)[:300])
-        log("error", f"download of {key} failed: {rec['error']}")
+def _finish_gguf(d: downloads.Download) -> None:
+    """Move the files into place, so a half-finished model never shows up in the list."""
+    for f in d.note["files"]:
+        os.replace(d.folder / f["name"], gguf_engine.GGUF_DIR / Path(f["name"]).name)
+    shutil.rmtree(d.folder, ignore_errors=True)
 
 
-def _download_worker(repo: str, dest: Path) -> None:
-    rec = _downloads[repo]
-    try:
-        from huggingface_hub import HfApi, snapshot_download
-        from huggingface_hub.utils import filter_repo_objects
+def _finish_full(d: downloads.Download) -> None:
+    (d.folder / INCOMPLETE).unlink()
 
-        # Ask for the repo first. snapshot_download returns quietly when the
-        # lookup fails but the target directory exists, which would report a
-        # mistyped repo as installed. Sizes also give the page real progress.
-        ignore = ["*.gguf", "*.onnx", "original/*", "*.pth"]
-        info = HfApi().model_info(repo, files_metadata=True)
-        names = set(filter_repo_objects([f.rfilename for f in info.siblings],
-                                        ignore_patterns=ignore))
-        rec["total"] = sum(f.size or 0 for f in info.siblings if f.rfilename in names)
 
-        rec["status"] = "downloading"
-        snapshot_download(
-            repo_id=repo,
-            local_dir=str(dest),
-            ignore_patterns=ignore,
-        )
-        if not (dest / "config.json").exists():
-            raise RuntimeError("this repo has no config.json, so it cannot be loaded here")
-        (dest / INCOMPLETE).unlink(missing_ok=True)
-        rec["status"] = "done"
-        log("download", f"{repo} installed")
-        rec["downloaded"] = dir_size(dest)
-    except Exception as exc:                                     # noqa: BLE001
-        rec["status"] = "error"
-        rec["error"] = str(exc)[:300]
-        log("error", f"download of {repo} failed: {rec['error']}")
-        # Leave a half-written directory out of the model list.
-        if dest.exists() and not (dest / "config.json").exists():
-            shutil.rmtree(dest, ignore_errors=True)
+INCOMING = gguf_engine.GGUF_DIR / ".incoming"
+_downloads.find(INCOMING, _finish_gguf)
+_downloads.find(MODELS_DIR, _finish_full)
 
 
 @app.post("/admin/install")
@@ -1218,9 +1182,8 @@ def admin_install(repo: str, version: str = ""):
     # download removes that directory. "Qwen/" would name MODELS_DIR itself.
     if not REPO_RE.fullmatch(repo):
         return {"ok": False, "error": "expected a repo id like Qwen/Qwen3-8B"}
-    active = [r for r, d in _downloads.items() if d["status"] in ("starting", "downloading")]
-    if active:
-        return {"ok": False, "error": f"already downloading {active[0]}"}
+    if active := _downloads.running():
+        return {"ok": False, "error": f"{active} is downloading. Pause it first, or wait."}
 
     if version:
         # Only files that Hugging Face lists for this repo are ever asked for.
@@ -1231,14 +1194,8 @@ def admin_install(repo: str, version: str = ""):
             return {"ok": False, "error": r["problem"] or (v or {}).get("problem") or "no such version"}
         if v["installed"]:
             return {"ok": False, "error": "this version is already installed"}
-        key, dest = f"{repo} {v['label']}", gguf_engine.GGUF_DIR / ".incoming" / _gguf_name(version)
-        dest.mkdir(parents=True, exist_ok=True)
-        log("download", f"starting {key}")
-        _downloads.pop(key, None)
-        _downloads[key] = {"repo": key, "status": "starting", "total": v["size"],
-                           "downloaded": 0, "dest": str(dest), "started": time.time()}
-        threading.Thread(target=_gguf_worker, args=(key, repo, v["files"], dest), daemon=True).start()
-        return {"ok": True, "repo": key}
+        key, dest = f"{repo} {v['label']}", INCOMING / _gguf_name(version)
+        return _start_download(dest, {"key": key, "repo": repo, "wanted": v["files"], "size": v["size"]}, _finish_gguf)
 
     from transformers.models.auto.configuration_auto import CONFIG_MAPPING_NAMES
     if original := hub.originals(hub.details([repo]), CONFIG_MAPPING_NAMES).get(repo):
@@ -1248,28 +1205,32 @@ def admin_install(repo: str, version: str = ""):
     if dest.exists() and not (dest / INCOMPLETE).exists():
         return {"ok": False, "error": f"{dest.name} is already installed"}
 
-    dest.mkdir(parents=True, exist_ok=True)
-    (dest / INCOMPLETE).touch()
-    log("download", f"starting {repo}")
-    _downloads.pop(repo, None)      # keep the newest attempt last
-    _downloads[repo] = {"repo": repo, "status": "starting", "total": 0,
-                        "downloaded": 0, "dest": str(dest), "started": time.time()}
-    threading.Thread(target=_download_worker, args=(repo, dest), daemon=True).start()
-    return {"ok": True, "repo": repo}
+    return _start_download(dest, {"key": repo, "repo": repo, "skip": ["*.gguf", "*.onnx", "original/*", "*.pth"],
+                                  "needs": "config.json"}, _finish_full)
+
+
+def _start_download(dest: Path, note: dict, finish) -> dict:
+    try:
+        _downloads.add(dest, note, finish)
+    except (downloads.Failed, OSError) as exc:
+        return {"ok": False, "error": str(exc)}
+    log("download", f"starting {note['key']}")
+    return {"ok": True, "repo": note["key"]}
 
 
 @app.get("/admin/downloads")
 def admin_downloads():
-    out = []
-    for repo, rec in _downloads.items():
-        d = dict(rec)
-        if rec["status"] == "downloading":
-            p = Path(rec["dest"])
-            d["downloaded"] = dir_size(p) if p.exists() else 0
-        if d.get("total"):
-            d["percent"] = round(100 * d["downloaded"] / d["total"], 1)
-        out.append(d)
-    return {"downloads": out}
+    return {"downloads": [d.facts() for d in list(_downloads.all.values())]}
+
+
+@app.post("/admin/downloads/{what}")
+def change_download(what: str, repo: str):
+    """pause, continue or cancel. Cancelling removes what was downloaded so far."""
+    try:
+        _downloads.act(repo, what)
+    except (downloads.Failed, OSError) as exc:
+        return {"ok": False, "error": str(exc)}
+    return {"ok": True}
 
 
 @app.post("/admin/delete")

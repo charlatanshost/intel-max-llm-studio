@@ -10,7 +10,7 @@ driver step has not been done on a new machine.
 
 - Loading, chatting with and unloading models, with live card memory, power, temperature and error counts
 - Finding and downloading models: 40 popular ones and Hugging Face search, checked against the card's memory, with filters for type,
-  format, size and family. We have only tested the models marked "Tested on the Max"
+  format, size and family. Downloads can be paused, cancelled and continued, also after a restart. We have only tested the models marked "Tested on the Max"
 - Finding the Max card by itself, also next to other Intel or NVIDIA GPUs. Models run on one card: with several Max cards the first is
   used, and a card that shows up as two devices runs models on its first half. We have only been able to test this with one Max 1100
 - Compressed GGUF models through llama.cpp, with a patch that speeds up its Intel backend

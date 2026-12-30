@@ -399,7 +399,7 @@ async function install(repo) {
 async function pollDownloads() {
   let d;
   try { d = await (await fetch('/admin/downloads')).json(); } catch { return; }
-  const active = d.downloads.filter(x => ['starting', 'downloading'].includes(x.status));
+  const active = d.downloads.filter(x => ['starting', 'downloading', 'checking'].includes(x.status));
   if (active.length) {
     const a = active[0];
     const pct = a.percent != null ? ` — ${a.percent}%` : '';
@@ -411,7 +411,7 @@ async function pollDownloads() {
   const last = d.downloads[d.downloads.length - 1];
   if (last) {
     $('msg').textContent = last.status === 'done'
-      ? `${last.repo} installed.` : `Download failed: ${last.error || last.status}`;
+      ? `${last.repo} installed.` : last.status === 'paused' ? `${last.repo} is paused.` : `Download failed: ${last.error || last.status}`;
   }
   tick(); loadSuggested();
 }
