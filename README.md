@@ -49,8 +49,9 @@ Intel may stop offering old versions, so keep your own copies of the `.deb` file
 `intel-packages/oneapi/`, the script checks them against the list and installs those instead of downloading. They are not in this
 repository, because they are Intel's files under Intel's licenses.
 
-**2. The kernel driver.** Max cards need Intel's own i915 driver, `intel-i915-dkms`. It is built for the kernel you run and replaces the
-i915 that comes with Ubuntu, which does not run these cards. If your card already works, skip this step. Otherwise:
+**2. The kernel driver (required).** Max cards do not run without Intel's own i915 driver, `intel-i915-dkms`. It is built for the kernel
+you run and replaces the i915 that comes with Ubuntu, which does not run these cards. If your card already works, you have this driver
+and do not need to install it again. `./setup.sh` checks for it. If it is missing:
 
 ```bash
 sudo apt install linux-headers-$(uname -r) intel-i915-dkms intel-fw-gpu
