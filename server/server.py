@@ -53,6 +53,7 @@ import older_engine
 import max_card
 import max_engine
 import speedcheck
+import swarm
 from transformers import (
     StoppingCriteria,
     StoppingCriteriaList,
@@ -1522,6 +1523,70 @@ def chat(req: ChatRequest):
         "metrics": {"decode_throughput (tokens/s)": round(len(new) / dt, 2) if dt else None,
                     "duration (s)": round(dt, 2)},
     }
+
+
+class SwarmRequest(BaseModel):
+    model: str
+    job: str
+    workers: int = 4
+    tasks: list[dict] | None = None     # a plan the user has checked; otherwise the planner makes one
+    plan_only: bool = False
+    thinking: bool = False
+
+
+@app.post("/swarm")
+def run_swarm(req: SwarmRequest):
+    """Several agents on one job (swarm.py). The events of all of them share one connection."""
+    found = discover()
+    if req.model not in found:
+        raise HTTPException(status_code=404, detail=f"unknown model {req.model!r}")
+    facts = describe(found[req.model])
+    if facts["engine"] != "llama.cpp":
+        raise HTTPException(status_code=400, detail=f"{req.model}: a swarm needs a compressed (GGUF) model")
+    name, engine = req.model, get_model(req.model)
+
+    def ask(messages, stop, max_tokens, schema):
+        with _chat_turn(engine):
+            if stop.is_set():
+                return
+            body = {"messages": messages, "max_tokens": max_tokens, "temperature": DEFAULTS["temperature"],
+                    "top_p": DEFAULTS["top_p"], "reasoning_format": "auto", "return_progress": True}
+            if facts.get("can_toggle_thinking"):
+                body["chat_template_kwargs"] = {"enable_thinking": req.thinking}
+            if schema:
+                body["response_format"] = {"type": "json_schema", "json_schema": {"name": "plan", "schema": schema}}
+            t0, thought, reply = time.time(), False, engine.chat(body)
+            try:
+                for kind, item in reply:
+                    if kind == "text":
+                        yield "text", item
+                    elif kind == "delta" and not thought:
+                        thought = True
+                        yield "thinking", True
+                    elif kind == "progress":
+                        yield "progress", round(100 * item.get("processed", 0) / max(1, item.get("total", 0)))
+                    elif kind == "done":
+                        usage, stats_ = _engine_finish(name, item, time.time() - t0)
+                        yield "done", {"tokens": usage["completion_tokens"], "speed": stats_["tokens_per_second"],
+                                       "reason": item["reason"]}
+                    # Also between thoughts, which are not passed on.
+                    if stop.is_set():
+                        return
+            finally:
+                reply.close()
+
+    async def stream():
+        it = swarm.run(req.job, req.workers, engine.context, ask, engine.count, req.tasks, req.plan_only,
+                       req.thinking or not facts.get("can_toggle_thinking"))
+        try:
+            async for event in iterate_in_threadpool(it):
+                if event["type"] in ("failed", "error"):
+                    log("error", f"swarm with {name}: {event['error']}")
+                yield f"data: {json.dumps(event)}\n\n"
+        finally:
+            it.close()
+
+    return StreamingResponse(stream(), media_type="text/event-stream")
 
 
 @app.get("/loader", response_class=HTMLResponse)

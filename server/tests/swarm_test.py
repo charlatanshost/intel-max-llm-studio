@@ -1,0 +1,99 @@
+"""Checks the swarm with a made-up model. Run: python server/tests/swarm_test.py"""
+import json
+import sys
+import threading
+import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+import swarm                                                      # noqa: E402
+
+
+def count(text):
+    return len(text) // 4
+
+
+class Model:
+    """Plans `parts` parts, answers with the title of the part. `bad` parts fail."""
+
+    def __init__(self, parts=3, bad=(), plan=None, slow=0.02, answer="Result of {}"):
+        self.parts, self.bad, self.plan, self.slow, self.answer = parts, bad, plan, slow, answer
+        self.now = self.most = 0
+        self.lock, self.asked, self.stopped = threading.Lock(), [], 0
+
+    def __call__(self, messages, stop, max_tokens, schema):
+        with self.lock:
+            self.now += 1; self.most = max(self.most, self.now); self.asked.append((messages, max_tokens, schema))
+        try:
+            text = messages[-1]["content"]
+            if schema:
+                out = self.plan if self.plan is not None else json.dumps(
+                    {"tasks": [{"title": f"P{i}", "task": f"Do {i}"} for i in range(self.parts)]})
+            elif "Your part: " in text:
+                title = text.split("Your part: ")[1].split("\n")[0]
+                if title in self.bad:
+                    raise RuntimeError("boom")
+                out = self.answer.format(title)
+            else:
+                out = "Final"
+            yield "progress", 50
+            for i in range(0, len(out), 40):
+                time.sleep(self.slow)
+                if stop.is_set():
+                    self.stopped += 1
+                    return
+                yield "text", out[i:i + 40]
+            yield "done", {"tokens": count(out), "speed": 50, "reason": "length" if not out else "stop"}
+        finally:
+            with self.lock:
+                self.now -= 1
+
+
+def go(model, job="Write a guide", workers=4, context=16384, **kw):
+    ev = list(swarm.run(job, workers, context, model, count, **kw))
+    return ev, [e for e in ev if e["type"] == "error"]
+
+
+m = Model(); ev, bad = go(m)
+assert not bad and ev[-1]["type"] == "end" and m.most == 3, ev
+assert [t["title"] for e in ev if e["type"] == "plan" for t in e["tasks"]] == ["P0", "P1", "P2"]
+assert "".join(e["text"] for e in ev if e["type"] == "text" and e["id"] == "final") == "Final"
+last = m.asked[-1][0][-1]["content"]
+assert last.index("Result of P0") < last.index("Result of P1") < last.index("Result of P2"), "in the order of the plan"
+assert m.asked[0][2]["properties"]["tasks"]["maxItems"] == 4
+
+m = Model(bad=("P1",)); ev, bad = go(m)
+assert not bad and [e["id"] for e in ev if e["type"] == "failed"] == [1] and "P1" in m.asked[-1][0][-1]["content"].split("failed")[1]
+ev, bad = go(Model(bad=("P0", "P1", "P2"))); assert bad and ev[-1]["type"] == "error"
+for junk in ("no plan", "{}", '{"tasks": []}', '{"tasks": [3]}', '{"tasks": "x"}', '{"tasks": [{"title": "", "task": ""}]}', ""):
+    ev, bad = go(Model(plan=junk)); assert not bad and any(e["type"] == "note" for e in ev), junk
+ev, bad = go(Model(), plan_only=True); assert ev[-1]["type"] == "plan"
+m = Model(); ev, bad = go(m, tasks=[{"title": "Mine", "task": "x"}, {"title": "", "task": ""}])
+assert not bad and len(m.asked) == 2 and "Result of Mine" in m.asked[-1][0][-1]["content"], "an edited plan is used as it is"
+assert go(Model(), job="  ")[1] and go(Model(), job="word " * 20000)[1]
+ev, bad = go(Model(answer=""));  assert bad and "gave no answer" not in bad[0]["error"]
+
+# Whatever the sizes, all results and the final answer fit in the checker's chat.
+for context in (4096, 8192, 40960):
+    for thinks in (False, True):
+        for n in (1, 4, 8):
+            m = Model(parts=n, answer="{} " + "long text " * 9000, slow=0)
+            ev, bad = go(m, workers=n, context=context, thinks=thinks)
+            assert not bad, (context, n, bad)
+            for messages, most, _ in m.asked:
+                used = sum(count(x["content"]) for x in messages) + most
+                assert used <= context, (context, thinks, n, used)
+            assert m.asked[1][1] >= swarm.LEAST
+
+ev, bad = go(Model(parts=8), workers=8, context=2048)
+assert not bad and ev[0]["type"] == "note" and len(next(e for e in ev if e["type"] == "plan")["tasks"]) < 8
+assert go(Model(), context=2048, workers=8, tasks=[{"title": str(i), "task": "x"} for i in range(8)])[1], "an edited plan is not cut"
+
+# Closing the page stops every agent.
+m = Model(answer="{}" + "x" * 40000); r = swarm.run("job", 3, 16384, m, count)
+for e in r:
+    if e["type"] == "text" and e["id"] == 2:
+        break
+r.close(); time.sleep(0.3)
+assert m.now == 0 and m.stopped == 3, (m.now, m.stopped)
+print("all passed")

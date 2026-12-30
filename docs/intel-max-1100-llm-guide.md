@@ -343,6 +343,19 @@ chats. It stays on the card now, which saves about half a millisecond per pass.
 Every chat had its own code word, and none showed up in another chat. Replies are often worded differently together than alone, even at
 temperature 0. Qwen4 does the same on the CPU, and for one chat alone when only the size of the pieces its prompt is read in changes.
 
+### Swarm
+
+The Swarm page (`server/swarm.py`) uses these chats for one job. The planner answers in JSON with up to 8 parts, each part becomes one
+chat, and the checker gets the job and all results in one more chat. Set "Chats at once" to the number of workers, or some of them
+wait for a place. The length of each result is limited so that the checker can read all of them within one chat's context, and the
+planner makes fewer parts when that context is short. A worker that fails does not stop the others: the checker is told what is missing.
+The workers only write text. They cannot use tools, files or the internet.
+
+On the Max, Qwen3-8B Q4_K_M with 4 workers finished two jobs (`server/tests/swarm_card.py`, one run each) in 22 and 28 seconds, with
+2,250 and 1,975 tokens. The four workers of the first job wrote 1,282 tokens in 7.5 seconds, about 170 tok/s together. The planner and
+the checker each work alone, at about 70 tok/s, and take more than half of the time. This model's checker mostly joins the parts and
+corrects little, so check facts and figures yourself. The page itself was tested with the model on the processor.
+
 ### Using system memory for what does not fit
 
 Studio can put part of a model in system memory. On the Models page, set how many GB models may use (0, the default, is off) and pick a

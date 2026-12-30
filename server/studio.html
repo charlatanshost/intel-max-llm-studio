@@ -131,6 +131,14 @@
   #filters { display: flex; flex-wrap: wrap; gap: 10px; align-items: end; } #filters label { font-size: 13px; flex: 1 1 150px; max-width: 230px; }
   .inline { display: flex; gap: 10px; align-items: end; flex-wrap: wrap; } .inline label { font-size: 13px; width: 120px; }
   #ramset { margin: 0 0 14px; } #ramset summary { cursor: pointer; } #ramset .inline { align-items: center; } #ramgb { width: 80px; margin: 0 8px; }
+  #s_opts { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 20px; margin: 10px 0; } #s_opts select { width: auto; } #s_go { margin-left: auto; min-width: 84px; }
+  #s_job { resize: vertical; } #s_hint button { margin-left: 8px; }
+  .agents { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(280px, 100%), 1fr)); gap: 12px; }
+  .agent { border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; min-width: 0; }
+  .agent .st { font-size: 12px; color: var(--muted); } .agent .st.bad { color: var(--bad); }
+  .agent .body { max-height: 260px; overflow: auto; margin-top: 8px; font-size: 13px; } .live { white-space: pre-wrap; }
+  .agent details { font-size: 12.5px; color: var(--muted); } .agent details div { white-space: pre-wrap; } .agent summary { cursor: pointer; }
+  .part { display: grid; gap: 6px; margin-bottom: 12px; } .part > div { display: flex; gap: 8px; } .part textarea { resize: vertical; }
   .ctxpick { font-size: 12.5px; color: var(--muted); display: flex; align-items: center; gap: 8px; margin-top: 6px; } .ctxpick select { width: auto; }
   details.speed { font-size: 12.5px; color: var(--muted); margin-top: 4px; } details.speed summary { cursor: pointer; } details.speed p { margin: 8px 0; } details.speed table { font-variant-numeric: tabular-nums; }
   #toast { position: fixed; bottom: 42px; left: 50%; transform: translateX(-50%); background: var(--fg); color: var(--bg); padding: 8px 16px; border-radius: 8px; max-width: 80vw; z-index: 9; }
@@ -144,6 +152,7 @@
 
 <nav aria-label="Sections">
   <button data-tab="chat"><svg viewBox="0 0 24 24"><path d="M4 5h16v11H9l-5 4z"/></svg>Chat</button>
+  <button data-tab="swarm"><svg viewBox="0 0 24 24"><circle cx="12" cy="5" r="2.4"/><circle cx="5" cy="18" r="2.4"/><circle cx="12" cy="18" r="2.4"/><circle cx="19" cy="18" r="2.4"/><path d="M12 7.4v8.2M11 7l-5 8.8M13 7l5 8.8"/></svg>Swarm</button>
   <button data-tab="dev"><svg viewBox="0 0 24 24"><path d="M8 7l-5 5 5 5M16 7l5 5-5 5"/></svg>Developer</button>
   <button data-tab="models"><svg viewBox="0 0 24 24"><path d="M3 6h7l2 2h9v11H3z"/></svg>Models</button>
   <button data-tab="card"><svg viewBox="0 0 24 24"><path d="M3 4v16M3 7h18v9H3M7 16v3h7v-3"/><circle cx="14.5" cy="11.5" r="2.3"/></svg>Card</button>
@@ -175,6 +184,19 @@
     </aside>
   </section>
 
+  <section id="swarm" class="page" hidden><div>
+    <h1>Swarm</h1>
+    <p class="muted">Several agents work on one job with the loaded model. A planner splits the job, workers do the parts at the same time, and a checker corrects them and writes the final answer.</p>
+    <textarea id="s_job" rows="5" placeholder="Describe the job, for example: Compare four ways to heat a small workshop, with costs, risks and a recommendation" aria-label="The job"></textarea>
+    <div id="s_opts">
+      <label>Up to <select id="s_n"></select> workers</label>
+      <label><input type="checkbox" id="s_check"> Show me the plan first</label>
+      <label id="s_thinkrow"><input type="checkbox" id="s_think"> Think before answering (slower)</label>
+      <button class="pri" id="s_go">Run</button>
+    </div>
+    <p class="note" id="s_hint" hidden></p>
+    <div id="s_out"></div>
+  </div></section>
   <section id="card" class="page" hidden><div>
     <h1 id="c_name">Card</h1>
     <p class="muted" id="c_state"></p>
@@ -412,10 +434,11 @@ const model = () => stats && stats.models.find(m => m.name === picked);
 
 /* ---------- navigation ---------- */
 function show(t) {
-  if (!['chat', 'dev', 'models', 'card', 'discover'].includes(t)) t = 'chat';
+  if (!['chat', 'swarm', 'dev', 'models', 'card', 'discover'].includes(t)) t = 'chat';
   tab = t; location.hash = t;
   for (const s of document.querySelectorAll('main > section')) s.hidden = s.id !== t;
   for (const b of document.querySelectorAll('nav button')) b.dataset.tab === t ? b.setAttribute('aria-current', 'page') : b.removeAttribute('aria-current');
+  if (t === 'swarm') renderSwarm();
   if (t === 'dev') { refreshDev(); refreshHw(); }
   if (t === 'card') refreshCard();
   if (t === 'discover' && !$('results').children.length) suggested();
@@ -446,10 +469,11 @@ function renderStatus() {
   $('thinkrow').hidden = !(model() && model().can_toggle_thinking);
   renderCtx();
   if (tab === 'models') renderModels();
+  swarmHint();
 }
 async function load(name) {
   if (stats.loading) return toast(`${stats.loading.name} is still loading.`);
-  if (runs.size) return toast('Stop the running replies before switching models.');
+  if (runs.size || sw.ctl) return toast('Stop the running replies before switching models.');
   const size = stats.models.find(m => m.name === name)?.size || 0;
   if (stats.mglru && size > .4 * stats.ram && !confirm(`${name} is large, and a Linux memory setting called MGLRU is on. On our test machine that combination crashed the whole computer while loading.\n\nTo turn it off until the next restart, press Cancel and run this in a terminal:\necho 0 | sudo tee /sys/kernel/mm/lru_gen/enabled\n\nLoad it anyway?`)) return;
   picked = name; store('studio.model', name); $('pickdlg').close();
@@ -459,12 +483,12 @@ async function load(name) {
     if (!d.ok) toast('Could not load: ' + d.error);
     else if (!d.already_loaded) { const t = recall('studio.times', {}); t[name] = d.load_seconds; store('studio.times', t); }
   } catch (e) { toast('Could not load: ' + e.message); }
-  tick();
+  await tick();
 }
 async function eject(name) {
-  if (runs.size) return toast('Stop the running replies before ejecting.');
+  if (runs.size || sw.ctl) return toast('Stop the running replies before ejecting.');
   try { const d = await post('/admin/unload', {name}); if (!d.ok) toast(d.error); } catch (e) { toast(e.message); }
-  tick();
+  await tick();
 }
 $('eject').onclick = () => eject(stats.loaded[0]);
 function openPicker() { if (!stats) return; $('pickq').value = ''; renderPick(); if (!$('pickdlg').open) $('pickdlg').showModal(); $('pickq').focus(); }
@@ -998,6 +1022,132 @@ $('savedef').onclick = async () => {
   defTouched = false; defaults = d.defaults; for (const k in defaults) $('d_' + k).value = defaults[k];
   renderParams(); toast('Defaults saved');
 };
+
+/* ---------- swarm ----------
+   One request runs all agents; their events come mixed on one connection. */
+const sw = {ctl: null, job: '', tasks: [], agents: {}, asking: false, note: '', error: '', end: null, ...recall('studio.swarm', {})};
+const opts = recall('studio.swarmopts', {});
+$('s_n').append(...[2, 3, 4, 6, 8].map(n => h('option', {value: n, textContent: n})));
+$('s_n').value = opts.n || 4; $('s_check').checked = !!opts.check; $('s_think').checked = !!opts.think; $('s_job').value = sw.job;
+for (const k of ['s_n', 's_check', 's_think']) $(k).onchange = () => { store('studio.swarmopts', {n: +$('s_n').value, check: $('s_check').checked, think: $('s_think').checked}); swarmHint(); };
+const fresh = () => ({state: 'wait', text: ''});
+function swarmHint() {
+  if (!stats) return;
+  const m = model(), n = +$('s_n').value, p = $('s_hint');
+  $('s_thinkrow').hidden = !m?.can_toggle_thinking;
+  const at = m ? (m.loaded ? m.chats : m.chats_choice) || 1 : 0, want = n > 4 ? 8 : n > 2 ? 4 : 2;
+  const text = sw.ctl ? '' : !m ? 'Choose a model at the top first.' : m.engine !== 'llama.cpp' ? 'A swarm needs a compressed (GGUF) model. This one is full size.'
+    : at < Math.min(n, want) ? `${m.name} answers ${at === 1 ? 'one chat' : at + ' chats'} at a time, so ${at === 1 ? 'the workers take turns' : 'some workers have to wait'}.` : '';
+  if (p.dataset.text === text + want) return;
+  p.dataset.text = text + want; p.hidden = !text;
+  p.replaceChildren(text, text && at && m.engine === 'llama.cpp' ? h('button', {textContent: `Set to ${want} at once`, onclick: async () => {
+    if (runs.size || sw.ctl) return toast('Stop the running replies first.');
+    const again = m.loaded, d = await post('/admin/memory', {name: m.name, chats: want});
+    if (!d.ok) return toast(d.error);
+    if (again) { await eject(m.name); await load(m.name); } else { toast('Saved. Used when the model loads.'); tick(); }
+  }}) : '');
+}
+function agentState(a) {
+  return a.state === 'failed' ? 'Failed: ' + a.error : a.state === 'stopped' ? 'Stopped' : a.state === 'done' ? `Done, ${a.tokens} tokens` + (a.speed ? `, ${a.speed} tok/s` : '') + (a.reason === 'length' ? '. Cut off at its length limit' : '')
+    : a.state === 'wait' ? 'Waiting' : a.text ? 'Writing…' : a.thinking ? 'Thinking…' : a.read != null && a.read < 100 ? `Reading, ${a.read}%` : 'Starting…';
+}
+// Built once for each stage; while agents write, only their text changes.
+function agentCard(id, title, task) {
+  const a = sw.agents[id] ||= fresh();
+  const st = h('div', {className: 'st num'}), body = h('div', {className: 'body'});
+  a.paint = () => {
+    st.textContent = agentState(a); st.className = 'st num' + (a.state === 'failed' ? ' bad' : '');
+    const down = body.scrollHeight - body.scrollTop - body.clientHeight < 30;
+    if (a.state === 'done') { body.className = 'body'; body.replaceChildren(...[markdown(a.text)].flat()); }
+    else { body.className = 'body live'; body.textContent = a.text; if (down) body.scrollTop = body.scrollHeight; }
+  };
+  const box = h('div', {className: 'agent'}, h('b', {textContent: title}), st, task && h('details', {}, h('summary', {textContent: 'Instructions'}), h('div', {textContent: task})), body);
+  a.paint();
+  return box;
+}
+function planEditor() {
+  const list = h('div', {}), row = t => h('div', {className: 'part'},
+    h('div', {}, h('input', {value: t.title, ariaLabel: 'Title', oninput: e => t.title = e.target.value}), h('button', {textContent: 'Remove', onclick: () => { sw.tasks.splice(sw.tasks.indexOf(t), 1); renderSwarm(); }})),
+    h('textarea', {value: t.task, rows: 3, ariaLabel: 'Instructions', oninput: e => t.task = e.target.value}));
+  list.append(...sw.tasks.map(row));
+  return h('div', {}, h('h2', {textContent: 'The plan'}), h('p', {className: 'muted', textContent: 'Change anything you like, then start the workers. They cannot see each other\'s work.'}), list,
+    h('button', {textContent: 'Add a part', disabled: sw.tasks.length >= 8, onclick: () => { sw.tasks.push({title: '', task: ''}); renderSwarm(); }}), ' ',
+    h('button', {className: 'pri', textContent: 'Start the workers', disabled: !sw.tasks.length, onclick: () => runSwarm(sw.tasks)}));
+}
+function renderSwarm() {
+  $('s_go').textContent = sw.ctl ? 'Stop' : 'Run'; $('s_go').className = sw.ctl ? '' : 'pri'; $('s_job').disabled = !!sw.ctl;
+  swarmHint();
+  const out = [], f = sw.agents.final;
+  if (sw.error) out.push(h('p', {className: 'note bad', textContent: sw.error}));
+  if (sw.note) out.push(h('p', {className: 'note', textContent: sw.note}));
+  if (sw.asking) out.push(planEditor());
+  else {
+    if (f) {
+      const body = h('div', {className: 'body'}), st = h('span', {className: 'st'});
+      f.paint = () => { st.textContent = f.state === 'done' && sw.end ? `All agents: ${sw.end.tokens.toLocaleString()} tokens in ${sw.end.seconds} s` : 'Checker: ' + agentState(f);
+        if (f.state === 'done') { body.className = 'body'; body.replaceChildren(...[markdown(f.text)].flat()); } else { body.className = 'body live'; body.textContent = f.text; } };
+      f.paint();
+      out.push(h('h2', {textContent: 'Final answer'}), body, h('div', {className: 'acts'},
+        ...(f.state === 'done' ? [h('button', {className: 'bare', textContent: 'Copy', onclick: () => copy(f.text)}), h('button', {className: 'bare', textContent: 'Continue as a chat', onclick: swarmChat})] : []), st));
+    }
+    if (sw.tasks.length) out.push(h('h2', {textContent: 'Workers'}), h('div', {className: 'agents'}, ...sw.tasks.map((t, i) => agentCard(i, t.title, t.task))));
+    else if (sw.agents.plan && sw.ctl) out.push(h('h2', {textContent: 'Planner'}), h('p', {className: 'muted', textContent: stats?.loaded.includes(picked) ? 'Splitting the job into parts…' : 'Loading the model first…'}));
+  }
+  $('s_out').replaceChildren(...out);
+}
+function swarmChat() {
+  const c = {id: newId(), title: sw.job.slice(0, 48), system: '', params: {}, think: true,
+    messages: [{role: 'user', content: sw.job}, {role: 'assistant', content: sw.agents.final.text, model: sw.model, finish: 'stop'}]};
+  chats.unshift(c); save(c, 0); open(c); show('chat');
+}
+function swarmEvent(e) {
+  const a = e.id != null && (sw.agents[e.id] ||= fresh());
+  if (e.type === 'plan') { sw.tasks = e.tasks; renderSwarm(); }
+  else if (e.type === 'note') { sw.note = e.text; }
+  else if (e.type === 'error') { sw.error = e.error; }
+  else if (e.type === 'end') { sw.end = e; }
+  else if (a) {
+    if (e.type === 'start') { a.state = 'run'; if (e.id === 'final') renderSwarm(); }
+    else if (e.type === 'text') a.text += e.text;
+    else if (e.type === 'thinking') a.thinking = true;
+    else if (e.type === 'progress') a.read = e.value;
+    else if (e.type === 'failed') { a.state = 'failed'; a.error = e.error; }
+    else if (e.type === 'done') { a.state = 'done'; Object.assign(a, {tokens: e.tokens, speed: e.speed, reason: e.reason}); }
+    // Many small pieces arrive together, so paint each agent a few times a second.
+    if (e.type === 'done' || e.type === 'failed') { clearTimeout(a.timer); a.timer = 0; a.paint?.(); }
+    else a.timer ||= setTimeout(() => { a.timer = 0; a.paint?.(); }, 120);
+  }
+}
+async function runSwarm(tasks = null) {
+  const job = $('s_job').value.trim(), m = model();
+  if (!job) { $('s_job').focus(); return toast('Describe the job first.'); }
+  if (!m) return openPicker();
+  if (m.engine !== 'llama.cpp') return toast('A swarm needs a compressed (GGUF) model.');
+  if (!m.loaded) { await load(m.name); if (!model()?.loaded) return; }
+  const only = !tasks && $('s_check').checked, ctl = new AbortController();
+  Object.assign(sw, {ctl, job, model: m.name, tasks: tasks || [], agents: tasks ? {} : {plan: fresh()}, asking: false, note: '', error: '', end: null});
+  renderSwarm();
+  let last = '';
+  try {
+    const r = await fetch('/swarm', {method: 'POST', signal: ctl.signal, headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({model: m.name, job, workers: tasks ? 8 : +$('s_n').value, tasks, plan_only: only, thinking: $('s_think').checked})});
+    if (!r.ok) throw new Error((await r.json().catch(() => ({}))).detail || r.statusText);
+    const rd = r.body.getReader(), dec = new TextDecoder(); let buf = '';
+    for (;;) {
+      const {value, done} = await rd.read(); if (done) break;
+      buf += dec.decode(value, {stream: true});
+      const lines = buf.split('\n\n'); buf = lines.pop();
+      for (const l of lines) if (l.startsWith('data: ')) { const e = JSON.parse(l.slice(6)); if (e.type !== 'waiting') last = e.type; swarmEvent(e); }
+    }
+    if (!['end', 'error', 'plan'].includes(last)) sw.error = 'The connection to the server ended before the swarm finished.';
+  } catch (e) { sw.error = ctl.signal.aborted ? 'Stopped.' : e.message; }
+  for (const a of Object.values(sw.agents)) { clearTimeout(a.timer); a.timer = 0; if (a.state === 'run' || a.state === 'wait') a.state = 'stopped'; }
+  sw.ctl = null; sw.asking = only && last === 'plan' && !sw.error;
+  renderSwarm(); tick();
+  store('studio.swarm', {job, model: sw.model, tasks: sw.tasks, asking: sw.asking, note: sw.note, error: sw.error, end: sw.end,
+    agents: Object.fromEntries(Object.entries(sw.agents).map(([k, {paint, timer, ...a}]) => [k, a]))});
+}
+$('s_go').onclick = () => sw.ctl ? sw.ctl.abort() : runSwarm();
 
 /* ---------- start ---------- */
 (async () => {
