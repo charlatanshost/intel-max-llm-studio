@@ -116,6 +116,7 @@ def describe(path: Path) -> dict:
             "can_toggle_thinking": any(
                 k in str(meta.get("tokenizer.chat_template", ""))
                 for k in ("enable_thinking", "reasoning_effort")),
+            "can_use_tools": "tools" in str(meta.get("tokenizer.chat_template", "")),
         }
     return dict(_info_cache[key])
 
@@ -358,11 +359,14 @@ class Engine:
 
     def chat(self, body: dict):
         """Yield ("text", piece) items, then one ("done", {...}). With return_progress in the
-        body, also ("progress", {...}) while the prompt is read. Closing the
+        body, also ("progress", {...}) while the prompt is read. With a reasoning_format, thoughts
+        and tool calls come as ("delta", {...}) in OpenAI's form instead of inside the text. Closing the
         generator drops the connection, which makes llama-server stop."""
         conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=600)
-        tags = _InklingThoughts() if (self.arch or "").startswith("inkling") else None
-        if tags:
+        split = "reasoning_format" in body
+        inkling = (self.arch or "").startswith("inkling")
+        tags = _InklingThoughts() if inkling and not split else None
+        if inkling:
             # Inkling has effort levels rather than an on/off switch.
             kwargs = dict(body.get("chat_template_kwargs") or {})
             if kwargs.pop("enable_thinking", None) is False:
@@ -375,8 +379,9 @@ class Engine:
                          {"Content-Type": "application/json"})
             r = conn.getresponse()
             if r.status != 200:
-                raise RuntimeError(_message(r.read()))
-            if self.arch == "ouro" and \
+                why = _message(r.read())
+                raise (Refused if r.status == 400 or "schema" in why else RuntimeError)(why)
+            if self.arch == "ouro" and not split and \
                     (body.get("chat_template_kwargs") or {}).get("enable_thinking"):
                 yield "text", "<think>\n"   # its template puts the opening tag in the prompt
             done = {"reason": None, "usage": {}, "timings": {}}
@@ -392,7 +397,10 @@ class Engine:
                 if d.get("prompt_progress"):
                     yield "progress", d["prompt_progress"]
                 for c in d.get("choices") or []:
-                    text = c.get("delta", {}).get("content")
+                    delta = c.get("delta", {})
+                    if extra := {k: delta[k] for k in ("reasoning_content", "tool_calls") if delta.get(k)}:
+                        yield "delta", extra
+                    text = delta.get("content")
                     if text and tags:
                         text = tags.feed(text)
                     if text:
@@ -416,6 +424,10 @@ class Engine:
             except subprocess.TimeoutExpired:
                 self.proc.kill()
                 self.proc.wait()
+
+
+class Refused(RuntimeError):
+    """The request itself is wrong, for example a schema the engine cannot use."""
 
 
 def _message(body: bytes) -> str:

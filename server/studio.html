@@ -193,6 +193,7 @@
       <div class="inline"><code class="mono" id="chatcode"></code><button id="copycode">Copy</button></div></div>
     <h2>Example request</h2>
     <pre class="block" id="curl"></pre>
+    <p class="muted">GGUF models also take <code class="mono">tools</code> and <code class="mono">response_format</code>. The models marked Tools can call tools. Studio passes the calls to your program, which runs them.</p>
     <h2>Activity</h2>
     <pre class="block" id="events" tabindex="0"></pre>
     <h2>Defaults for requests that set none</h2>
@@ -792,7 +793,7 @@ function renderModels() {
   $('msum').textContent = `${stats.models.length} installed, ${gb(stats.models.reduce((a, m) => a + m.size, 0))} on disk, ${gb(stats.disk_free)} free. One model is loaded at a time.`;
   $('mlist').replaceChildren(...stats.models.map(m => {
     const facts = [m.engine === 'llama.cpp' ? 'Compressed (GGUF)' + (m.device ? ', on the ' + m.device : '') : m.engine === 'max' ? 'Full size, tuned for Intel Max cards' : 'Full size', m.arch, m.context && m.context.toLocaleString() + ' token context', m.layers && m.layers + ' layers', gb(m.size), m.system_bytes && mem(m.system_bytes) + ' in system memory'].filter(Boolean).join(', ');
-    return h('div', {className: 'item'}, h('div', {}, h('b', {textContent: m.name}), m.loaded && h('span', {className: 'tag ok', textContent: 'Loaded'}), m.custom_code && h('span', {className: 'tag warn', textContent: 'Runs its own code', title: 'This model ships Python code that runs on this machine when loaded'}), h('div', {className: 'sub', textContent: facts}), h('div', {className: 'sub mono', textContent: m.path}), contextPicker(m), speedEl(m)),
+    return h('div', {className: 'item'}, h('div', {}, h('b', {textContent: m.name}), m.loaded && h('span', {className: 'tag ok', textContent: 'Loaded'}), m.can_use_tools && m.engine === 'llama.cpp' && h('span', {className: 'tag', textContent: 'Tools', title: 'Can call tools that a program offers it through the API'}), m.custom_code && h('span', {className: 'tag warn', textContent: 'Runs its own code', title: 'This model ships Python code that runs on this machine when loaded'}), h('div', {className: 'sub', textContent: facts}), h('div', {className: 'sub mono', textContent: m.path}), contextPicker(m), speedEl(m)),
       h('div', {className: 'go'}, h('button', {className: m.loaded ? '' : 'pri', textContent: m.loaded ? 'Eject' : 'Load', disabled: !!stats.loading, onclick: () => m.loaded ? eject(m.name) : load(m.name)}),
         h('button', {textContent: 'Delete', disabled: m.loaded || !!stats.loading, onclick: async () => { if (!confirm(`Delete ${m.name} (${gb(m.size)}) from disk? To use it again you would have to download it again.`)) return; const d = await post('/admin/delete', {name: m.name}); toast(d.ok ? m.name + ' deleted' : d.error); tick(); }})));
   }));

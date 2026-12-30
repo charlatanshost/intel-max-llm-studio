@@ -39,7 +39,7 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 from starlette.datastructures import Headers
 from starlette.concurrency import iterate_in_threadpool, run_in_threadpool
-from pydantic import BaseModel
+from pydantic import BaseModel, model_validator
 
 import attachments
 import catalog as hub
@@ -464,7 +464,21 @@ def _load(name: str, path: str):
 
 class Message(BaseModel):
     role: str
-    content: str = ""
+    # OpenAI clients also send a list of parts, or nothing next to tool calls.
+    content: str | list[dict] | None = ""
+    tool_calls: list[dict] | None = None
+    tool_call_id: str | None = None
+    name: str | None = None
+    reasoning_content: str | None = None
+
+    def plain(self) -> dict:
+        text = self.content or ""
+        if isinstance(text, list):
+            if other := {str(p.get("type")) for p in text} - {"text"}:
+                raise HTTPException(status_code=400, detail=f"Only text can be sent, not {', '.join(sorted(other))}")
+            text = "\n".join(str(p.get("text") or "") for p in text)
+        more = {k: v for k in ("tool_calls", "tool_call_id", "name", "reasoning_content") if (v := getattr(self, k))}
+        return {"role": "system" if self.role == "developer" else self.role, "content": text, **more}
 
 
 class ChatRequest(BaseModel):
@@ -482,6 +496,26 @@ class ChatRequest(BaseModel):
     enable_thinking: bool | None = None
     # Adds chunks that say how much of the prompt has been read.
     progress: bool = False
+    # The rest only works with GGUF models.
+    tools: list[dict] | None = None
+    tool_choice: str | dict | None = None
+    parallel_tool_calls: bool | None = None
+    response_format: dict | None = None
+    stop: str | list[str] | None = None
+    min_p: float | None = None
+    presence_penalty: float | None = None
+    frequency_penalty: float | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _newer_name(cls, data):
+        if isinstance(data, dict) and data.get("max_tokens") is None and data.get("max_completion_tokens"):
+            data = {**data, "max_tokens": data["max_completion_tokens"]}
+        return data
+
+    @property
+    def structured(self) -> bool:
+        return bool(self.tools) or (self.response_format or {}).get("type", "text") != "text"
 
 
 @app.get("/v1/models")
@@ -1171,7 +1205,7 @@ def admin_delete(name: str):
 
 
 def _prepare(req: ChatRequest, tok, model):
-    msgs = [{"role": m.role, "content": m.content} for m in req.messages]
+    msgs = [m.plain() for m in req.messages]
     extra = {} if req.enable_thinking is None else {"enable_thinking": req.enable_thinking}
     text = tok.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True, **extra)
     inputs = tok(text, return_tensors="pt").to(DEVICE)
@@ -1234,8 +1268,17 @@ def _engine_body(req: ChatRequest) -> dict:
         v = getattr(req, name)
         return DEFAULTS[name] if v is None else v
 
-    body = {"messages": [{"role": m.role, "content": m.content} for m in req.messages],
+    body = {"messages": [m.plain() for m in req.messages],
             **{k: pick(k) for k in ("temperature", "top_p", "max_tokens")}}
+    for k in ("tools", "tool_choice", "parallel_tool_calls", "response_format", "stop", "min_p",
+              "presence_penalty", "frequency_penalty"):
+        if (v := getattr(req, k)) is not None:
+            body[k] = v
+    if req.structured:
+        # Programs read these replies, so thoughts are kept apart from the answer.
+        body["reasoning_format"] = "auto"
+        if req.max_tokens is None:
+            del body["max_tokens"]      # half a tool call or half a JSON object is of no use
     if req.top_k is not None:
         body["top_k"] = max(0, req.top_k)
     if req.repetition_penalty is not None and req.repetition_penalty > 0:
@@ -1262,6 +1305,21 @@ def _engine_finish(name: str, done: dict, seconds: float) -> tuple[dict, dict]:
              "generation_time": round(seconds, 2)})
 
 
+def _add_call(calls: dict, piece: dict) -> None:
+    """Join the streamed pieces of a tool call."""
+    c = calls.setdefault(piece.get("index", 0), {"id": "", "type": "function", "function": {"name": "", "arguments": ""}})
+    c["id"] = piece.get("id") or c["id"]
+    for k, v in (piece.get("function") or {}).items():
+        c["function"][k] = c["function"].get(k, "") + (v or "")
+
+
+@app.exception_handler(HTTPException)
+async def _error(request: Request, exc: HTTPException):
+    """OpenAI clients look for error.message, Studio for detail."""
+    return JSONResponse({"detail": exc.detail, "error": {"message": str(exc.detail), "code": exc.status_code,
+                         "type": "invalid_request_error" if exc.status_code < 500 else "server_error"}}, exc.status_code)
+
+
 @app.post("/v1/chat/completions")
 def chat(req: ChatRequest):
     # Reject unknown model ids rather than silently substituting one. Only one
@@ -1274,6 +1332,14 @@ def chat(req: ChatRequest):
         )
 
     name = req.model
+    for m in req.messages:
+        m.plain()                       # refuse what cannot be sent before loading anything
+    if req.structured:
+        facts = describe(discover()[name])
+        if facts["engine"] != "llama.cpp":
+            raise HTTPException(status_code=400, detail=f"{name}: tools and structured answers need a GGUF model")
+        if req.tools and req.tool_choice != "none" and not facts.get("can_use_tools"):
+            raise HTTPException(status_code=400, detail=f"{name} was not made to use tools")
     entry = get_model(name)
     cid = f"xpu-{uuid.uuid4().hex[:20]}"
     created = int(time.time())
@@ -1282,15 +1348,21 @@ def chat(req: ChatRequest):
     tok, model = (None, None) if engine else entry
 
     if engine and not req.stream:
-        parts, done = [], {}
+        parts, thoughts, calls, done = [], [], {}, {}
         with _chat_turn():
             t0 = time.time()
             try:
                 for kind, item in engine.chat(_engine_body(req)):
                     if kind == "text":
                         parts.append(item)
+                    elif kind == "delta":
+                        thoughts.append(item.get("reasoning_content") or "")
+                        for c in item.get("tool_calls") or []:
+                            _add_call(calls, c)
                     else:
                         done = item
+            except gguf_engine.Refused as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
             except Exception as exc:                             # noqa: BLE001
                 log("error", f"{name}: {exc}")
                 raise HTTPException(status_code=500, detail=str(exc)) from exc
@@ -1299,7 +1371,9 @@ def chat(req: ChatRequest):
         return {
             "id": cid, "object": "chat.completion", "created": created, "model": name,
             "choices": [{"index": 0,
-                         "message": {"role": "assistant", "content": "".join(parts)},
+                         "message": {"role": "assistant", "content": "".join(parts) or (None if calls else ""),
+                                     **({"reasoning_content": t} if (t := "".join(thoughts)) else {}),
+                                     **({"tool_calls": list(calls.values())} if calls else {})},
                          "finish_reason": done["reason"]}],
             "usage": usage,
             "metrics": {"decode_throughput (tokens/s)": stats_["tokens_per_second"],
@@ -1327,6 +1401,9 @@ def chat(req: ChatRequest):
                         if kind == "text":
                             pieces += 1
                             yield event({"content": item})
+                        elif kind == "delta":
+                            pieces += 1
+                            yield event(item)
                         elif kind == "progress":
                             yield event({}, progress={k: item.get(k, 0) for k in ("total", "cache", "processed", "time_ms")})
                         else:

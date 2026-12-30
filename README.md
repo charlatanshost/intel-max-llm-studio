@@ -20,6 +20,9 @@ driver step has not been done on a new machine.
 - Attaching text, code, PDF and Word (.docx) files to a message. Studio takes the text out of them, so pictures and scanned pages are
   not read. The page shows how many tokens a file takes and how much of it the model has read
 - Chats saved on the computer, so they are the same in every browser
+- An OpenAI-compatible API, with tool calls and structured answers (JSON or your own schema) for GGUF models. Tested with Qwen3-8B,
+  Qwen4 and Inkling 2 Mini. Ouro has no tool support, but does structured answers. Studio passes tool calls to your program and never
+  runs them itself. Coding assistants need long contexts, which you can set for each model under Models
 - Optional use of system memory, up to a limit you set, for longer contexts and models that do not fit on the card (slower)
 
 | Model | Format | Reply speed on a Max 1100 | Reading a long prompt |
