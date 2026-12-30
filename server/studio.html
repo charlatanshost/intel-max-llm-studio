@@ -157,7 +157,12 @@
   .ctxpick { font-size: 12.5px; color: var(--muted); display: flex; align-items: center; gap: 8px; margin-top: 6px; } .ctxpick select { width: auto; }
   details.speed { font-size: 12.5px; color: var(--muted); margin-top: 4px; } details.speed summary { cursor: pointer; } details.speed p { margin: 8px 0; } details.speed table { font-variant-numeric: tabular-nums; }
   #webbox input[type=radio] { width: auto; flex: none; accent-color: var(--accent); }
-  #webon[aria-pressed=true] { color: var(--ok); }
+  #docson { max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .docset { border: 1px solid var(--line); border-radius: 8px; padding: 9px 12px; margin: 8px 0; } .docset.on { border-color: var(--accent); } .docset > div { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; } .docset b { flex: 1 1 160px; overflow-wrap: anywhere; }
+  .docset ul { max-height: 30vh; overflow: auto; } #docdlg { max-height: 80vh; overflow: auto; }
+  button.cite { border: 0; background: none; color: var(--accent); padding: 0 1px; font: inherit; font-size: .85em; vertical-align: super; line-height: 1; min-height: 0; }
+  details.passage { margin: 5px 0; overflow-wrap: anywhere; } details.think details.passage div { border-left: 2px solid var(--line); padding-left: 10px; max-height: 40vh; overflow: auto; }
+  #webon[aria-pressed=true], #docson[aria-pressed=true] { color: var(--ok); }
   .weblist { list-style: none; margin: 6px 0 0; padding: 0; } .weblist li { margin: 5px 0; overflow-wrap: anywhere; } .weblist li a { display: block; margin-left: 14px; }
   .choice { display: flex; gap: 10px; align-items: baseline; margin: 10px 0; cursor: pointer; } .choice .muted { display: block; font-size: 12.5px; }
   #toast { position: fixed; bottom: 42px; left: 50%; transform: translateX(-50%); background: var(--fg); color: var(--bg); padding: 8px 16px; border-radius: 8px; max-width: 80vw; z-index: 9; }
@@ -172,6 +177,7 @@
     nav { grid-row: 3; flex-direction: row; justify-content: space-around; border: 0; border-top: 1px solid var(--line); padding: 3px 0 max(3px, env(safe-area-inset-bottom)); }
     nav button { flex: 1; width: auto; } footer { display: none; }
     #picker { min-width: 0; max-width: 76vw; }
+    #box > div:last-child { flex-wrap: wrap; } #ctx { order: 1; flex: 1 1 100% !important; } #send { margin-left: auto; } #docson { max-width: 150px; }
     #compose textarea, input:not([type=checkbox]):not([type=range]), select { font-size: 16px; }
     .item > :first-child { flex-basis: 100%; } .item .go { flex-wrap: wrap; width: 100%; } .item .go select { flex: 1; min-width: 0; max-width: none; }
     button.bare { padding: 8px 9px; font-size: 13px; } .chatrow > :last-child { opacity: 1; }
@@ -203,7 +209,7 @@
       <div id="compose"><div class="col" id="box">
         <div id="files" aria-live="polite"></div>
         <textarea id="input" rows="2" placeholder="Type a message" aria-label="Message"></textarea>
-        <div><button class="bare" id="attach" title="Pictures, text, code, PDF or Word files. You can also drop them here.">Attach files</button><input type="file" id="filepick" multiple hidden><button class="bare" id="webon" aria-pressed="false">Web: off</button><span id="ctx" class="num" style="flex:1"></span><button class="pri" id="send">Send</button></div>
+        <div><button class="bare" id="attach" title="Pictures, text, code, PDF or Word files. You can also drop them here.">Attach files</button><input type="file" id="filepick" multiple hidden><button class="bare" id="webon" aria-pressed="false">Web: off</button><button class="bare" id="docson" title="Ask about a folder of your own documents.">Documents</button><span id="ctx" class="num" style="flex:1"></span><button class="pri" id="send">Send</button></div>
       </div></div>
     </div>
     <aside id="params">
@@ -307,6 +313,11 @@
   <span id="f_state"></span><span class="num" id="f_mem"></span>
   <span class="num opt" id="f_speed"></span><span class="num opt" id="f_disk"></span>
 </footer>
+<dialog id="docdlg" aria-labelledby="doctitle"><h2 id="doctitle" style="margin-top:0">Ask about your documents</h2>
+  <p class="muted">Choose a folder and Studio finds the passages that matter for each question. PDF, Word and text files work. Only their text is copied into Studio, on this computer. Your files stay as they are. Everyone who can see the chats here can ask about them.</p>
+  <div id="docBox"></div><p class="note" id="docSay" role="status" hidden></p>
+  <div class="inline" style="margin-top:12px"><button class="pri" id="docfolder">Add a folder</button><button id="docfiles">Add files</button><span style="flex:1"></span><button id="docclose">Close</button></div>
+  <input type="file" id="docdir" webkitdirectory multiple hidden><input type="file" id="docpick" multiple hidden></dialog>
 <dialog id="pickdlg"><input id="pickq" placeholder="Filter your models" aria-label="Filter your models"><div id="picklist" style="margin-top:8px"></div></dialog>
 <div id="toast" role="status" hidden></div>
 
@@ -351,7 +362,7 @@ let home = 'browser';                       // or 'computer'
 const syncs = new WeakMap(), gone = new Set();
 const sync = c => syncs.get(c) || (syncs.set(c, {}), syncs.get(c));
 const newId = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 6).padEnd(4, '0');
-const bodyOf = c => JSON.stringify({title: c.title, messages: c.messages, system: c.system || '', params: c.params || {}, think: c.think !== false, ...(c.web && {web: true})});
+const bodyOf = c => JSON.stringify({title: c.title, messages: c.messages, system: c.system || '', params: c.params || {}, think: c.think !== false, ...(c.web && {web: true}), ...(c.docs && {docs: c.docs})});
 async function api(path, opt = {}, base = '/chats') {
   const r = await fetch(base + path, {...opt, headers: {'Content-Type': 'application/json', 'X-Chat-Code': recall('studio.code', '')}});
   const d = await r.json().catch(() => ({}));
@@ -719,6 +730,8 @@ function chatFrom(d) {
     const steps = (Array.isArray(m.web) ? m.web : []).filter(w => w && ['search', 'page'].includes(w.kind) && str(w.what)).map(w => ({kind: w.kind, what: w.what, state: w.state === 'done' ? 'done' : 'failed', ...(str(w.error) && {error: w.error}),
       found: (Array.isArray(w.found) ? w.found : []).filter(f => f && /^https?:\/\//.test(f.url)).map(f => ({title: str(f.title) || f.url, url: f.url}))}));
     if (Array.isArray(m.web)) out.web = steps;
+    if (Array.isArray(m.docs)) out.docs = m.docs.filter(w => w && ['search', 'read', 'list'].includes(w.kind)).map(w => ({kind: w.kind, what: str(w.what), state: w.state === 'done' ? 'done' : 'failed', ...(str(w.error) && {error: w.error}),
+      found: (Array.isArray(w.found) ? w.found : []).filter(f => f && Number.isInteger(f.n) && typeof f.text === 'string').map(f => ({n: f.n, file: str(f.file), page: count(f.page), part: count(f.part), text: f.text}))}));
     const u = m.usage, t = m.stats;
     if (u && Number.isFinite(u.total_tokens) && Number.isFinite(u.completion_tokens)) {
       out.usage = {prompt_tokens: count(u.prompt_tokens), completion_tokens: count(u.completion_tokens), total_tokens: count(u.total_tokens)};
@@ -728,7 +741,7 @@ function chatFrom(d) {
   });
   const params = {};
   for (const [k, , min, max] of PARAMS) if (Number.isFinite(d.params?.[k])) params[k] = Math.min(max, Math.max(min, d.params[k]));
-  return {id: newId(), title: str(d.title).trim().slice(0, 200) || 'Chat', messages, system: str(d.system), params, think: d.think !== false, ...(d.web === true && {web: true})};
+  return {id: newId(), title: str(d.title).trim().slice(0, 200) || 'Chat', messages, system: str(d.system), params, think: d.think !== false, ...(d.web === true && {web: true}), ...(d.docs && /^[a-f0-9]{16}$/.test(d.docs.id) && {docs: {id: d.docs.id, name: str(d.docs.name) || 'Documents'}})};
 }
 async function openSaved(list) {
   const bad = []; let last = null;
@@ -753,6 +766,7 @@ function asMarkdown(c) {
     if (m.files?.length) out.push(m.files.map(f => '- Attached file: ' + f.name).join('\n'));
     const t = m.role === 'user' ? m.content : split(m.content).answer;
     if (t) out.push(t);
+    if (m.docs) { const named = new Set([...t.matchAll(/\[(\d+(?:\s*,\s*\d+)*)\]/g)].flatMap(x => x[1].split(',').map(Number))), used = passagesOf(m).filter(p => named.has(p.n)); if (used.length) out.push('From the documents:\n\n' + used.map(p => `- [${p.n}] ${placeOf(p)}`).join('\n')); }
     if (m.web?.length) out.push('Looked up on the web:\n\n' + m.web.map(w => `- ${w.kind === 'search' ? 'Search' : 'Page'}: ${w.what}` + (w.kind === 'search' ? (w.found || []).map(f => `\n  - ${f.title}: ${f.url}`).join('') : '')).join('\n'));
     const note = m.error || (m.finish === 'length' ? 'Stopped at the max tokens limit.' : m.finish === 'stopped' ? 'This reply was stopped.' : '');
     if (note) out.push(`*${note}*`);
@@ -789,8 +803,35 @@ function fillBody(el, m, live) {
   if (s.think) kids.push(h('details', {className: 'think', open: wasOpen ?? false}, h('summary', {textContent: s.done ? 'Thoughts' : live ? 'Thinking…' : 'Thoughts (cut off)'}), h('div', {textContent: s.think})));
   if (s.answer) kids.push(...markdown(s.answer));
   if (m.web) markLinks(kids, m);
+  if (m.docs) { citeDocs(kids, m, !live && !!s.answer); kids.unshift(docsEl(m, live, el.querySelector('details.web')?.open)); }
   if (live && !s.think && !s.answer) kids.push(h('span', {className: 'muted num', textContent: runs.get(cur)?.read != null ? `Reading the prompt, ${runs.get(cur).read}%` : queued() ? 'Waiting for another reply to finish…' : stats.loaded.includes(m.model) ? 'Reading the prompt…' : loadsFast(m.model) ? 'Loading the model first…' : 'Loading the model first. This can take about 90 seconds…'}));
   el.replaceChildren(...kids);
+}
+// Passages of the user's documents, each with the number the model uses for it.
+const passagesOf = m => [...new Map(m.docs.flatMap(w => (w.found || []).map(p => [p.n, p]))).values()].sort((a, b) => a.n - b.n);
+const placeOf = p => p.file + (p.page ? `, page ${p.page}` : p.part > 1 ? `, part ${p.part}` : '');
+function docsEl(m, live, wasOpen) {
+  const list = passagesOf(m), now = live && m.docs.findLast(w => w.state === 'running'), n = new Set(list.map(p => p.file)).size;
+  const did = m.docs.filter(w => w.what).map(w => (w.kind === 'search' ? `Searched for “${w.what}”` : w.kind === 'read' ? `Read ${w.what}` : 'Listed the documents') + (w.state === 'failed' ? `: ${w.error || 'stopped'}` : ''));
+  return h('details', {className: 'think web', open: wasOpen ?? false},
+    h('summary', {textContent: now ? (now.kind === 'search' ? `Looking for “${now.what}”…` : now.kind === 'read' ? `Reading ${now.what}…` : 'Listing the documents…') : list.length ? `Documents: ${list.length} passage${list.length === 1 ? '' : 's'} from ${n} file${n === 1 ? '' : 's'}` : live && !m.docs.length ? 'Looking in the documents…' : 'Documents: nothing found' }),
+    ...did.map(t => h('div', {textContent: t})),
+    ...list.map(p => { const d = h('details', {className: 'web passage'}, h('summary', {textContent: `[${p.n}] ${placeOf(p)}`}), h('div', {textContent: p.text})); d.dataset.n = p.n; return d; }));
+}
+// Turns [3] into a button that shows passage 3.
+function citeDocs(kids, m, ended) {
+  const known = new Map(passagesOf(m).map(p => [p.n, p])); let any = false;
+  for (const k of kids) if (k.matches && !k.matches('details')) {
+    const walk = document.createTreeWalker(k, NodeFilter.SHOW_TEXT), texts = [];
+    while (walk.nextNode()) if (/\[\d/.test(walk.currentNode.data) && !walk.currentNode.parentElement.closest('code, a')) texts.push(walk.currentNode);
+    for (const t of texts) t.replaceWith(...t.data.split(/(\[\d+(?:\s*,\s*\d+)*\])/).flatMap((x, i) => i % 2 ? x.slice(1, -1).split(',').map(Number).map(n => {
+      const p = known.get(n);
+      if (!p) return h('span', {className: 'tag warn', textContent: `[${n}] is no passage`, title: 'The model was not given a passage with this number.'});
+      any = true;
+      return h('button', {className: 'cite', textContent: `[${n}]`, title: placeOf(p), onclick: e => { const box = e.target.closest('.body').querySelector('details.web'), d = box.querySelector(`[data-n="${n}"]`); box.open = d.open = true; d.scrollIntoView({block: 'nearest'}); }});
+    }) : x));
+  }
+  if (ended && known.size && !any) kids.push(h('div', {className: 'note', textContent: 'This answer names no passage, so check it against the documents.'}));
 }
 // What the model looked up. Titles come from the web, so they are only ever shown as text.
 const webLink = f => /^https?:\/\//.test(f.url) ? h('a', {href: f.url, target: '_blank', rel: 'noopener noreferrer', textContent: f.title, title: f.url}) : f.title;
@@ -942,7 +983,7 @@ async function reply() {
   if (!picked) { renderChat(); return openPicker(); }
   if (crowded()) return renderChat();
   const chat = cur, m = {role: 'assistant', content: '', model: picked};
-  const history = chat.messages.filter(x => x.content || x.files || x.pictures).map(x => ({role: x.role, content: x.role === 'assistant' ? split(x.content).answer : sentBy(x, model()?.can_see)}));
+  const history = chat.messages.filter(x => x.content || x.files || x.pictures).map(x => ({role: x.role, content: x.role === 'assistant' ? (x.docs ? split(x.content).answer.replace(/ ?\[\d+(?:\s*,\s*\d+)*\]/g, '') : split(x.content).answer) : sentBy(x, model()?.can_see)}));     // the numbers of an older answer mean nothing in the next
   if (chat.system.trim()) history.unshift({role: 'system', content: chat.system.trim()});
   const req = {model: picked, messages: history, stream: true, progress: true, ...chat.params};
   if (model() && model().can_toggle_thinking) req.enable_thinking = chat.think !== false;
@@ -950,6 +991,7 @@ async function reply() {
     if (model() && !canWeb(model())) toast(`${picked} cannot use tools, so it answers without the web.`);
     else { req.web = true; m.web = []; req.web_links = [...new Set(chat.messages.flatMap(x => (x.web || []).flatMap(w => (w.found || []).map(f => f.url))))].slice(-300); }
   }
+  if (chat.docs) { req.documents = chat.docs.id; m.docs = []; }
   chat.messages.push(m);
   const run = {msg: m, ctl: new AbortController(), body: null};
   runs.set(chat, run);
@@ -963,7 +1005,7 @@ async function reply() {
     fillBody(run.body, m, true); if (stick) log.scrollTop = log.scrollHeight;
   }, 80);
   try {
-    const r = await fetch('/v1/chat/completions', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(req), signal: run.ctl.signal});
+    const r = await fetch('/v1/chat/completions', {method: 'POST', headers: {'Content-Type': 'application/json', 'X-Chat-Code': recall('studio.code', '')}, body: JSON.stringify(req), signal: run.ctl.signal});
     if (!r.ok) { const t = await r.text(); let d; try { d = JSON.parse(t).detail; } catch {} throw new Error(typeof d === 'string' ? d : t || r.statusText); }
     const rd = r.body.pipeThrough(new TextDecoderStream()).getReader();
     let buf = '';
@@ -979,7 +1021,8 @@ async function reply() {
         if (d.error) throw new Error(d.error.message);
         const c = d.choices[0], g = d.progress;
         if (g && g.total > g.cache) { run.read = Math.min(100, Math.round(100 * (g.processed - g.cache) / (g.total - g.cache))); dirty = true; }
-        if (d.web?.fresh) { m.content = ''; dirty = true; }
+        if (d.documents && !d.documents.fresh) { const at = m.docs.findIndex(w => w.id === d.documents.id); at < 0 ? m.docs.push(d.documents) : m.docs[at] = d.documents; dirty = true; }
+        if (d.documents?.fresh || d.web?.fresh) { m.content = ''; dirty = true; }
         else if (d.web) { const at = (m.web ||= []).findIndex(w => w.id === d.web.id); at < 0 ? m.web.push(d.web) : m.web[at] = d.web; dirty = true; }
         if (c.delta.content) { m.content += c.delta.content; dirty = true; }
         if (c.finish_reason) { m.finish = c.finish_reason; m.usage = d.usage; m.stats = d.stats; }
@@ -993,6 +1036,62 @@ async function reply() {
   if (cur === chat) { const log = $('log'); renderChat(log.scrollHeight - log.scrollTop - log.clientHeight > 80); } else renderList();
   tick();
 }
+/* Folders of documents. The browser reads the files and sends them one by one. */
+const docKinds = /\.(pdf|docx|txt|text|md|markdown|rst|org|tex|log|csv|tsv|json|jsonl|xml|yaml|yml|toml|ini|cfg|conf|html?|css|js|ts|py|sh|c|h|cpp|hpp|rs|go|java|sql|srt|vtt)$/i;
+let docTarget = null, docBusy = false;
+const docApi = (path = '', opt) => api(path, opt, '/documents');
+const docSay = t => { $('docSay').textContent = t; $('docSay').hidden = !t; };
+function useDocs(d) {
+  if (d) { cur.docs = {id: d.id, name: d.name}; if (cur.web) { delete cur.web; toast('The web is off now. A chat can use the web or documents, not both, so that nothing from them ends up in a search.'); } } else delete cur.docs;
+  save(); renderWeb(); renderDocs();
+}
+async function renderDocs() {
+  let list; try { list = (await docApi()).folders; } catch (e) { $('docfolder').disabled = $('docfiles').disabled = true; return $('docBox').replaceChildren(h('p', {className: 'note', textContent: e.status === 404 ? 'Restart Studio to use documents.' : e.message})); }
+  $('docfolder').disabled = $('docfiles').disabled = docBusy;
+  $('docBox').replaceChildren(...list.map(d => {
+    const on = cur.docs?.id === d.id, inside = h('div'), b = (t, f, off) => h('button', {textContent: t, onclick: f, disabled: !!off});
+    return h('div', {className: 'docset' + (on ? ' on' : '')}, h('div', {}, h('b', {textContent: d.name}), b(on ? 'Stop using' : 'Use in this chat', () => { useDocs(on ? null : d); if (!on) $('docdlg').close(); }),
+      b('Update', () => { docTarget = d; $('docdir').click(); }, docBusy), b('Delete', async () => { if (!confirm(`Delete "${d.name}" from Studio? Your own files stay.`)) return; try { await docApi('/' + d.id, {method: 'DELETE'}); } catch (e) { toast(e.message); } if (cur.docs?.id === d.id) { delete cur.docs; save(); renderWeb(); } renderDocs(); }, docBusy)),
+      h('details', {ontoggle: async e => { if (!e.target.open) return; try { const f = (await docApi('/' + d.id)).list; inside.replaceChildren(h('ul', {className: 'weblist'}, ...f.map(x => h('li', {className: x.error ? 'bad' : '', textContent: x.name + (x.error ? `: not readable. ${x.error}` : '')})))); } catch (x) { inside.textContent = x.message; } }},
+        h('summary', {className: 'muted', textContent: `${d.files.toLocaleString()} file${d.files === 1 ? '' : 's'}` + (d.unreadable ? `, ${d.unreadable} not readable` : '')}), inside));
+  }), ...(list.length ? [] : [h('p', {className: 'muted', textContent: 'No documents yet.'})]));
+}
+$('docson').onclick = () => { $('docdlg').showModal(); renderDocs(); };
+$('docclose').onclick = () => $('docdlg').close();
+$('docfolder').onclick = () => { docTarget = null; $('docdir').click(); };
+$('docfiles').onclick = () => { docTarget = null; $('docpick').click(); };
+$('docdir').onchange = () => { const l = [...$('docdir').files]; $('docdir').value = ''; addDocs(l, docTarget, true); };
+$('docpick').onchange = () => { const l = [...$('docpick').files]; $('docpick').value = ''; addDocs(l, null, false); };
+async function addDocs(list, target, whole) {
+  if (docBusy || !list.length) return;
+  const all = list.map(f => ({f, name: whole ? f.webkitRelativePath.split('/').slice(1).join('/') || f.name : f.name}));
+  const good = all.filter(x => docKinds.test(x.name) && !/(^|\/)(\.|node_modules\/|__pycache__\/)/.test(x.name) && x.f.size && x.f.size <= 50 * 1024 ** 2), other = all.length - good.length;
+  if (!good.length) return docSay('There is no PDF, Word or text file in there.');
+  docBusy = true; const chat = cur, fresh_ = !target, bad = []; let done = 0, failed = '';
+  try {
+    target ||= await docApi('', {method: 'POST', body: JSON.stringify({name: whole ? list[0].webkitRelativePath.split('/')[0] || 'Documents' : good.length === 1 ? good[0].name : `${good[0].name} and ${good.length - 1} more`})});
+    const have = new Map((await docApi('/' + target.id)).list.map(x => [x.name, x])), names = new Set(good.map(x => x.name));
+    const gone = [...have.keys()].filter(k => !names.has(k));
+    if (gone.length && confirm(`${gone.length} of the ${have.size} files in "${target.name}" ${gone.length === 1 ? 'is' : 'are'} not in the folder you chose, for example ${gone[0]}. Remove them here too?`)) await docApi(`/${target.id}/remove`, {method: 'POST', body: JSON.stringify({names: gone})});
+    const todo = good.filter(x => { const o = have.get(x.name); return !o || o.size !== x.f.size || o.changed !== x.f.lastModified; }), total = todo.length;
+    renderDocs(); docSay(`Reading ${total} files…`);
+    const one = async () => {
+      for (let x; !failed && (x = todo.shift());) {
+        try {
+          const r = await fetch('/documents/' + target.id, {method: 'PUT', body: x.f, headers: {'Content-Type': 'application/octet-stream', 'X-Chat-Code': recall('studio.code', ''), 'X-File': encodeURIComponent(JSON.stringify({name: x.name, size: x.f.size, changed: x.f.lastModified}))}});
+          const d = await r.json().catch(() => ({}));
+          if (!r.ok) throw new Error(typeof d.detail === 'string' ? d.detail : r.statusText);
+          if (d.error) bad.push(x.name);
+        } catch (e) { if (e instanceof TypeError) bad.push(x.name); else failed = e.message; }
+        docSay(`Reading files, ${++done} of ${total}`);
+      }
+    };
+    await Promise.all([one(), one(), one()]);
+    docSay(failed ? `Stopped: ${failed}` : [total ? `${total - bad.length} file${total - bad.length === 1 ? '' : 's'} added.` : 'Everything was up to date.', bad.length && `${bad.length} could not be read, for example ${bad[0]}. The list says why.`, other && `${other} of other kinds, hidden, empty or over 50 MB left out.`].filter(Boolean).join(' '));
+    if (fresh_ && !failed && cur === chat) { docBusy = false; useDocs(target); }
+  } catch (e) { docSay(e.message); }
+  docBusy = false; renderDocs();
+}
 const canWeb = m => m.can_use_tools && m.engine === 'llama.cpp';
 $('webon').onclick = async () => {
   if (cur.web) delete cur.web;
@@ -1002,11 +1101,13 @@ $('webon').onclick = async () => {
     if (w.service === 'off') { show('settings'); return toast('Choose a search service first.'); }
     if (model() && !canWeb(model())) return toast(`${picked} cannot use tools, so it cannot use the web.` + (stats.models.some(canWeb) ? ' Choose one marked "Tools" under Models.' : ''));
     if (chat !== cur) return;
+    if (cur.docs) { delete cur.docs; toast('Documents are off now. A chat can use the web or documents, not both, so that nothing from them ends up in a search.'); }
     cur.web = true;
   }
   save(); renderWeb();
 };
 function renderWeb() {
+  $('docson').textContent = cur.docs ? 'Documents: ' + cur.docs.name : 'Documents'; $('docson').ariaPressed = String(!!cur.docs);
   const b = $('webon'); b.textContent = cur.web ? 'Web: on' : 'Web: off'; b.ariaPressed = String(!!cur.web);
   b.title = cur.web ? 'The model can search the web and read pages in this chat.' : 'Let the model search the web and read pages in this chat.';
 }

@@ -26,8 +26,8 @@ def text_of(name: str, data: bytes) -> str:
         text = _docx(name, data)
     else:
         text = _plain(name, data)
-    text = text.replace("\r\n", "\n").replace("\x00", "").strip()
-    if not text:
+    text = text.replace("\r\n", "\n").replace("\x00", "").strip(" \t\r\n")       # form feeds stay: they count the pages of a PDF
+    if not text.strip():
         raise Unreadable(f"{name} has no text in it")
     if len(text) > MOST_TEXT:
         raise Unreadable(f"{name} has {len(text):,} characters of text, more than any model here can read")

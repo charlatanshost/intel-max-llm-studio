@@ -471,7 +471,7 @@ def read(url: str) -> dict:
 
 
 # ---------- the conversation ----------
-def _tool(name, what, needed, **fields):
+def _tool(name, what, needed, /, **fields):
     return {"type": "function", "function": {"name": name, "description": what, "parameters": {
         "type": "object", "properties": fields, "required": needed}}}
 
@@ -499,10 +499,27 @@ def _shorten(text: str, tokens: int, count) -> str:
 
 class Browser:
     """The two tools, and the addresses they may open. The agents of a swarm share one."""
+    tools = TOOLS
 
     def __init__(self, count, links=()):
         self.count, self.allowed, self.pages, self.searches = count, {}, {}, {}
         self.allow(links)
+
+    def begin(self, messages: list[dict]) -> None:
+        """Adds the rules to the messages, and allows the addresses in them."""
+        for m in messages:
+            if m["role"] == "user":
+                parts = m["content"] if isinstance(m["content"], list) else [{"text": m["content"]}]
+                self.allow(u for p in parts for u in given(p.get("text") or ""))
+        if messages and messages[0]["role"] == "system":
+            messages[0]["content"] = f"{messages[0]['content']}\n\n{rules()}"
+        else:
+            messages.insert(0, {"role": "system", "content": rules()})
+
+    def step(self, name: str, args: dict) -> tuple[str, str]:
+        """What the page shows for a call: its kind, and what is looked up. Nothing for a tool that does not exist."""
+        return ("search", str(args.get("query") or "")[:300]) if name == "web_search" else \
+            ("page", str(args.get("url") or "")[:300]) if name == "read_page" else ("", "")
 
     def allow(self, urls) -> None:
         for u in urls:
@@ -547,20 +564,15 @@ class Browser:
         return said, [{"title": page["title"] or page["url"], "url": page["url"]}]
 
 
-def converse(body: dict, ask, count, context: int, links=()):
-    """Let the model answer body["messages"], with searches and pages in between. ask(body) is one round of the
+def converse(body: dict, ask, count, context: int, links=(), look=None):
+    """Let the model answer body["messages"], with searches and pages in between, or with what `look` offers instead, see
+    documents.Reader. ask(body) is one round of the
     engine. Yields what the engine does, plus ("web", {...}) for each step; {"fresh": True} means that what was
     said so far was not the answer yet."""
     messages = [dict(m) for m in body["messages"]]
-    steps, look = 0, Browser(count, links)
-    for m in messages:
-        if m["role"] == "user":
-            parts = m["content"] if isinstance(m["content"], list) else [{"text": m["content"]}]
-            look.allow(u for p in parts for u in given(p.get("text") or ""))
-    if messages and messages[0]["role"] == "system":
-        messages[0]["content"] = f"{messages[0]['content']}\n\n{rules()}"
-    else:
-        messages.insert(0, {"role": "system", "content": rules()})
+    steps, look = 0, look or Browser(count, links)
+    if first := look.begin(messages):
+        yield "web", {"id": 0, "kind": "search", "what": "", "state": "done", "found": first}
     answer_room = min(max(1024, body.get("max_tokens") or 0), context // 3)
 
     last = False
@@ -570,7 +582,7 @@ def converse(body: dict, ask, count, context: int, links=()):
             messages[-1]["content"] += "\n\n(You cannot search or read more now. Answer the user with what you have.)" \
                 if isinstance(messages[-1]["content"], str) else ""
         calls, said, thinking, done = {}, [], False, {}
-        with closing(ask({**body, "messages": messages, "tools": TOOLS, "tool_choice": "none" if last else "auto",
+        with closing(ask({**body, "messages": messages, "tools": look.tools, "tool_choice": "none" if last else "auto",
                           "reasoning_format": "auto"})) as reply:
             for kind, item in reply:
                 if kind == "text":
@@ -620,17 +632,17 @@ def converse(body: dict, ask, count, context: int, links=()):
         free = context - (done.get("usage", {}).get("total_tokens") or 0) - answer_room - 200
         for n, (i, name, args) in enumerate(todo):
             room = min(LONGEST_RESULT, (free - 60) // (len(todo) - n))
-            what = str(args.get("query" if name == "web_search" else "url") or "")[:300]
-            shown = name in ("web_search", "read_page") and what
+            kind, what = look.step(name, args)
+            shown = bool(kind and what)
             steps += 1
-            step = {"id": steps, "kind": "search" if name == "web_search" else "page", "what": what}
+            step = {"id": steps, "kind": kind, "what": what}
             if shown:
                 yield "web", {**step, "state": "running"}
             try:
                 if room < 250:
                     last = True
                     raise Failed("there is no room left in this chat for more")
-                if name not in ("web_search", "read_page"):
+                if not kind:
                     raise Failed("there is no such tool")
                 result, found = look.use(name, args, room)
                 more = {"found": found, "state": "done"}

@@ -342,6 +342,29 @@ page. It did not search for small talk, and it did not try to open an address on
 results change from day to day. Qwen3-8B on the processor once answered from memory with an old version and a made-up link, so the
 instructions now say to search first, and Studio marks links that were not looked up.
 
+### Questions about a folder of documents
+
+The browser sends the files, and Studio keeps only their text (`server/documents.py`), cut into passages of up to 1,400 characters in one SQLite
+file per folder. For each question it takes up to eight passages that share the most telling words with it (BM25), and leaves out those that
+score below 35% of the best. This needs no second model on the card. Weak passages did harm: with eight every time, Qwen3-8B once answered the
+question before instead of the new one. Models with tools can search again and read on. Every passage has a number, and the page marks numbers that
+the model was not given. In `server/tests/documents_test.py`, 200 short files took under a second to add and a search 1 ms.
+
+Qwen4-35B-A3B Q4_K_M with 32,768 tokens of context, and a folder of 237 RFCs and 5 made-up documents, 15.8 million characters
+(`server/tests/documents_card.py`, single runs). Adding them took 1.8 s, a search 1 ms:
+
+| Question | More lookups | Whole time |
+|---|---|---|
+| One fact | none | 1.4 s |
+| One fact, two documents | none | 2.3 s |
+| A list spread over a long document | 2 | 8.2 s |
+| A fact from an RFC | 2 | 8.1 s |
+| Asked in other words than the document uses | 6 | 20.3 s |
+| Something no document says | 12 | 20.2 s |
+| One fact, for a model without tools | not possible | 1.2 s |
+
+All seven answers were right, at 54 to 58 tokens per second, and named only passages the model was given. This is a small test with short facts.
+
 ### Several chats at once
 
 On the Models page a compressed model can be set to answer 1, 2, 4 or 8 chats at the same time (1 is the default). The chats share one

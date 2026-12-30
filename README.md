@@ -105,6 +105,12 @@ Put single-file `.gguf` models in `gguf/` and Hugging Face model folders in `mod
 To do the steps by hand, see the [guide](docs/intel-max-1100-llm-guide.md#building-the-patched-llamacpp) and the
 [service notes](deploy/README.md).
 
+**Questions about your documents:** click **Documents** in a chat and choose a folder of PDF, Word or text files. For each question Studio finds the
+passages that matter, so the folder can be far larger than a chat. Answers name their passages with numbers; click one to read it. Models marked
+"Tools" can also search again with other words and read on in a document. Only the text of the files is copied, into `chats/documents/`, and nothing leaves
+the computer. Everyone who can see the chats can ask about the documents. Passages are found by their words, so a question that uses
+quite different words than the document may miss it. Scans without text cannot be read. A chat can use documents or the web, not both.
+
 **Web access:** models marked "Tools" can search the web and read pages, in chats where you turn on **Web** and in swarms where you tick **Look things up on the web**. It is off until you
 choose under Settings who does the searching: [Parallel](https://parallel.ai), which needs no account but gets the search words, or your own
 [SearXNG](https://docs.searxng.org) server (its `settings.yml` needs `json` under `search: formats:`). Studio opens the pages

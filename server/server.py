@@ -32,7 +32,7 @@ import uuid
 from collections import deque
 from contextlib import closing, contextmanager
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 import torch
 import uvicorn
@@ -47,6 +47,7 @@ import access
 import attachments
 import catalog as hub
 import chats
+import documents
 import downloads
 import full_models
 import gguf_engine
@@ -588,6 +589,8 @@ class ChatRequest(BaseModel):
     # Studio's own: let the model search the web and read pages. web_links are addresses from earlier in the chat.
     web: StrictBool = False
     web_links: list[str] = Field(default=[], max_length=1000)
+    # Answer from this folder of documents, see documents.py.
+    documents: str = ""
 
     @model_validator(mode="before")
     @classmethod
@@ -873,6 +876,78 @@ async def attach(name: str, request: Request):
     except attachments.Unreadable as exc:
         return {"ok": False, "error": str(exc)}
     return {"ok": True, "text": text, "tokens": tokens, "exact": exact}
+
+
+# ---------- folders of documents ----------
+def _documents(f, *args):
+    try:
+        return f(*args)
+    except documents.Unknown:
+        raise HTTPException(status_code=404, detail="This folder of documents was deleted") from None
+    except documents.Failed as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.get("/documents")
+def document_folders(request: Request):
+    _chat_owner(request)
+    return {"ok": True, "folders": documents.listing()}
+
+
+class NewFolder(BaseModel):
+    name: str
+
+
+@app.post("/documents")
+def new_document_folder(new: NewFolder, request: Request):
+    _chat_owner(request)
+    return _documents(documents.create, new.name)
+
+
+@app.get("/documents/{folder}")
+def document_files(folder: str, request: Request):
+    _chat_owner(request)
+    return {**_documents(documents.about, folder), "list": _documents(documents.files, folder)}
+
+
+@app.delete("/documents/{folder}")
+def delete_documents(folder: str, request: Request):
+    _chat_owner(request)
+    _documents(documents.delete, folder)
+    return {"ok": True}
+
+
+class Names(BaseModel):
+    names: list[str] = Field(max_length=documents.MOST_FILES)
+
+
+@app.post("/documents/{folder}/remove")
+def remove_documents(folder: str, gone: Names, request: Request):
+    _chat_owner(request)
+    _documents(documents.remove, folder, gone.names)
+    return _documents(documents.about, folder)
+
+
+@app.put("/documents/{folder}")
+async def add_document(folder: str, request: Request):
+    """One file. Its name comes in a header, so that it does not end up in the server's log."""
+    _chat_owner(request)
+    try:
+        about = json.loads(unquote(request.headers["x-file"]))
+        name, size, changed = str(about["name"])[-400:], int(about["size"]), int(about["changed"])
+    except (KeyError, ValueError, TypeError) as exc:
+        raise HTTPException(status_code=400, detail="The name of the file is missing") from exc
+    data = await _body(request, attachments.LARGEST)
+
+    def work():
+        with _reading:
+            try:
+                text, error = attachments.text_of(name.rsplit("/", 1)[-1], data), ""
+            except attachments.Unreadable as exc:
+                text, error = "", str(exc)
+        _documents(documents.add, folder, name, size, changed, text, error)
+        return {"ok": True, "error": error}
+    return await run_in_threadpool(work)
 
 
 @app.get("/health")
@@ -1580,7 +1655,7 @@ async def _error(request: Request, exc: HTTPException):
 
 
 @app.post("/v1/chat/completions")
-def chat(req: ChatRequest):
+def chat(req: ChatRequest, request: Request):
     # Reject unknown model ids rather than silently substituting one. Only one
     # model is resident at a time, so a stray request (Open WebUI fires
     # background title/tag generations) must not evict the loaded model.
@@ -1612,6 +1687,11 @@ def chat(req: ChatRequest):
             raise HTTPException(status_code=400, detail=f"{name} cannot use tools, so it cannot use the web")
         if web.settings()["service"] == "off":
             raise HTTPException(status_code=400, detail="Choose a search service under Settings first")
+    if req.documents:
+        _chat_owner(request)
+        if not req.stream or req.structured or req.web:
+            raise HTTPException(status_code=400, detail="Documents work only with stream, and without the web, other tools or structured answers")
+        _documents(documents.about, req.documents)
     entry = get_model(name)
     if seen and not getattr(entry, "vision", None):
         raise HTTPException(status_code=400, detail=f"{name} was loaded before its vision part was added. Eject it and load it again")
@@ -1695,6 +1775,18 @@ def chat(req: ChatRequest):
                         log("chat", f"{name}: about {pieces} generated tokens in "
                                     f"{time.time() - t0:.1f}s (stopped by client)")
 
+        can_look = isinstance(engine, gguf_engine.Engine) and describe(discover()[name]).get("can_use_tools")
+
+        def gen_documents():
+            """For models without tools: they get the passages for the question, and cannot look further."""
+            messages = [m.plain() for m in req.messages]
+            count, context = (engine.count, engine.context) if hasattr(engine, "count") else (lambda text: len(text) // 3, getattr(engine, "context", None) or 16384)
+            first = documents.Reader(req.documents, count, context, can_search=False).begin(messages)
+            req.messages[:] = [Message(**m) for m in messages]
+            yield event({}, documents={"id": 0, "kind": "search", "what": "", "state": "done", "found": first})
+            with closing(gen_engine() if engine else gen()) as reply:
+                yield from reply
+
         def gen_web():
             body = _engine_body(req)
             if req.progress:
@@ -1707,7 +1799,9 @@ def chat(req: ChatRequest):
                     for kind, item in reply:
                         yield kind, {**item, "seconds": time.time() - began} if kind == "done" else item
 
-            talk = web.converse(body, ask, engine.count, engine.context, req.web_links)
+            look = documents.Reader(req.documents, engine.count, engine.context) if req.documents else None
+            what = "documents" if look else "web"
+            talk = web.converse(body, ask, engine.count, engine.context, req.web_links, look)
             try:
                 for kind, item in talk:
                     if kind == "text":
@@ -1716,14 +1810,14 @@ def chat(req: ChatRequest):
                         yield event({}, progress={k: item.get(k, 0) for k in ("total", "cache", "processed", "time_ms")})
                     elif kind == "web":
                         steps += item.get("state") == "running"
-                        yield event({}, web=item)
+                        yield event({}, **{what: item})
                     else:
                         usage, stats_ = _engine_finish(name, item, item["seconds"])
                         tokens += usage["completion_tokens"]
                         if kind == "done":
                             finished = True
                             if steps:       # what was looked for is private, so only the number is noted
-                                log("web", f"{name}: {steps} searches and pages, {tokens} generated tokens in {time.time() - t0:.1f}s")
+                                log(what, f"{name}: {steps} searches and pages, {tokens} generated tokens in {time.time() - t0:.1f}s")
                             yield event({}, item["reason"], usage=usage, stats=stats_)
                             yield "data: [DONE]\n\n"
             except Exception as exc:                             # noqa: BLE001
@@ -1733,7 +1827,7 @@ def chat(req: ChatRequest):
             finally:
                 talk.close()
                 if not finished:
-                    log("chat", f"{name}: an answer with web access was stopped after {time.time() - t0:.1f}s")
+                    log("chat", f"{name}: an answer with {what} was stopped after {time.time() - t0:.1f}s")
 
         def gen():
             with _chat_turn():
@@ -1806,7 +1900,12 @@ def chat(req: ChatRequest):
         async def guarded():
             # Close the generator explicitly so a disconnect stops it now rather
             # than whenever it is garbage collected.
-            it = gen_web() if req.web else gen_engine() if engine else gen()
+            if req.web or (req.documents and can_look):
+                it = gen_web()
+            elif req.documents:
+                it = gen_documents()
+            else:
+                it = gen_engine() if engine else gen()
             try:
                 async for chunk in iterate_in_threadpool(it):
                     yield chunk
