@@ -139,6 +139,10 @@
   .agent .body { max-height: 260px; overflow: auto; margin-top: 8px; font-size: 13px; } .live { white-space: pre-wrap; }
   .agent details { font-size: 12.5px; color: var(--muted); } .agent details div { white-space: pre-wrap; } .agent summary { cursor: pointer; }
   #s_roles { border: 1px solid var(--line); border-radius: 8px; padding: 14px; margin: 10px 0; } #s_roles h2 { margin-top: 18px; } #s_roles .part select { width: 240px; flex: none; }
+  .change { border: 1px solid var(--accent); border-radius: 8px; padding: 12px 14px; margin: 12px 0; }
+  .change pre { margin: 10px 0; max-height: 380px; overflow: auto; background: var(--side); border: 1px solid var(--line); border-radius: 6px; padding: 8px 0; font: 12.5px/1.5 var(--mono); }
+  .change pre div { padding: 0 12px; white-space: pre-wrap; overflow-wrap: anywhere; min-height: 1.5em; } .change .add { background: color-mix(in srgb, var(--ok) 16%, transparent); } .change .del { background: color-mix(in srgb, var(--bad) 16%, transparent); } .change .at { color: var(--muted); }
+  .change > div:last-child { display: flex; gap: 8px; } .change button { flex: none; } .did { font-size: 12px; color: var(--muted); margin-top: 6px; } .did div { overflow-wrap: anywhere; }
   .part b { flex: 1; align-self: center; font-weight: 600; }
   .part { display: grid; gap: 6px; margin-bottom: 12px; } .part > div { display: flex; gap: 8px; } .part textarea { resize: vertical; }
   .ctxpick { font-size: 12.5px; color: var(--muted); display: flex; align-items: center; gap: 8px; margin-top: 6px; } .ctxpick select { width: auto; }
@@ -194,6 +198,7 @@
       <label>Team <select id="s_team"></select></label> <button id="s_edit">Edit roles</button>
       <label>Up to <select id="s_n"></select> workers</label>
       <label>working <select id="s_turn"><option value="">side by side</option><option value="1">one at a time</option></select></label>
+      <label>Files <select id="s_folder"></select></label>
       <label><input type="checkbox" id="s_check"> Show me the plan first</label>
       <label><input type="checkbox" id="s_review"> Look for mistakes first (slower)</label>
       <label id="s_thinkrow"><input type="checkbox" id="s_think"> Think before answering (slower)</label>
@@ -201,6 +206,8 @@
     </div>
     <p class="note" id="s_hint" hidden></p>
     <div id="s_roles" hidden></div>
+    <p class="muted" id="s_where" hidden></p>
+    <div id="s_ask"></div>
     <div id="s_out"></div>
   </div></section>
   <section id="card" class="page" hidden><div>
@@ -444,7 +451,7 @@ function show(t) {
   tab = t; location.hash = t;
   for (const s of document.querySelectorAll('main > section')) s.hidden = s.id !== t;
   for (const b of document.querySelectorAll('nav button')) b.dataset.tab === t ? b.setAttribute('aria-current', 'page') : b.removeAttribute('aria-current');
-  if (t === 'swarm') { renderSwarm(); getTeams(); }
+  if (t === 'swarm') { renderSwarm(); getTeams(); getFolders(); }
   if (t === 'dev') { refreshDev(); refreshHw(); }
   if (t === 'card') refreshCard();
   if (t === 'discover' && !$('results').children.length) suggested();
@@ -1038,8 +1045,44 @@ const sw = {ctl: null, job: '', tasks: [], agents: {}, asking: false, note: '', 
 const opts = recall('studio.swarmopts', {});
 $('s_n').append(...[2, 3, 4, 6, 8].map(n => h('option', {value: n, textContent: n})));
 $('s_n').value = opts.n || 4; $('s_check').checked = !!opts.check; $('s_review').checked = opts.review !== false; $('s_think').checked = !!opts.think; $('s_job').value = sw.job; $('s_turn').value = opts.turn || '';
-const keep = () => { store('studio.swarmopts', {n: +$('s_n').value, check: $('s_check').checked, review: $('s_review').checked, think: $('s_think').checked, turn: $('s_turn').value, team: opts.team || ''}); swarmHint(); };
+const keep = () => { store('studio.swarmopts', {n: +$('s_n').value, check: $('s_check').checked, review: $('s_review').checked, think: $('s_think').checked, turn: $('s_turn').value, team: opts.team || '', folder: opts.folder || ''}); swarmHint(); };
 for (const k of ['s_n', 's_check', 's_review', 's_think', 's_turn']) $(k).onchange = keep;
+
+/* The workers may read and, with approval, change the files of one folder on the computer. */
+let folders = null;
+async function getFolders() {
+  try { folders = await get('/swarm/folders'); } catch { return; }
+  if (!folders.folders?.includes(opts.folder)) opts.folder = '';
+  $('s_folder').replaceChildren(h('option', {value: '', textContent: 'none'}), ...(folders.folders || []).map(f => h('option', {value: f, textContent: f})), h('option', {value: '\n', textContent: 'New folder…'}));
+  showFolder();
+}
+function showFolder() {
+  $('s_folder').value = opts.folder || ''; $('s_where').hidden = !opts.folder;
+  $('s_where').textContent = opts.folder ? `Put files in ${folders.base}/${opts.folder}. The workers can read them by themselves. You approve every change they want to make, and they cannot reach anything else.` : '';
+  keep();
+}
+$('s_folder').onchange = async () => {
+  if ($('s_folder').value !== '\n') { opts.folder = $('s_folder').value; return showFolder(); }
+  const name = prompt('Name of the new folder');
+  if (name) { const d = await post('/swarm/folders', {name}); if (d.name) opts.folder = d.name; else toast(d.error); }
+  getFolders();
+};
+// One card for each change that waits. Everything the worker wrote is only ever shown as text.
+function askChange(e) {
+  const title = `${sw.tasks[e.id]?.title || 'A worker'} wants to ${e.new ? 'create' : 'change'} `, lines = e.diff.split('\n').slice(e.new ? 0 : 2);
+  const answer = async (approved, note = '') => {
+    for (const b of box.querySelectorAll('button')) b.disabled = true;
+    try {
+      const r = await fetch('/swarm/answer', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({key: e.key, approved, note})}), d = await r.json();
+      if (!r.ok || !d.ok) throw new Error('This change is no longer waiting.');
+    } catch (x) { toast(x.message); for (const b of box.querySelectorAll('button')) b.disabled = false; }
+  };
+  const why = h('input', {placeholder: 'What to do instead. Without this it will not ask for this file again.', ariaLabel: 'Reason for declining', maxLength: 1000});
+  const box = h('div', {className: 'change'}, h('div', {}, title, h('b', {className: 'mono', textContent: e.path})),
+    h('pre', {}, ...lines.map(l => h('div', {className: e.new || l[0] === '+' ? 'add' : l[0] === '-' ? 'del' : l.startsWith('@@') ? 'at' : '', textContent: l}))),
+    h('div', {}, h('button', {className: 'pri', textContent: 'Approve', onclick: () => answer(true)}), h('button', {textContent: 'Decline', onclick: () => answer(false, why.value)}), why));
+  box.dataset.key = e.key; $('s_ask').append(box);
+}
 
 /* Teams are saved on the computer. `team` is the one in use, with changes that are not saved yet. */
 let teams = null, team = null;
@@ -1129,19 +1172,20 @@ function swarmHint() {
 }
 function agentState(a) {
   return a.state === 'failed' ? 'Failed: ' + a.error : a.state === 'stopped' ? 'Stopped' : a.state === 'done' ? `Done, ${a.tokens} tokens` + (a.speed ? `, ${a.speed} tok/s` : '') + (a.reason === 'length' ? '. Cut off at its length limit' : '')
-    : a.state === 'wait' ? 'Waiting' : a.text ? 'Writing…' : a.thinking ? 'Thinking…' : a.read != null && a.read < 100 ? `Reading, ${a.read}%` : 'Starting…';
+    : a.state === 'wait' ? 'Waiting' : a.asking ? 'Waiting for your approval above' : a.calling ? (/^(write|edit)_file$/.test(a.calling) ? 'Preparing a change…' : 'Using a tool…') : a.text ? 'Writing…' : a.thinking ? 'Thinking…' : a.read != null && a.read < 100 ? `Reading, ${a.read}%` : 'Starting…';
 }
 // Built once for each stage; while agents write, only their text changes.
 function agentCard(id, title, task) {
   const a = sw.agents[id] ||= fresh();
-  const st = h('div', {className: 'st num'}), body = h('div', {className: 'body'});
+  const st = h('div', {className: 'st num'}), did = h('div', {className: 'did'}), body = h('div', {className: 'body'});
   a.paint = () => {
     st.textContent = agentState(a); st.className = 'st num' + (a.state === 'failed' ? ' bad' : '');
+    did.replaceChildren(...(a.did || []).slice(-8).map(t => h('div', {textContent: t})));
     const down = body.scrollHeight - body.scrollTop - body.clientHeight < 30;
     if (a.state === 'done') { body.className = 'body'; body.replaceChildren(...[markdown(a.text)].flat()); }
     else { body.className = 'body live'; body.textContent = a.text; if (down) body.scrollTop = body.scrollHeight; }
   };
-  const box = h('div', {className: 'agent'}, h('b', {textContent: title}), st, task && h('details', {}, h('summary', {textContent: 'Instructions'}), h('div', {textContent: task})), body);
+  const box = h('div', {className: 'agent'}, h('b', {textContent: title}), st, task && h('details', {}, h('summary', {textContent: 'Instructions'}), h('div', {textContent: task})), did, body);
   a.paint();
   return box;
 }
@@ -1166,6 +1210,7 @@ function renderSwarm() {
   if (sw.note) out.push(h('p', {className: 'note', textContent: sw.note}));
   if (sw.asking) out.push(planEditor());
   else {
+    if (sw.end?.changes?.length) out.push(h('h2', {textContent: 'Files'}), ...sw.end.changes.map(c => h('div', {}, h('span', {className: 'mono', textContent: c.path}), h('span', {className: 'tag' + (c.result === 'saved' ? ' ok' : ''), textContent: c.result}))));
     if (f) {
       const body = h('div', {className: 'body'}), st = h('span', {className: 'st'});
       f.paint = () => { st.textContent = f.state === 'done' && sw.end ? `All agents: ${sw.end.tokens.toLocaleString()} tokens in ${sw.end.seconds} s` : 'Checker: ' + agentState(f);
@@ -1193,7 +1238,13 @@ function swarmEvent(e) {
   else if (e.type === 'end') { sw.end = e; }
   else if (a) {
     if (e.type === 'start') { a.state = 'run'; if (e.id === 'final' || e.id === 'review') renderSwarm(); }
-    else if (e.type === 'text') a.text += e.text;
+    else if (e.type === 'text') { a.text += e.text; a.calling = ''; }
+    else if (e.type === 'calling') a.calling = e.value;
+    else if (e.type === 'fresh') { a.text = ''; a.calling = ''; a.read = null; }
+    else if (e.type === 'tool') (a.did ||= []).push(e.text);
+    else if (e.type === 'change') { a.asking = true; askChange(e); }
+    else if (e.type === 'answered') { a.asking = false; const box = [...$('s_ask').children].find(b => b.dataset.key === e.key), path = box?.querySelector('b').textContent || ''; box?.remove();
+      (a.did ||= []).push(e.result === 'failed' ? `Not saved: ${e.error}` : `${e.result === 'saved' ? 'Saved' : 'Declined'}: ${path}`); }
     else if (e.type === 'thinking') a.thinking = true;
     else if (e.type === 'progress') a.read = e.value;
     else if (e.type === 'failed') { a.state = 'failed'; a.error = e.error; }
@@ -1211,6 +1262,7 @@ async function runSwarm(tasks = null) {
   if (list.some(m => !m)) return toast('A model of this team is not installed.');
   if (list.some(m => m.engine !== 'llama.cpp')) return toast('A swarm needs compressed (GGUF) models.');
   if (team?.roles.some(r => !r.name.trim())) return toast('Give every role a name, or remove it.');
+  if (opts.folder) { const w = (team?.roles.length ? team.roles : [team?.worker || noRole()]).map(r => r.model || picked), no = list.find(m => w.includes(m.name) && !m.can_use_tools); if (no) return toast(`${no.name} was not made to use tools, so it cannot work with files.`); }
   if (!list.every(m => m.loaded)) {
     if (stats.loading) return toast(`${stats.loading.name} is still loading.`);
     if (runs.size) return toast('Stop the running replies before switching models.');
@@ -1223,7 +1275,7 @@ async function runSwarm(tasks = null) {
   let last = '';
   try {
     const r = await fetch('/swarm', {method: 'POST', signal: ctl.signal, headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({model: picked || names[0], team, in_turn: !!$('s_turn').value, job, workers: tasks ? 8 : +$('s_n').value, tasks, plan_only: only, thinking: $('s_think').checked, review: $('s_review').checked})});
+      body: JSON.stringify({model: picked || names[0], team, folder: opts.folder || '', in_turn: !!$('s_turn').value, job, workers: tasks ? 8 : +$('s_n').value, tasks, plan_only: only, thinking: $('s_think').checked, review: $('s_review').checked})});
     if (!r.ok) throw new Error((await r.json().catch(() => ({}))).detail || r.statusText);
     const rd = r.body.getReader(), dec = new TextDecoder(); let buf = '';
     for (;;) {
@@ -1235,6 +1287,7 @@ async function runSwarm(tasks = null) {
     if (!['end', 'error', 'plan'].includes(last)) sw.error = 'The connection to the server ended before the swarm finished.';
   } catch (e) { sw.error = ctl.signal.aborted ? 'Stopped.' : e.message; }
   for (const a of Object.values(sw.agents)) { clearTimeout(a.timer); a.timer = 0; if (a.state === 'run' || a.state === 'wait') a.state = 'stopped'; }
+  $('s_ask').replaceChildren(); for (const a of Object.values(sw.agents)) a.asking = false;
   sw.ctl = null; sw.asking = only && last === 'plan' && !sw.error;
   renderSwarm(); tick();
   store('studio.swarm', {job, model: sw.model, team: sw.team, tasks: sw.tasks, asking: sw.asking, note: sw.note, error: sw.error, end: sw.end,

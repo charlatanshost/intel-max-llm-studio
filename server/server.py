@@ -40,7 +40,7 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 from starlette.datastructures import Headers
 from starlette.concurrency import iterate_in_threadpool, run_in_threadpool
-from pydantic import BaseModel, model_validator
+from pydantic import BaseModel, StrictBool, model_validator
 
 import attachments
 import catalog as hub
@@ -54,6 +54,7 @@ import max_card
 import max_engine
 import speedcheck
 import swarm
+import swarm_files
 from transformers import (
     StoppingCriteria,
     StoppingCriteriaList,
@@ -1573,6 +1574,35 @@ class SwarmRequest(BaseModel):
     review: bool = False                # look for mistakes before the final answer
     team: dict | None = None            # roles, see swarm.clean_team
     in_turn: bool = False               # one worker after the other
+    folder: str = ""                    # the workers may use the files in it, see swarm_files.py
+
+
+_approvals = swarm_files.Approvals()
+
+
+class Answer(BaseModel):
+    key: str
+    approved: StrictBool
+    note: str = ""
+
+
+@app.get("/swarm/folders")
+def swarm_folders():
+    return {"base": str(swarm_files.BASE), "folders": swarm_files.folders()}
+
+
+@app.post("/swarm/folders")
+def new_folder(name: str):
+    try:
+        return {"name": swarm_files.create(name), "folders": swarm_files.folders()}
+    except (swarm_files.Refused, OSError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/swarm/answer")
+def answer_change(answer: Answer):
+    """The user approves or declines one change that a worker wants to make."""
+    return {"ok": _approvals.answer(answer.key, answer.approved, answer.note)}
 
 
 TEAMS = Path(__file__).with_name("swarm-teams.json")
@@ -1631,12 +1661,21 @@ def run_swarm(req: SwarmRequest):
         facts[name] = describe(found[name])
         if facts[name]["engine"] != "llama.cpp":
             raise HTTPException(status_code=400, detail=f"{name}: a swarm needs a compressed (GGUF) model")
+    files = None
+    if req.folder:
+        for name in {r["model"] or req.model for r in [*team["roles"], team["worker"]]}:
+            if not facts[name].get("can_use_tools"):
+                raise HTTPException(status_code=400, detail=f"{name} was not made to use tools, so it cannot work with files")
+        try:
+            files = swarm_files.Folder(req.folder)
+        except swarm_files.Refused as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
     engines = get_models(wanted)
 
     def can_choose(name):
         return bool(facts[name].get("can_toggle_thinking"))
 
-    def ask(messages, stop, max_tokens, schema, model):
+    def ask(messages, stop, max_tokens, schema, model, tools=None):
         name = model or req.model
         engine = engines[name]
         with _chat_turn(engine):
@@ -1648,18 +1687,28 @@ def run_swarm(req: SwarmRequest):
                 body["chat_template_kwargs"] = {"enable_thinking": req.thinking}
             if schema:
                 body["response_format"] = {"type": "json_schema", "json_schema": {"name": "plan", "schema": schema}}
-            t0, thought, reply = time.time(), False, engine.chat(body)
+            if tools:
+                # Precise edits need little imagination.
+                body.update(temperature=min(0.3, DEFAULTS["temperature"]), tools=tools[0], tool_choice="auto" if tools[1] else "none", parallel_tool_calls=True)
+            t0, thought, calls, reply = time.time(), False, {}, engine.chat(body)
             try:
                 for kind, item in reply:
                     if kind == "text":
                         yield "text", item
-                    elif kind == "delta" and not thought:
-                        thought = True
-                        yield "thinking", True
+                    elif kind == "delta":
+                        for c in item.get("tool_calls") or []:
+                            _add_call(calls, c)
+                            if (c.get("function") or {}).get("name"):
+                                yield "calling", c["function"]["name"]
+                        if not thought and item.get("reasoning_content"):
+                            thought = True
+                            yield "thinking", True
                     elif kind == "progress":
                         yield "progress", round(100 * item.get("processed", 0) / max(1, item.get("total", 0)))
                     elif kind == "done":
                         usage, stats_ = _engine_finish(name, item, time.time() - t0)
+                        if calls:
+                            yield "calls", list(calls.values())
                         yield "done", {"tokens": usage["completion_tokens"], "speed": stats_["tokens_per_second"],
                                        "reason": item["reason"]}
                     # Also between thoughts, which are not passed on.
@@ -1672,7 +1721,7 @@ def run_swarm(req: SwarmRequest):
         contexts = {n: e.context for n, e in engines.items()}
         it = swarm.run(req.job, req.workers, contexts.get(req.model) or min(contexts.values()), ask,
                        lambda text: max(e.count(text) for e in engines.values()), req.tasks, req.plan_only,
-                       req.thinking or not all(map(can_choose, engines)), req.review, team, contexts, req.in_turn)
+                       req.thinking or not all(map(can_choose, engines)), req.review, team, contexts, req.in_turn, files, _approvals)
         try:
             async for event in iterate_in_threadpool(it):
                 if event["type"] in ("failed", "error"):

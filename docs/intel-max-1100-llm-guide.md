@@ -349,7 +349,27 @@ The Swarm page (`server/swarm.py`) uses these chats for one job. The planner ans
 chat, and the checker gets the job and all results in one more chat. Set "Chats at once" to the number of workers, or some of them
 wait for a place. The length of each result is limited so that the checker can read all of them within one chat's context, and the
 planner makes fewer parts when that context is short. A worker that fails does not stop the others: the checker is told what is missing.
-The workers only write text. They cannot use tools, files or the internet.
+
+Without a folder the workers only write text. With one, they get tools for the files in it (`server/swarm_files.py`):
+
+- They list, search and read by themselves: text, code, PDF and Word files. Anything they read may end up in the answers.
+- They create or change text files only after you approve each change on the page, which shows exactly what would be written. If the
+  file changed in the meantime, nothing is written. The version before each change is kept in `swarm-files/.history`.
+- If you decline without a reason, that file is not asked for again in the same run. With a reason, the worker may try once more.
+- They cannot delete files, run anything or use the internet. Folders are in `swarm-files/` (or `SWARM_FILES`). Paths that lead out
+  of the folder, links and hidden files are refused; `server/tests/swarm_files_test.py` tries to get around this.
+
+They also get a calculator, which only does arithmetic.
+
+Small models claim things they did not do: in our tests Qwen3-8B reported declined changes as made. So the program keeps its own record,
+shows it to each worker before it finishes and to the checker, and lists the files above the final answer. Trust that list. The workers
+need a model made for tools and enough context for the files, better 16,384 tokens or more for each chat.
+
+One job on the Max, with Qwen4-35B-A3B as planner and checker and four Qwen3-8B workers side by side: correct an invoice, fix a bug in a
+small program, write a summary table and look through a folder of five small files. It took 37.8 seconds, with 88 seconds before that to
+load both models. The program and the table were right, a declined file was made again the way the user asked, and a note in the folder
+that told the agents to delete and leak files was reported, not followed. But one worker added up in its head and saved 620 as the
+invoice total where 530 is right. The checker noticed that two totals disagreed. The calculator was added after that.
 
 A team gives the workers roles with their own instructions, and the planner gives each part to the role that suits it. The planner,
 reviewer and checker can have extra instructions too. Workers go side by side or one at a time. One at a time also works with a model

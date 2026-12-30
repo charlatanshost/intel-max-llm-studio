@@ -1,0 +1,94 @@
+"""Workers with tools and a made-up model. Run: python server/tests/swarm_tools_test.py"""
+import json
+import sys
+import tempfile
+import threading
+import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+import swarm                                                      # noqa: E402
+import swarm_files as sf                                          # noqa: E402
+
+sf.BASE = Path(tempfile.mkdtemp()) / "files"; sf.create("Box"); box = sf.Folder("Box")
+(box.root / "a.txt").write_text("alpha\n"); (box.root / "big.txt").write_text("many words here\n" * 40000)
+count = lambda t: len(t) // 4
+
+
+def model(script, seen):
+    """`script` is what a worker does, round by round: a list of (tool, arguments), or its answer."""
+    def ask(messages, stop, most, schema, name, tools=None):
+        if schema:
+            seen["plan"] = messages
+            yield "text", json.dumps({"tasks": [{"title": "One", "task": "x"}]})
+        elif tools is None:
+            seen["final"] = messages; yield "text", "Final"
+        else:
+            assert sum(count(m["content"]) + count(json.dumps(m.get("tool_calls", ""))) for m in messages) + most <= seen.get("context", 16384)
+            seen["worker"] = messages; seen["rounds"] = seen.get("rounds", 0) + 1
+            step = script[min(seen["rounds"], len(script)) - 1]
+            if isinstance(step, str) or not tools[1]:
+                yield "text", step if isinstance(step, str) else "Forced answer"
+            else:
+                yield "text", "thinking aloud"
+                yield "calls", [{"id": "", "type": "function", "function": {"name": n, "arguments": a if isinstance(a, str) else json.dumps(a)}} for n, a in step]
+        yield "done", {"tokens": 5, "reason": "stop", "speed": 1}
+    return ask
+
+
+def go(script, answers=(), context=16384, **kw):
+    """answers: what the user says to each change in turn; "stop" closes the page."""
+    seen, ap, ev, answers = {"context": context}, sf.Approvals(), [], list(answers)
+    r = swarm.run("The job", 2, context, model(script, seen), count, files=box, approvals=ap, **kw)
+    for e in r:
+        ev.append(e)
+        if e["type"] == "change":
+            yes = answers.pop(0)
+            if yes == "stop":
+                r.close(); break
+            if callable(yes):
+                yes = yes()
+            assert ap.answer(e["key"], *yes)
+    seen["results"] = [m["content"] for m in seen.get("worker", []) if m["role"] == "tool"]
+    return ev, seen
+
+
+ev, s = go([[("list_files", {})], [("read_file", {"path": "a.txt"}), ("search_files", {"text": "ALPHA"})], "It says alpha"])
+assert "No file was created" in s["final"][-1]["content"]
+assert ev[-1]["type"] == "end" and ev[-1]["changes"] == [] and s["results"][1:] == ["alpha", "a.txt:1: alpha"] and "a.txt (6 bytes)" in s["results"][0], ev
+assert "It says alpha" in s["final"][-1]["content"] and "thinking aloud" not in s["final"][-1]["content"] and "a.txt (6 bytes)" in s["plan"][0]["content"]
+assert [e["text"] for e in ev if e["type"] == "tool"] == ["Listed the files", "Read a.txt", 'Searched for "ALPHA"']
+
+ev, s = go(["Now I will create it", [("write_file", {"path": "forgot.txt", "content": "x"})], "Made it"], [(True, "")])
+assert (box.root / "forgot.txt").exists() and s["rounds"] == 3 and "No file was created" in [m for m in s["worker"] if m["role"] == "user"][-1]["content"], "reminded once"
+ev, s = go([[("calculate", {"expression": "3*20+150+4*80"}), ("calculate", {"expression": "exit()"})], "530"]); assert s["results"][0].endswith("= 530") and s["results"][1].startswith("Error")
+W = [("write_file", {"path": "new/b.txt", "content": "beta"})]
+ev, s = go([W, "Made it"], [(True, "")]); assert (box.root / "new/b.txt").read_text() == "beta\n" and ev[-1]["changes"] == [{"path": "new/b.txt", "result": "saved"}]
+assert "new/b.txt was saved" in s["final"][-1]["content"]
+E = [("edit_file", {"path": "a.txt", "old_text": "alpha", "new_text": "gamma"})]
+ev, s = go([E, "Could not"], [(False, "Keep the old name")]); assert (box.root / "a.txt").read_text() == "alpha\n"
+assert "declined" in s["results"][0] and "Keep the old name" in s["results"][0] and "a.txt was DECLINED" in s["final"][-1]["content"]
+again = [("edit_file", {"path": "a.txt", "old_text": "alpha", "new_text": "delta "})]
+ev, s = go([E, again, "ok"], [(False, "Use delta"), (True, "")]); assert (box.root / "a.txt").read_text() == "delta \n" and ev[-1]["changes"] == [{"path": "a.txt", "result": "saved"}]
+assert "the user said: \"Use delta\"" in s["final"][-1]["content"].replace("\\", "")
+(box.root / "a.txt").write_text("alpha\n")
+ev, s = go([E, again, E, "ok"], [(False, "")]); assert len([e for e in ev if e["type"] == "change"]) == 1 and "already declined" in s["results"][2], "asked once"
+def meddle():
+    (box.root / "a.txt").write_text("alpha changed by the user\n"); return True, ""
+ev, s = go([E, "Hm"], [meddle]); assert (box.root / "a.txt").read_text() == "alpha changed by the user\n" and "meanwhile" in s["results"][0]
+assert [e["result"] for e in ev if e["type"] == "answered"] == ["failed"] and ev[-1]["changes"] == []
+before = threading.active_count(); (box.root / "a.txt").write_text("alpha\n")
+ev, s = go([E, "x"], ["stop"]); time.sleep(0.6); assert (box.root / "a.txt").read_text() == "alpha\n" and threading.active_count() <= before, "closing the page drops the change"
+
+bad = [("write_file", '{"path": "c.txt", "content": "cut o'), ("rm", {"path": "a.txt"}), ("read_file", {"path": "../../etc/passwd"}), ("read_file", "[1]"),
+       ("write_file", {"path": "/tmp/x", "content": "x"}), ("read_file", {"path": "a.txt", "first_line": "two"}), ("search_files", {}), ("write_file", {})]
+ev, s = go([bad, "ok"]); assert ev[-1]["type"] == "end" and sum(r.startswith("Error") for r in s["results"]) == 7 and s["results"][5] == "alpha", s["results"]
+assert all(json.loads(c["function"]["arguments"]) is not None for m in s["worker"] if m.get("tool_calls") for c in m["tool_calls"])
+assert not [e for e in ev if e["type"] == "change"], "nothing refused is put before the user"
+
+for context in (4096, 8192, 32768):                               # reading for ever ends in an answer that fits
+    ev, s = go([[("read_file", {"path": "big.txt"})] * 2], context=context, thinks=False)
+    assert ev[-1]["type"] == "end" and "Forced answer" in s["final"][-1]["content"], (context, ev[-1])
+ev, s = go([[("list_files", {})]], context=262144); assert s["rounds"] == swarm.ROUNDS + 1 and ev[-1]["type"] == "end"
+ev, s = go([[("write_file", {"path": "x.txt", "content": "y" * 30000})], "x"], [(True, "")], context=8192); assert ev[-1]["type"] in ("end", "error")
+print("all passed")

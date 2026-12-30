@@ -27,7 +27,8 @@ driver step has not been done on a new machine.
 - Up to 8 chats or programs answered at once by a compressed model
 - A Swarm page: a planner splits a job, up to 8 workers do the parts side by side or one at a time, and a checker writes the final
   answer. You can build teams with your own roles. Each role can use its own model if they fit on the card together, tested
-  on the Max with Qwen4 and Qwen3-8B. A reviewer can look for wrong sums and contradictions first. You can change the plan before the workers start. Tested with Qwen3-8B
+  on the Max with Qwen4 and Qwen3-8B. The workers can read the files in one folder that you choose, and create or change text files there
+  after you approve each change. They cannot run anything A reviewer can look for wrong sums and contradictions first. You can change the plan before the workers start. Tested with Qwen3-8B
 - Optional use of system memory, up to a limit you set, for longer contexts and models that do not fit on the card (slower)
 
 | Model | Format | Reply speed on a Max 1100 | Reading a long prompt |
