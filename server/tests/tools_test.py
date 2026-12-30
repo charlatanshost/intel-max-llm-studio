@@ -80,6 +80,6 @@ check("answers in JSON", call([ask("Give the capital of Peru as a JSON object wi
       lambda r: "Lima" in json.dumps(json.loads(r["message"]["content"])))
 check("message in parts", call([{"role": "user", "content": [{"type": "text", "text": "Reply with the word"}, {"type": "text", "text": "banana"}]}], max_completion_tokens=2000),
       lambda r: "banana" in r["message"]["content"].lower())
-check("refuses a picture", call([{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "x"}}]}]), lambda r: r["status"] == 400 and "image_url" in r["error"]["message"])
+check("refuses a picture", call([{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "x"}}]}]), lambda r: r["status"] == 400 and "picture" in r["error"]["message"])
 check("refuses a bad schema", call(info, response_format={"type": "json_schema", "json_schema": {"schema": {"type": "nonsense"}}}), lambda r: r["status"] == 400 and r["error"]["message"])
 print("all passed" if not bad else f"{bad} failed"); sys.exit(bool(bad))

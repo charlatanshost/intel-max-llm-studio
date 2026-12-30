@@ -105,6 +105,13 @@ Put single-file `.gguf` models in `gguf/` and Hugging Face model folders in `mod
 To do the steps by hand, see the [guide](docs/intel-max-1100-llm-guide.md#building-the-patched-llamacpp) and the
 [service notes](deploy/README.md).
 
+**Web access:** models marked "Tools" can search the web and read pages, in chats where you turn on **Web**. It is off until you
+choose under Settings who does the searching: [Parallel](https://parallel.ai), which needs no account but gets the search words, or your own
+[SearXNG](https://docs.searxng.org) server (its `settings.yml` needs `json` under `search: formats:`). Studio opens the pages
+itself. It opens only public addresses that you gave, that a search found, or that a page it read links to, and nothing on your own network.
+Each search and page is listed above the answer, and links that did not come from them are marked. Search words are written by the model
+and can contain things from the chat. Small models still make mistakes with what they find, so check what matters.
+
 **Security:** by default only the computer it runs on can use Studio. Under Settings you can set a password,
 turn it on and off, and reset it. It can also ask on this computer, for every account on it. To use Studio from a phone or another
 computer, set a password, tick "Let other devices on the network connect" there, and restart the server. Without a password (`0.0.0.0` in

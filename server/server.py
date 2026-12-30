@@ -30,7 +30,7 @@ import threading
 import time
 import uuid
 from collections import deque
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -41,7 +41,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 from http.cookies import CookieError, SimpleCookie
 from starlette.datastructures import Headers
 from starlette.concurrency import iterate_in_threadpool, run_in_threadpool
-from pydantic import BaseModel, StrictBool, model_validator
+from pydantic import BaseModel, Field, StrictBool, model_validator
 
 import access
 import attachments
@@ -60,6 +60,7 @@ import speedcheck
 import swarm
 import sandbox
 import swarm_files
+import web
 from transformers import (
     StoppingCriteria,
     StoppingCriteriaList,
@@ -584,6 +585,9 @@ class ChatRequest(BaseModel):
     min_p: float | None = None
     presence_penalty: float | None = None
     frequency_penalty: float | None = None
+    # Studio's own: let the model search the web and read pages. web_links are addresses from earlier in the chat.
+    web: StrictBool = False
+    web_links: list[str] = Field(default=[], max_length=1000)
 
     @model_validator(mode="before")
     @classmethod
@@ -673,6 +677,29 @@ class Access(BaseModel):
     on: StrictBool | None = None
     here: StrictBool | None = None      # ask on this computer too
     open: StrictBool | None = None
+
+
+class WebChoice(BaseModel):
+    service: str
+    address: str = ""
+
+
+@app.get("/web")
+def web_state(request: Request):
+    return {"ok": True, **web.settings(), "at_computer": request.scope["at_computer"]}
+
+
+@app.post("/web")
+def change_web(choice: WebChoice, request: Request):
+    if not request.scope["at_computer"]:
+        raise HTTPException(status_code=403, detail="This can only be changed on the computer itself")
+    try:
+        web.choose(choice.service, choice.address)
+    except web.Failed as exc:
+        why = str(exc)
+        return {"ok": False, "error": why[:1].upper() + why[1:]}
+    log("web", f"web search is now {choice.service}")
+    return web_state(request)
 
 
 @app.post("/access")
@@ -1577,6 +1604,14 @@ def chat(req: ChatRequest):
             raise HTTPException(status_code=400, detail=f"{name}: tools and structured answers need a GGUF model")
         if req.tools and req.tool_choice != "none" and not facts.get("can_use_tools"):
             raise HTTPException(status_code=400, detail=f"{name} was not made to use tools")
+    if req.web:
+        facts = describe(discover()[name])
+        if not req.stream or req.structured:
+            raise HTTPException(status_code=400, detail="Web access works only with stream, and without other tools or structured answers")
+        if facts["engine"] != "llama.cpp" or not facts.get("can_use_tools"):
+            raise HTTPException(status_code=400, detail=f"{name} cannot use tools, so it cannot use the web")
+        if web.settings()["service"] == "off":
+            raise HTTPException(status_code=400, detail="Choose a search service under Settings first")
     entry = get_model(name)
     if seen and not getattr(entry, "vision", None):
         raise HTTPException(status_code=400, detail=f"{name} was loaded before its vision part was added. Eject it and load it again")
@@ -1660,6 +1695,46 @@ def chat(req: ChatRequest):
                         log("chat", f"{name}: about {pieces} generated tokens in "
                                     f"{time.time() - t0:.1f}s (stopped by client)")
 
+        def gen_web():
+            body = _engine_body(req)
+            if req.progress:
+                body["return_progress"] = True
+            t0, tokens, steps, finished = time.time(), 0, 0, False
+
+            def ask(body):
+                with _chat_turn(engine), closing(engine.chat(body)) as reply:
+                    began = time.time()
+                    for kind, item in reply:
+                        yield kind, {**item, "seconds": time.time() - began} if kind == "done" else item
+
+            talk = web.converse(body, ask, engine.count, engine.context, req.web_links)
+            try:
+                for kind, item in talk:
+                    if kind == "text":
+                        yield event({"content": item})
+                    elif kind == "progress":
+                        yield event({}, progress={k: item.get(k, 0) for k in ("total", "cache", "processed", "time_ms")})
+                    elif kind == "web":
+                        steps += item.get("state") == "running"
+                        yield event({}, web=item)
+                    else:
+                        usage, stats_ = _engine_finish(name, item, item["seconds"])
+                        tokens += usage["completion_tokens"]
+                        if kind == "done":
+                            finished = True
+                            if steps:       # what was looked for is private, so only the number is noted
+                                log("web", f"{name}: {steps} searches and pages, {tokens} generated tokens in {time.time() - t0:.1f}s")
+                            yield event({}, item["reason"], usage=usage, stats=stats_)
+                            yield "data: [DONE]\n\n"
+            except Exception as exc:                             # noqa: BLE001
+                finished = True
+                log("error", f"{name}: {exc}")
+                yield f"data: {json.dumps({'error': {'message': str(exc)}})}\n\n"
+            finally:
+                talk.close()
+                if not finished:
+                    log("chat", f"{name}: an answer with web access was stopped after {time.time() - t0:.1f}s")
+
         def gen():
             with _chat_turn():
                 try:
@@ -1731,7 +1806,7 @@ def chat(req: ChatRequest):
         async def guarded():
             # Close the generator explicitly so a disconnect stops it now rather
             # than whenever it is garbage collected.
-            it = gen_engine() if engine else gen()
+            it = gen_web() if req.web else gen_engine() if engine else gen()
             try:
                 async for chunk in iterate_in_threadpool(it):
                     yield chunk

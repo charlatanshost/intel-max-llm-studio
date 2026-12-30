@@ -156,6 +156,9 @@
   .part { display: grid; gap: 6px; margin-bottom: 12px; } .part > div { display: flex; gap: 8px; } .part textarea { resize: vertical; }
   .ctxpick { font-size: 12.5px; color: var(--muted); display: flex; align-items: center; gap: 8px; margin-top: 6px; } .ctxpick select { width: auto; }
   details.speed { font-size: 12.5px; color: var(--muted); margin-top: 4px; } details.speed summary { cursor: pointer; } details.speed p { margin: 8px 0; } details.speed table { font-variant-numeric: tabular-nums; }
+  #webbox input[type=radio] { width: auto; flex: none; accent-color: var(--accent); }
+  #webon[aria-pressed=true] { color: var(--ok); }
+  .weblist { list-style: none; margin: 6px 0 0; padding: 0; } .weblist li { margin: 5px 0; overflow-wrap: anywhere; } .weblist li a { display: block; margin-left: 14px; }
   .choice { display: flex; gap: 10px; align-items: baseline; margin: 10px 0; cursor: pointer; } .choice .muted { display: block; font-size: 12.5px; }
   #toast { position: fixed; bottom: 42px; left: 50%; transform: translateX(-50%); background: var(--fg); color: var(--bg); padding: 8px 16px; border-radius: 8px; max-width: 80vw; z-index: 9; }
   @media (max-width: 900px) {
@@ -200,7 +203,7 @@
       <div id="compose"><div class="col" id="box">
         <div id="files" aria-live="polite"></div>
         <textarea id="input" rows="2" placeholder="Type a message" aria-label="Message"></textarea>
-        <div><button class="bare" id="attach" title="Pictures, text, code, PDF or Word files. You can also drop them here.">Attach files</button><input type="file" id="filepick" multiple hidden><span id="ctx" class="num" style="flex:1"></span><button class="pri" id="send">Send</button></div>
+        <div><button class="bare" id="attach" title="Pictures, text, code, PDF or Word files. You can also drop them here.">Attach files</button><input type="file" id="filepick" multiple hidden><button class="bare" id="webon" aria-pressed="false">Web: off</button><span id="ctx" class="num" style="flex:1"></span><button class="pri" id="send">Send</button></div>
       </div></div>
     </div>
     <aside id="params">
@@ -267,6 +270,7 @@
     <h1>Settings</h1>
     <h2>Password</h2><div id="passbox"></div>
     <h2>Other devices</h2><div id="netbox"></div>
+    <h2>Web access</h2><div id="webbox"></div>
     <div id="codebox" hidden><h2>Your chats on other devices</h2>
       <p class="muted">Chats are saved on this computer. Another device on your network needs this code to open them.</p>
       <div class="inline"><code class="mono" id="chatcode"></code><button id="copycode">Copy</button></div></div>
@@ -346,7 +350,7 @@ let home = 'browser';                       // or 'computer'
 const syncs = new WeakMap(), gone = new Set();
 const sync = c => syncs.get(c) || (syncs.set(c, {}), syncs.get(c));
 const newId = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 6).padEnd(4, '0');
-const bodyOf = c => JSON.stringify({title: c.title, messages: c.messages, system: c.system || '', params: c.params || {}, think: c.think !== false});
+const bodyOf = c => JSON.stringify({title: c.title, messages: c.messages, system: c.system || '', params: c.params || {}, think: c.think !== false, ...(c.web && {web: true})});
 async function api(path, opt = {}, base = '/chats') {
   const r = await fetch(base + path, {...opt, headers: {'Content-Type': 'application/json', 'X-Chat-Code': recall('studio.code', '')}});
   const d = await r.json().catch(() => ({}));
@@ -487,7 +491,7 @@ function show(t) {
   for (const b of document.querySelectorAll('nav button')) b.dataset.tab === t ? b.setAttribute('aria-current', 'page') : b.removeAttribute('aria-current');
   if (t === 'swarm') { renderSwarm(); getTeams(); getFolders(); }
   if (t === 'dev') { refreshDev(); refreshHw(); }
-  if (t === 'settings') renderAccess();
+  if (t === 'settings') { renderAccess(); renderWebChoice(); }
   if (t === 'card') refreshCard();
   if (t === 'discover' && !$('results').children.length) suggested();
   if (t === 'models') renderModels();
@@ -711,6 +715,9 @@ function chatFrom(d) {
     }
     for (const k of ['model', 'finish', 'error']) if (str(m[k])) out[k] = m[k];
     if (!out.finish && !out.error) out.finish = 'stop';
+    const steps = (Array.isArray(m.web) ? m.web : []).filter(w => w && ['search', 'page'].includes(w.kind) && str(w.what)).map(w => ({kind: w.kind, what: w.what, state: w.state === 'done' ? 'done' : 'failed', ...(str(w.error) && {error: w.error}),
+      found: (Array.isArray(w.found) ? w.found : []).filter(f => f && /^https?:\/\//.test(f.url)).map(f => ({title: str(f.title) || f.url, url: f.url}))}));
+    if (Array.isArray(m.web)) out.web = steps;
     const u = m.usage, t = m.stats;
     if (u && Number.isFinite(u.total_tokens) && Number.isFinite(u.completion_tokens)) {
       out.usage = {prompt_tokens: count(u.prompt_tokens), completion_tokens: count(u.completion_tokens), total_tokens: count(u.total_tokens)};
@@ -720,7 +727,7 @@ function chatFrom(d) {
   });
   const params = {};
   for (const [k, , min, max] of PARAMS) if (Number.isFinite(d.params?.[k])) params[k] = Math.min(max, Math.max(min, d.params[k]));
-  return {id: newId(), title: str(d.title).trim().slice(0, 200) || 'Chat', messages, system: str(d.system), params, think: d.think !== false};
+  return {id: newId(), title: str(d.title).trim().slice(0, 200) || 'Chat', messages, system: str(d.system), params, think: d.think !== false, ...(d.web === true && {web: true})};
 }
 async function openSaved(list) {
   const bad = []; let last = null;
@@ -745,6 +752,7 @@ function asMarkdown(c) {
     if (m.files?.length) out.push(m.files.map(f => '- Attached file: ' + f.name).join('\n'));
     const t = m.role === 'user' ? m.content : split(m.content).answer;
     if (t) out.push(t);
+    if (m.web?.length) out.push('Looked up on the web:\n\n' + m.web.map(w => `- ${w.kind === 'search' ? 'Search' : 'Page'}: ${w.what}` + (w.kind === 'search' ? (w.found || []).map(f => `\n  - ${f.title}: ${f.url}`).join('') : '')).join('\n'));
     const note = m.error || (m.finish === 'length' ? 'Stopped at the max tokens limit.' : m.finish === 'stopped' ? 'This reply was stopped.' : '');
     if (note) out.push(`*${note}*`);
   }
@@ -774,12 +782,33 @@ async function removeChat(c) {
 // The model answers a set number of chats at once. This one waits if older ones here take every place.
 const queued = () => !!stats.chats && [...runs.keys()].indexOf(cur) >= stats.chats.limit;
 function fillBody(el, m, live) {
-  const s = split(m.content), wasOpen = el.querySelector('details')?.open;
+  const s = split(m.content), wasOpen = el.querySelector('details:not(.web)')?.open;
   const kids = [];
+  if (m.web) kids.push(webEl(m, live, el.querySelector('details.web')?.open));
   if (s.think) kids.push(h('details', {className: 'think', open: wasOpen ?? false}, h('summary', {textContent: s.done ? 'Thoughts' : live ? 'Thinking…' : 'Thoughts (cut off)'}), h('div', {textContent: s.think})));
   if (s.answer) kids.push(...markdown(s.answer));
+  if (m.web) markLinks(kids, m);
   if (live && !s.think && !s.answer) kids.push(h('span', {className: 'muted num', textContent: runs.get(cur)?.read != null ? `Reading the prompt, ${runs.get(cur).read}%` : queued() ? 'Waiting for another reply to finish…' : stats.loaded.includes(m.model) ? 'Reading the prompt…' : loadsFast(m.model) ? 'Loading the model first…' : 'Loading the model first. This can take about 90 seconds…'}));
   el.replaceChildren(...kids);
+}
+// What the model looked up. Titles come from the web, so they are only ever shown as text.
+const webLink = f => /^https?:\/\//.test(f.url) ? h('a', {href: f.url, target: '_blank', rel: 'noopener noreferrer', textContent: f.title, title: f.url}) : f.title;
+// Models can make up addresses, so links that no search or page gave are marked.
+const sameLink = u => u.replace(/^https?:\/\/(www\.)?/i, '').replace(/#.*$/, '').replace(/\/$/, '').toLowerCase();
+function markLinks(kids, m) {
+  const c = runs.get(cur)?.msg === m || cur.messages.includes(m) ? cur : {messages: [m]};
+  const real = new Set(c.messages.flatMap(x => (x.web || []).flatMap(w => (w.found || []).map(f => sameLink(f.url))))), asked = c.messages.filter(x => x.role === 'user').map(x => x.content).join('\n').toLowerCase();
+  for (const a of kids.filter(k => !k.matches('.web')).flatMap(k => [...k.querySelectorAll('a')])) {
+    const u = sameLink(a.href);
+    if (!real.has(u) && !asked.includes(u)) a.after(h('span', {className: 'tag warn', textContent: 'not looked up', title: 'This address did not come from a search or a page. The model may have made it up.'}));
+  }
+}
+function webEl(m, live, wasOpen) {
+  if (!m.web.length) return live ? h('span') : h('div', {className: 'note', style: 'margin:0 0 10px', textContent: 'Answered from memory. Nothing was looked up on the web.'});
+  const many = (k, one, more) => { const c = m.web.filter(w => w.kind === k).length; return c ? c + ' ' + (c === 1 ? one : more) : ''; }, now = live && m.web.findLast(w => w.state === 'running');
+  const line = w => h('li', {}, (w.kind === 'search' ? 'Searched for ' : w.state === 'done' ? 'Read ' : 'Opened ') + (w.kind === 'search' ? `“${w.what}”` : w.state === 'done' ? '' : w.what), w.state === 'failed' && `: ${w.error || 'stopped'}`, ...(w.found || []).map(webLink));
+  return h('details', {className: 'think web', open: wasOpen ?? false},
+    h('summary', {textContent: now ? (now.kind === 'search' ? `Searching for “${now.what}”…` : `Reading ${now.what}…`) : 'Web: ' + [many('search', 'search', 'searches'), many('page', 'page', 'pages')].filter(Boolean).join(', ')}), h('ul', {className: 'weblist'}, ...m.web.map(line)));
 }
 function messageEl(m, i) {
   const run = runs.get(cur), live = run && run.msg === m, body = h('div', {className: 'body'});
@@ -825,7 +854,7 @@ function renderChat(keep) {
   $('msgs').replaceChildren(...(cur.messages.length ? cur.messages.map(messageEl)
     : [h('div', {id: 'empty'}, h('h2', {textContent: 'Start a chat'}), h('div', {className: 'muted', textContent: 'Everything runs on this machine. Chats are saved ' + (home === 'computer' ? 'on this computer.' : 'in this browser.')}))]));
   $('log').scrollTop = keep ? top : $('log').scrollHeight;
-  $('p_system').value = cur.system; $('p_think').checked = cur.think !== false;
+  renderWeb(); $('p_system').value = cur.system; $('p_think').checked = cur.think !== false;
   renderParams(); renderSend(); renderCtx();
 }
 function renderSend() { $('send').textContent = runs.has(cur) ? 'Stop' : 'Send'; }
@@ -913,6 +942,10 @@ async function reply() {
   if (chat.system.trim()) history.unshift({role: 'system', content: chat.system.trim()});
   const req = {model: picked, messages: history, stream: true, progress: true, ...chat.params};
   if (model() && model().can_toggle_thinking) req.enable_thinking = chat.think !== false;
+  if (chat.web) {
+    if (model() && !canWeb(model())) toast(`${picked} cannot use tools, so it answers without the web.`);
+    else { req.web = true; m.web = []; req.web_links = [...new Set(chat.messages.flatMap(x => (x.web || []).flatMap(w => (w.found || []).map(f => f.url))))].slice(-300); }
+  }
   chat.messages.push(m);
   const run = {msg: m, ctl: new AbortController(), body: null};
   runs.set(chat, run);
@@ -942,6 +975,8 @@ async function reply() {
         if (d.error) throw new Error(d.error.message);
         const c = d.choices[0], g = d.progress;
         if (g && g.total > g.cache) { run.read = Math.min(100, Math.round(100 * (g.processed - g.cache) / (g.total - g.cache))); dirty = true; }
+        if (d.web?.fresh) { m.content = ''; dirty = true; }
+        else if (d.web) { const at = (m.web ||= []).findIndex(w => w.id === d.web.id); at < 0 ? m.web.push(d.web) : m.web[at] = d.web; dirty = true; }
         if (c.delta.content) { m.content += c.delta.content; dirty = true; }
         if (c.finish_reason) { m.finish = c.finish_reason; m.usage = d.usage; m.stats = d.stats; }
       }
@@ -953,6 +988,23 @@ async function reply() {
   clearInterval(paint); clearInterval(keep); runs.delete(chat); save(chat, 0);
   if (cur === chat) { const log = $('log'); renderChat(log.scrollHeight - log.scrollTop - log.clientHeight > 80); } else renderList();
   tick();
+}
+const canWeb = m => m.can_use_tools && m.engine === 'llama.cpp';
+$('webon').onclick = async () => {
+  if (cur.web) delete cur.web;
+  else {
+    const chat = cur; let w; try { w = await get('/web'); } catch {}
+    if (!w?.ok) return toast('Restart Studio to use the web.');
+    if (w.service === 'off') { show('settings'); return toast('Choose a search service first.'); }
+    if (model() && !canWeb(model())) return toast(`${picked} cannot use tools, so it cannot use the web.` + (stats.models.some(canWeb) ? ' Choose one marked "Tools" under Models.' : ''));
+    if (chat !== cur) return;
+    cur.web = true;
+  }
+  save(); renderWeb();
+};
+function renderWeb() {
+  const b = $('webon'); b.textContent = cur.web ? 'Web: on' : 'Web: off'; b.ariaPressed = String(!!cur.web);
+  b.title = cur.web ? 'The model can search the web and read pages in this chat.' : 'Let the model search the web and read pages in this chat.';
 }
 $('send').onclick = send; $('new').onclick = newChat;
 function grow() { const t = $('input'); t.style.height = 'auto'; t.style.height = Math.min(240, t.scrollHeight) + 'px'; }
@@ -1184,6 +1236,27 @@ async function pollDl() {
 /* ---------- developer ---------- */
 const base = location.origin + '/v1';
 $('base').textContent = base; $('copybase').onclick = () => copy(base); $('copycode').onclick = () => copy($('chatcode').textContent);
+async function renderWebChoice(w) {
+  try { w ||= await get('/web'); } catch { w = {}; }
+  const line = t => h('p', {className: 'muted', textContent: t}), no = !w.at_computer;
+  if (!w.ok) return $('webbox').replaceChildren(line('Restart Studio to use web access.'));
+  const say = h('p', {className: 'note bad', role: 'alert', hidden: true}), at = h('input', {value: w.address, placeholder: 'http://localhost:8888', ariaLabel: 'Address of your SearXNG server', disabled: no, autocomplete: 'off'});
+  const own = h('form', {className: 'inline', hidden: w.service !== 'searxng', onsubmit: e => { e.preventDefault(); pick('searxng'); }}, at, h('button', {textContent: 'Save', disabled: no}));
+  const pick = async service => {
+    say.hidden = true;
+    const r = await plainFetch('/web', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({service, address: service === 'searxng' ? at.value : ''})}), d = await r.json();
+    if (r.status === 401) return location.reload();
+    if (!d.ok) { say.textContent = (d.error || d.detail) + '. Nothing was changed.'; say.hidden = false; return; }
+    toast(service === 'off' ? 'Web access is off.' : 'Saved. Turn on Web in a chat to use it.'); renderWebChoice(d);
+  };
+  const way = (id, label, tip) => h('label', {className: 'choice'}, h('input', {type: 'radio', name: 'webway', checked: w.service === id, disabled: no, onchange: () => { own.hidden = id !== 'searxng'; id === 'searxng' && !at.value ? at.focus() : pick(id); }}), h('span', {}, label, h('span', {className: 'muted', textContent: tip})));
+  $('webbox').replaceChildren(line('Models that can use tools can search the web and read pages, in chats where you turn on Web. Choose who does the searching.'),
+    way('off', 'Nobody', 'Models cannot use the web.'),
+    way('parallel', 'Parallel', 'Ready to use, without an account. The search words go to this company (parallel.ai), which limits free use and may keep them.'),
+    way('searxng', 'My own SearXNG server', 'Search software that you run yourself. It asks other search engines, but not in your name.'), own, say,
+    line('Studio opens the pages itself, so those sites see your internet address, as in a browser. It sends no logins or forms and cannot open anything on your own network. The model writes the search words, and they can contain things from the chat.'),
+    ...(no ? [line('This can only be changed on the computer itself.')] : []));
+}
 async function renderAccess(a) {
   try { a ||= await get('/access'); } catch { return; }
   if (!a.ok) return $('passbox').replaceChildren(h('p', {className: 'muted', textContent: 'Restart Studio to use these settings.'}));

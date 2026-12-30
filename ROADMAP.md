@@ -26,6 +26,8 @@ The aim stays the same: run models as their authors designed them, as fast as a 
 - [x] Pictures as input, for models that can see. Works on a Max card with Qwen4
 - [ ] Try a draft model together with pictures. Until then, Inkling with its vision part runs without one
 - [x] An optional password, for use on a network, and a layout for phones
+- [x] Web search and page reading in chats, off by default. Tested with Qwen4 on the Max
+- [ ] Web access for swarm workers, kept apart from their files and programs
 - [ ] Questions about a whole folder of documents
 - [ ] Using several Max cards together. Now models run on the first one
 

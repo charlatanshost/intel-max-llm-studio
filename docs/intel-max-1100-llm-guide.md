@@ -325,6 +325,23 @@ Draft models are off while the vision part is installed, because the two are not
 pictures inside the message. llama-server itself would also fetch web addresses, which anyone who can chat could then use to reach
 your own network.
 
+### Web search in a chat
+
+Qwen4-35B-A3B Q4_K_M, one chat with 32,768 tokens of context, searching with Parallel. Whole time, from question to finished answer:
+
+| Question | Looked up | Time |
+|---|---|---|
+| Latest Python version | 1 search | 4.5 s |
+| The same, thinking first | 1 search | 4.4 s |
+| What a given page says | 1 page | 2.3 s |
+| Which documents a page links to | 3 pages | 11.9 s |
+| Two release years | 2 searches | 9.8 s |
+
+Single runs of `server/tests/web_card.py`, at 55 to 57 tokens per second. All five answers were right and every link came from a search or a
+page. It did not search for small talk, and it did not try to open an address on the home network. This is a small test, and search
+results change from day to day. Qwen3-8B on the processor once answered from memory with an old version and a made-up link, so the
+instructions now say to search first, and Studio marks links that were not looked up.
+
 ### Several chats at once
 
 On the Models page a compressed model can be set to answer 1, 2, 4 or 8 chats at the same time (1 is the default). The chats share one
