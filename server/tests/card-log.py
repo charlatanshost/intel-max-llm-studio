@@ -5,6 +5,9 @@
     card-log.py run COMMAND...  save the command to the log, then run it
     card-log.py show [LINES]    print the end of the log
 
+In between it checks ten times a second whether the card is being slowed down, and writes a line
+when that starts and ends.
+
 Every line is forced onto the disk before the next one starts. It runs no model and changes no
 setting. The numbers come from files the driver provides. Only the card's temperature needs
 xpu-smi, which talks to the card, so it is read once a minute and only while the card is in use.
@@ -25,6 +28,7 @@ LOG = Path(os.environ.get("CARD_LOG", Path(__file__).resolve().parents[1] / "car
 STUDIO = "http://127.0.0.1:8001/admin/events"
 LIMIT = 20_000_000          # then the log starts over and one older part is kept
 EVERY = 5                   # seconds
+FAST = 0.1                  # seconds between checks for a slowdown
 IN_USE = 200 * 2 ** 20      # memory taken before the card counts as in use
 
 _lock = threading.Lock()
@@ -103,12 +107,55 @@ class Card:
         return out
 
     def slowed(self) -> list[str]:
-        return [p.name[16:] for p in self.gt.glob("throttle_reason_*") if number(p)]
+        """Why the card is being slowed down. The status file says whether there is any reason."""
+        if not number(self.gt / "throttle_reason_status"):
+            return []
+        return sorted(p.name[16:] for p in self.gt.glob("throttle_reason_*")
+                      if not p.name.endswith("_status") and number(p)) or ["unknown"]
 
     def link(self) -> str:
         # The first device below the processor's port is the card's real link.
         d = self.pcie[1] if len(self.pcie) > 1 else self.pcie[-1]
         return f"{read(d / 'current_link_speed').split()[0]}x{read(d / 'current_link_width')}"
+
+
+class Watch(threading.Thread):
+    """Catches slowdowns too short for the normal lines, and the clock's range between them."""
+
+    def __init__(self):
+        super().__init__(daemon=True)
+        self.count, self.clocks = 0, []
+        self.reasons, self.began, self.lowest = [], 0.0, None
+        self.written = 0.0
+
+    def look(self, now: float) -> None:
+        reasons, clock = card.slowed(), number(card.gt / "rps_act_freq_mhz")
+        if clock:                       # 0 while the card sleeps
+            self.clocks.append(clock)
+            self.lowest = min(self.lowest or clock, clock)
+        if reasons == self.reasons:
+            return
+        if self.reasons:
+            # A flood of short ones is only counted, to spare the disk.
+            if self.written == self.began:
+                write("normal", f"after {now - self.began:.1f} s, lowest clock {self.lowest or '?'} MHz")
+        if reasons:
+            self.count += 1
+            self.lowest = clock or None
+            if now - self.written >= 1:
+                self.written = now
+                write("slowed", f"by {','.join(reasons)}, {clock} MHz")
+        self.reasons, self.began = reasons, now
+
+    def summary(self) -> str:
+        clocks, self.clocks = self.clocks, []
+        count, self.count = self.count, 0
+        return (f"{min(clocks)}-{max(clocks)} MHz" if clocks else "asleep") + f", slowed {count} times"
+
+    def run(self) -> None:
+        while True:
+            self.look(time.monotonic())
+            time.sleep(FAST)
 
 
 def card_users() -> dict[int, str]:
@@ -164,6 +211,8 @@ def log_forever(temperatures: bool) -> None:
     write("start", f"kernel {os.uname().release}, card {card.pcie[-1].name}, "
                    f"MGLRU {read('/sys/kernel/mm/lru_gen/enabled')}, up {read('/proc/uptime').split()[0]} s")
     threading.Thread(target=follow_kernel, daemon=True).start()
+    watch = Watch()
+    watch.start()
     cpu = next((Path(p).parent for p in glob.glob("/sys/class/hwmon/hwmon*/name") if read(p) == "coretemp"), None)
     seen, users, errors, warm = time.time() - 60, {}, None, 0.0
     while True:
@@ -184,8 +233,7 @@ def log_forever(temperatures: bool) -> None:
         ram = {k: v for k, v in (s.split(":") for s in read("/proc/meminfo").splitlines())}
         heat = number(cpu / "temp1_input") if cpu else None
         write("card", f"{used / 2 ** 30:.1f} GB used, {card.watts()} W, "
-                      f"{read(card.gt / 'rps_act_freq_mhz')} MHz, link {card.link()}, "
-                      f"slowed by {','.join(card.slowed()) or 'nothing'}, "
+                      f"{watch.summary()}, link {card.link()}, "
                       f"computer {int(ram['MemAvailable'].split()[0]) / 2 ** 20:.0f} GB free, "
                       f"cpu {heat // 1000 if heat else '?'} C")
         if temperatures and used > IN_USE and t0 - warm > 60:

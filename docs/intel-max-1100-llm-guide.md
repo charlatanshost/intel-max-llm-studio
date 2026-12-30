@@ -671,7 +671,8 @@ that the problem is solved.
 
 `server/tests/card-log.py` helps to find out more. It writes the card's memory, power, clock, temperature and error counts, the
 programs using it and Studio's last actions to `server/card.log`, and forces every line onto the disk, so the log survives a
-freeze. `deploy/card-log.service` starts it with the computer. `card-log.py run COMMAND` saves a command before running it.
+freeze. Ten times a second it also checks whether the card is being slowed down, and why.
+`deploy/card-log.service` starts it with the computer. `card-log.py run COMMAND` saves a command before running it.
 
 ## Why new models start slow on Intel
 
