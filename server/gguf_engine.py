@@ -24,7 +24,9 @@ import subprocess
 import time
 from pathlib import Path
 
+import catalog
 import memory_plan
+import pictures
 
 ROOT = Path(__file__).resolve().parent.parent
 GGUF_DIR = Path(os.environ.get("GGUF_DIR", ROOT / "gguf"))
@@ -66,6 +68,22 @@ def drafter(model: Path) -> tuple[Path, str] | None:
                 (best is None or len(target) > best[0]):
             best = (len(target), p, "draft-" + kind.lower())
     return best[1:] if best else None
+
+
+# The part that lets a model see pictures is a file of its own, the same for every version of the
+# model: gguf/vision/Qwen4-35B-A3B.gguf goes with Qwen4-35B-A3B-UD-Q4_K_M.gguf.
+# Next to its own size it needs working memory on the card. This is an estimate in MiB.
+VISION_WORK = 1536
+
+
+def vision_file(model: str) -> Path:
+    """Where the vision part of a model file is, or would be."""
+    return GGUF_DIR / "vision" / (catalog.LABEL.sub("", SPLIT.sub("", Path(model).stem)) + ".gguf")
+
+
+def vision(model: Path) -> Path | None:
+    p = vision_file(model.name)
+    return p if p.is_file() else None
 
 
 def discover() -> dict[str, Path]:
@@ -217,7 +235,10 @@ class Engine:
         env["ZES_ENABLE_SYSMAN"] = "1"          # lets it read free GPU memory
         env.setdefault("ONEAPI_DEVICE_SELECTOR", "level_zero:gpu")   # server.py names one of several
         # Several chats fill the passes by themselves, and draft models are only tested with one.
-        self.draft = drafter(path) if self.chats == 1 else None
+        # Nor are they tested with a model that sees.
+        self.vision = vision(path)
+        self.draft = drafter(path) if self.chats == 1 and not self.vision else None
+        for_vision = self.vision.stat().st_size // 1024 ** 2 + VISION_WORK if self.vision else 0
         self.system_bytes = 0                   # model data in system memory because the card is full
         placed = None
         planner, free = SYCL_BIN.with_name("llama-fit-params"), memory_plan.card_free()
@@ -225,7 +246,7 @@ class Engine:
             found = memory_plan.plan(
                 memory_plan.runner(planner, path, SETVARS, env), self.arch, facts["context"] or 0,
                 self.draft[0].stat().st_size // 1024 ** 2 if self.draft else 0,
-                context, system_gb, free, memory_plan.ram_available(), self.chats)
+                context, system_gb, free - for_vision, memory_plan.ram_available(), self.chats)
             placed, self.system_bytes = found["args"], found["system"]
             if not found["draft"]:
                 self.draft = None
@@ -239,6 +260,8 @@ class Engine:
             # chat, so each may use an equal share. Idle chats stay on the card.
             share = int(placed[placed.index("-c") + 1]) // self.chats
             args += ["--kv-unified", "--kv-unified-per-slot", str(share), "--no-cache-idle-slots"]
+        if self.vision:
+            args += ["--mmproj", str(self.vision)]
         if self.system_bytes:
             # Read into memory of its own: mapped files would be dropped and read from disk again.
             args += ["--load-mode", "none"]
@@ -271,7 +294,11 @@ class Engine:
         """Practice on a short and a long prompt. The driver compiles the GPU code when it is
         first needed: over 30 s on a new machine or engine build, about a second per load later.
         Here that happens while the app shows the model as loading, not in the first reply."""
-        for prompt in ("Count to ten.", "One two three four five six seven. " * 90):
+        prompts = ["Count to ten.", "One two three four five six seven. " * 90]
+        if self.vision:
+            prompts.append([{"type": "image_url", "image_url": {"url": pictures.plain_png(640, 480)}},
+                            {"type": "text", "text": "What is this?"}])
+        for prompt in prompts:
             try:
                 for _ in self.chat({"messages": [{"role": "user", "content": prompt}],
                                     "max_tokens": 24, "temperature": 0, "cache_prompt": False}):
@@ -340,7 +367,7 @@ class Engine:
         a 28 GB model fills RAM, and on 2026-12-27 the kernel (6.8.0-146, the newest
         that supports this card) crashed while reclaiming it. --load-mode dio does not
         help: it cannot read into the SYCL upload buffers and falls back."""
-        for path in parts(self.path):
+        for path in [*parts(self.path), *([self.vision] if self.vision else [])]:
             fd = os.open(path, os.O_RDONLY)
             try:
                 os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)

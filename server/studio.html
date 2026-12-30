@@ -106,7 +106,9 @@
 
   #box > #files { flex-wrap: wrap; justify-content: flex-start; gap: 6px; padding: 0 4px 6px; } #box > #files:empty { display: none; }
   .file { border: 1px solid var(--line); border-radius: 6px; padding: 2px 4px 2px 9px; display: flex; align-items: center; gap: 6px; max-width: 100%; overflow-wrap: anywhere; }
-  .file.bad { color: var(--bad); }
+  .file.bad { color: var(--bad); } .file img { height: 34px; border-radius: 4px; }
+  .shots { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 6px; } .shots button { padding: 0; border: 1px solid var(--line); background: none; line-height: 0; border-radius: 8px; overflow: hidden; max-width: 100%; }
+  .shots img { max-height: 180px; max-width: 100%; } .shots .big img { max-height: none; }
   #chat.drop #box { border-color: var(--accent); border-style: dashed; }
   .sent details.think { background: none; margin-bottom: 6px; } .sent details.think div { max-height: 50vh; overflow: auto; font: 12.5px/1.5 var(--mono); }
   #findnote { font-size: 12.5px; padding: 6px 9px 0; } #findnote:empty { display: none; }
@@ -185,7 +187,7 @@
       <div id="compose"><div class="col" id="box">
         <div id="files" aria-live="polite"></div>
         <textarea id="input" rows="2" placeholder="Type a message" aria-label="Message"></textarea>
-        <div><button class="bare" id="attach" title="Text, code, PDF or Word files. You can also drop them here.">Attach files</button><input type="file" id="filepick" multiple hidden><span id="ctx" class="num" style="flex:1"></span><button class="pri" id="send">Send</button></div>
+        <div><button class="bare" id="attach" title="Pictures, text, code, PDF or Word files. You can also drop them here.">Attach files</button><input type="file" id="filepick" multiple hidden><span id="ctx" class="num" style="flex:1"></span><button class="pri" id="send">Send</button></div>
       </div></div>
     </div>
     <aside id="params">
@@ -673,6 +675,7 @@ function asMarkdown(c) {
   if (c.system) out.push('## System prompt', c.system);
   for (const m of c.messages) {
     out.push('## ' + (m.role === 'user' ? 'You' : m.model || 'Assistant'));
+    if (m.pictures?.length) out.push(m.pictures.map(f => '- Attached picture: ' + f.name).join('\n'));
     if (m.files?.length) out.push(m.files.map(f => '- Attached file: ' + f.name).join('\n'));
     const t = m.role === 'user' ? m.content : split(m.content).answer;
     if (t) out.push(t);
@@ -716,6 +719,7 @@ function messageEl(m, i) {
   const run = runs.get(cur), live = run && run.msg === m, body = h('div', {className: 'body'});
   const el = h('div', {className: 'msg ' + m.role}, h('div', {className: 'who', textContent: m.role === 'user' ? 'You' : m.model || 'Assistant'}), body);
   if (m.role === 'user') { body.textContent = m.content; body.hidden = !m.content; } else fillBody(body, m, live);
+  if (m.pictures) body.before(h('div', {className: 'shots'}, ...m.pictures.map(f => h('button', {title: f.name + ', click for full size', onclick: e => e.currentTarget.classList.toggle('big')}, h('img', {src: f.url, alt: f.name})))));
   if (m.files) body.before(h('div', {className: 'sent'}, ...m.files.map(fileEl)));
   if (live) { run.body = body; return el; }
   if (m.finish === 'length') el.append(h('div', {className: 'note', textContent: 'Stopped at the max tokens limit. Raise it in Settings and regenerate for a longer reply.'}));
@@ -737,6 +741,9 @@ function fileEl(f) {
   return h('details', {className: 'think', ontoggle: () => { text.textContent = f.text.length > most ? f.text.slice(0, most) + '\n\n(Only the start is shown. The model gets all of it.)' : f.text; }},
     h('summary', {className: 'num', textContent: `${f.name}, ${f.exact ? '' : 'about '}${f.tokens.toLocaleString()} tokens`}), text);
 }
+// What the model gets. A model without a vision part is told that something is missing.
+const sentBy = (m, sees) => !m.pictures ? withFiles(m) : sees ? [...m.pictures.map(f => ({type: 'image_url', image_url: {url: f.url}})), {type: 'text', text: withFiles(m)}]
+  : `(${m.pictures.length === 1 ? 'A picture was' : m.pictures.length + ' pictures were'} attached here, which you cannot see.)\n\n` + withFiles(m);
 const withFiles = m => (m.files || []).map(f => `<file name="${f.name.replace(/["<>\n]/g, ' ')}">\n${f.text}\n</file>\n\n`).join('') + m.content;
 function edit(m, body) {
   if (busy()) return;
@@ -763,24 +770,36 @@ function renderCtx() {
   const over = add && m && m.context && total > m.context;
   $('ctx').style.color = over ? 'var(--warn)' : '';
   if (over) $('ctx').textContent = `Too long: about ${total.toLocaleString()} tokens, and this model is set to ${m.context.toLocaleString()}. Raise its context under Models, or attach less.`;
-  else if (add) $('ctx').textContent = `About ${total.toLocaleString()}${m && m.context ? ' of ' + m.context.toLocaleString() : ''} tokens with the attached files`;
+  else if (add) $('ctx').textContent = `About ${total.toLocaleString()}${m && m.context ? ' of ' + m.context.toLocaleString() : ''} tokens with the attached files${files.some(f => f.url) ? ', and the pictures on top' : ''}`;
   else $('ctx').textContent = last && m && m.context ? `Context: ${last.usage.total_tokens.toLocaleString()} of ${m.context.toLocaleString()} tokens` : 'Enter to send, Shift+Enter for a new line';
 }
 
 /* ---------- attached files ---------- */
-let files = [];                 // {name, text, tokens, exact, error}, waiting to be sent
+let files = [];                 // {name, text, tokens, exact, error} or {name, url, w, h}, waiting to be sent
+const isPicture = f => /^image\//.test(f.type) && !/svg/.test(f.type);
+// Drawn again as a JPEG or PNG of at most about 1920 x 1080. More would only cost time, and this leaves out where a photo was taken.
+async function readPicture(file) {
+  let pic; try { pic = await createImageBitmap(file); } catch { throw new Error(`${file.name || 'The picture'} could not be read`); }
+  const k = Math.min(1, Math.sqrt(1920 * 1080 / (pic.width * pic.height))), w = Math.max(1, Math.round(pic.width * k)), hi = Math.max(1, Math.round(pic.height * k));
+  const c = h('canvas', {width: w, height: hi}), g = c.getContext('2d');
+  g.fillStyle = '#fff'; g.fillRect(0, 0, w, hi); g.imageSmoothingQuality = 'high'; g.drawImage(pic, 0, 0, w, hi); pic.close();
+  const png = file.type === 'image/png' ? c.toDataURL('image/png') : '';      // keeps text in screenshots sharp
+  return {url: png && png.length < 2e6 ? png : c.toDataURL('image/jpeg', .92), w, h: hi};
+}
 function renderFiles() {
   $('files').replaceChildren(...files.map(f => h('span', {className: 'file num' + (f.error ? ' bad' : ''), title: f.name},
-    f.error || (f.text == null ? `Reading ${f.name}…` : `${f.name}, ${f.exact ? '' : 'about '}${f.tokens.toLocaleString()} tokens`),
+    f.url && h('img', {src: f.url, alt: ''}), f.error || (f.url ? `${f.name}, ${f.w} × ${f.h}` : f.text == null ? `Reading ${f.name}…` : `${f.name}, ${f.exact ? '' : 'about '}${f.tokens.toLocaleString()} tokens`),
     h('button', {className: 'bare', textContent: 'Remove', ariaLabel: 'Remove ' + f.name, onclick: () => { files = files.filter(x => x !== f); renderFiles(); $('input').focus(); }}))));
   renderCtx();
 }
+const cannotSee = () => `${picked} cannot see pictures. ` + (stats.models.some(m => m.can_see) ? 'Choose one marked "Sees pictures" under Models.' : 'Discover has models that can, under "Sees pictures".');
 async function addFiles(list) {
   const added = [...list].map(file => ({name: file.name || 'Pasted file', file}));
   files.push(...added); renderFiles();
   await Promise.all(added.map(async f => {
     try {
       if (f.file.size > 50 * 1024 ** 2) throw new Error(`${f.name} is larger than 50 MB`);
+      if (isPicture(f.file)) { Object.assign(f, await readPicture(f.file)); if (model() && !model().can_see) toast(cannotSee()); delete f.file; return renderFiles(); }
       const r = await fetch('/attach?' + new URLSearchParams({name: f.name}), {method: 'POST', body: f.file, headers: {'Content-Type': 'application/octet-stream'}});
       const d = await r.json();
       if (!d.ok) throw new Error(d.error || (typeof d.detail === 'string' ? d.detail : r.statusText));
@@ -801,13 +820,14 @@ document.addEventListener('drop', e => { if (!carriesFiles(e)) return; e.prevent
 
 function send() {
   if (runs.has(cur)) return runs.get(cur).ctl.abort();
-  const text = $('input').value.trim(), ready = files.filter(f => f.text != null);
-  if (files.some(f => f.text == null && !f.error)) return toast('Still reading the attached files.');
-  if (!text && !ready.length) return;
+  const text = $('input').value.trim(), ready = files.filter(f => f.text != null), pics = files.filter(f => f.url);
+  if (files.some(f => f.text == null && !f.url && !f.error)) return toast('Still reading the attached files.');
+  if (!text && !ready.length && !pics.length) return;
   if (!picked) return openPicker();
+  if (pics.length && !model()?.can_see) return toast(cannotSee());
   if (crowded()) return;
-  if (!cur.messages.length && cur.title === 'New chat') cur.title = (text || ready[0].name).slice(0, 48);
-  cur.messages.push({role: 'user', content: text, ...(ready.length && {files: ready.map(({name, text, tokens, exact}) => ({name, text, tokens, exact}))})});
+  if (!cur.messages.length && cur.title === 'New chat') cur.title = (text || (ready[0] || pics[0]).name).slice(0, 48);
+  cur.messages.push({role: 'user', content: text, ...(pics.length && {pictures: pics.map(({name, url, w, h}) => ({name, url, w, h}))}), ...(ready.length && {files: ready.map(({name, text, tokens, exact}) => ({name, text, tokens, exact}))})});
   files = []; renderFiles();
   $('input').value = ''; grow(); reply();
 }
@@ -823,7 +843,7 @@ async function reply() {
   if (!picked) { renderChat(); return openPicker(); }
   if (crowded()) return renderChat();
   const chat = cur, m = {role: 'assistant', content: '', model: picked};
-  const history = chat.messages.filter(x => x.content || x.files).map(x => ({role: x.role, content: x.role === 'assistant' ? split(x.content).answer : withFiles(x)}));
+  const history = chat.messages.filter(x => x.content || x.files || x.pictures).map(x => ({role: x.role, content: x.role === 'assistant' ? split(x.content).answer : sentBy(x, model()?.can_see)}));
   if (chat.system.trim()) history.unshift({role: 'system', content: chat.system.trim()});
   const req = {model: picked, messages: history, stream: true, progress: true, ...chat.params};
   if (model() && model().can_toggle_thinking) req.enable_thinking = chat.think !== false;
@@ -936,7 +956,7 @@ function renderModels() {
   $('msum').textContent = `${stats.models.length} installed, ${gb(stats.models.reduce((a, m) => a + m.size, 0))} on disk, ${gb(stats.disk_free)} free. One model is loaded at a time.`;
   $('mlist').replaceChildren(...stats.models.map(m => {
     const facts = [m.engine === 'llama.cpp' ? 'Compressed (GGUF)' + (m.device ? ', on the ' + m.device : '') : m.engine === 'max' ? 'Full size, tuned for Intel Max cards' : 'Full size', m.arch, m.context && m.context.toLocaleString() + ' token context' + (m.chats > 1 ? ` for each of ${m.chats} chats` : ''), m.layers && m.layers + ' layers', gb(m.size), m.system_bytes && mem(m.system_bytes) + ' in system memory'].filter(Boolean).join(', ');
-    return h('div', {className: 'item'}, h('div', {}, h('b', {textContent: m.name}), m.loaded && h('span', {className: 'tag ok', textContent: 'Loaded'}), m.can_use_tools && m.engine === 'llama.cpp' && h('span', {className: 'tag', textContent: 'Tools', title: 'Can call tools that a program offers it through the API'}), m.custom_code && h('span', {className: 'tag warn', textContent: 'Runs its own code', title: 'This model ships Python code that runs on this machine when loaded'}), h('div', {className: 'sub', textContent: facts}), h('div', {className: 'sub mono', textContent: m.path}), contextPicker(m), chatsPicker(m), speedEl(m)),
+    return h('div', {className: 'item'}, h('div', {}, h('b', {textContent: m.name}), m.loaded && h('span', {className: 'tag ok', textContent: 'Loaded'}), m.can_see && h('span', {className: 'tag', textContent: 'Sees pictures', title: 'You can attach photos and screenshots'}), m.can_use_tools && m.engine === 'llama.cpp' && h('span', {className: 'tag', textContent: 'Tools', title: 'Can call tools that a program offers it through the API'}), m.custom_code && h('span', {className: 'tag warn', textContent: 'Runs its own code', title: 'This model ships Python code that runs on this machine when loaded'}), h('div', {className: 'sub', textContent: facts}), h('div', {className: 'sub mono', textContent: m.path}), contextPicker(m), chatsPicker(m), speedEl(m)),
       h('div', {className: 'go'}, h('button', {className: m.loaded ? '' : 'pri', textContent: m.loaded ? 'Eject' : 'Load', disabled: !!stats.loading, onclick: () => m.loaded ? eject(m.name) : load(m.name)}),
         h('button', {textContent: 'Delete', disabled: m.loaded || !!stats.loading, onclick: async () => { if (!confirm(`Delete ${m.name} (${gb(m.size)}) from disk? To use it again you would have to download it again.`)) return; const d = await post('/admin/delete', {name: m.name}); toast(d.ok ? m.name + ' deleted' : d.error); tick(); }})));
   }));
@@ -976,7 +996,7 @@ $('ramsave').onclick = async () => {
 /* ---------- discover ---------- */
 let found = [], searchNo = 0, kind = '';
 const chosen = {};             // repo -> version picked in its list
-const KINDS = {chat: ['Chat', 'General conversation and writing'], coding: ['Coding', 'Made for programming'], reasoning: ['Reasoning', 'Can think before it answers'],
+const KINDS = {chat: ['Chat', 'General conversation and writing'], vision: ['Sees pictures', 'You can attach photos and screenshots'], coding: ['Coding', 'Made for programming'], reasoning: ['Reasoning', 'Can think before it answers'],
   moe: ['Mixture of experts', 'Uses a small part of the model for each word, so large models still reply quickly'], looped: ['Looped', 'Runs its layers several times for each word']};
 const bits = l => { const m = l.match(/Q(\d)/i); return m ? m[1] + '-bit' : /MXFP4/i.test(l) ? '4-bit' : /F16/i.test(l) ? '16-bit' : ''; };
 // The version offered first: 4-bit, the fastest on the Max, or the smallest that can run.
@@ -991,7 +1011,8 @@ const title = r => r.repo.split('/')[1].replace(/-gguf$/i, '');
 function resultEl(r) {
   const v = r.versions.length ? pickOf(r) : null, inst = v ? v.installed : r.installed, bad = r.problem || (v && v.problem);
   const facts = [r.format === 'gguf' ? 'Compressed (GGUF)' : 'Full size', r.params && big(r.params) + ' parameters', !v && r.size && gb(r.size), r.context && r.context.toLocaleString() + ' token context', r.downloads != null && big(r.downloads) + ' downloads'].filter(Boolean).join(', ');
-  const btn = h('button', {className: inst || bad ? '' : 'pri', textContent: inst ? 'Installed' : 'Download', disabled: inst || !!bad, onclick: () => install(r, v)});
+  const eyes = r.vision && v && !v.can_see ? r.vision.size : 0;         // the vision part still has to be downloaded
+  const btn = h('button', {className: inst && !eyes || bad ? '' : 'pri', textContent: inst ? eyes ? `Add vision (${gb(eyes)})` : 'Installed' : 'Download', disabled: inst && !eyes || !!bad, onclick: () => install(r, v)});
   const sel = v && h('select', {ariaLabel: 'Version of ' + title(r), onchange: () => { chosen[r.repo] = sel.value; renderResults(); const again = [...document.querySelectorAll('#results select')].find(x => x.ariaLabel === 'Version of ' + title(r)); if (again) again.focus(); }},
     ...r.versions.map(x => h('option', {value: x.files[0], selected: x === v, disabled: !!x.problem && !r.problem, textContent: [bits(x.label), x.label, gb(x.size)].filter(Boolean).join(', ') + (x.installed ? ' (installed)' : x.problem === 'Not enough free disk space' ? ' (not enough disk space)' : x.problem ? ' (too large)' : x.spill ? ' (needs system memory)' : '')})));
   return h('div', {className: 'item'}, h('div', {}, h('b', {textContent: title(r)}), 
@@ -1000,6 +1021,7 @@ function resultEl(r) {
       r.gated && h('span', {className: 'tag warn', textContent: 'Needs Hugging Face access'}), r.custom_code && h('span', {className: 'tag warn', textContent: 'Runs its own code'}),
       h('div', {className: 'sub', textContent: facts}), h('div', {className: 'sub'}, h('a', {href: 'https://huggingface.co/' + r.repo, target: '_blank', rel: 'noopener noreferrer', textContent: r.repo})),
       r.instead_of && h('div', {className: 'sub', textContent: `The original of ${r.instead_of}, which has the same weights but changed files that this model does not need.`}),
+      eyes > 0 && !inst && !bad && h('div', {className: 'sub', textContent: `Downloads ${gb(eyes)} more for the part that sees pictures.`}),
       bad && h('div', {className: 'sub', style: 'color:var(--warn)', textContent: bad}),
       !bad && v && v.spill > 0 && h('div', {className: 'sub', style: 'color:var(--warn)', textContent: `Larger than the card. About ${mem(v.spill)} or more would go in system memory, so replies are slower.`})),
     h('div', {className: 'go'}, sel, btn));
@@ -1086,7 +1108,7 @@ async function pollDl() {
   // Not while a button in it is being used: its focus would be lost.
   const open = d.filter(x => x.status !== 'done'), look = JSON.stringify(open);
   if ($('dl').dataset.look !== look) { const at = document.activeElement?.closest?.('#dl') && document.activeElement.ariaLabel; $('dl').dataset.look = look; $('dl').replaceChildren(...open.map(dlEl)); if (at) [...$('dl').querySelectorAll('button')].find(b => b.ariaLabel === at)?.focus(); }
-  if (done.length) { toast(names.join(' and ') + (done.length > 1 ? ' are installed' : ' is installed')); for (const r of found) { if (names.includes(r.repo)) r.installed = true; for (const v of r.versions) if (names.includes(`${r.repo} ${v.label}`)) v.installed = true; } renderResults(); }
+  if (done.length) { toast(names.join(' and ') + (done.length > 1 ? ' are installed' : ' is installed')); for (const r of found) { if (names.includes(r.repo)) r.installed = true; for (const v of r.versions) { if (names.includes(`${r.repo} ${v.label}`)) { v.installed = true; r.versions.forEach(x => x.can_see = true); } if (names.includes(r.repo + ' vision part')) v.can_see = true; } } renderResults(); }
   unfinished = new Set(open.map(x => x.repo));
   if (done.length || watching && watching !== active?.repo) tick();
   watching = active?.repo || '';

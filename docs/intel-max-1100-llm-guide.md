@@ -304,6 +304,27 @@ short, so there is no figure to compare it with. Qwen3-8B and Ouro gave identica
 way, so it does not remove the 8-bit rounding described above. F16 was not tried: the llama.cpp documentation warns that
 large activations can overflow.
 
+### Pictures
+
+llama.cpp keeps the part of a model that sees in a file of its own ("mmproj"). Studio downloads it with the model, stores it in
+`gguf/vision/` and uses it for every version of that model. On the Max with Qwen4-35B-A3B (Q4_K_M, F16 vision part, 0.9 GB):
+
+| Picture | Tokens read, with the question | First word after | Reply |
+|---|---|---|---|
+| 640 x 480, the first after loading | 349 | 3.6 s | 48 tok/s |
+| 640 x 480, again | 349 | 0.5 s | 58 tok/s |
+| 1920 x 1080 | 2,089 | 2.3 s | 49 tok/s |
+| Two chats at once, 640 x 480 each | 349 each | 1.0 s | 39 tok/s each |
+
+Single runs of `server/tests/pictures_card.py` with short replies. The first picture is slow because the driver compiles the code then,
+so Studio now shows the model a blank one while it loads. With that, the first picture of 2036 x 1018 took 2.3 s in Studio. Qwen4 named all colors and their sides correctly and read large text in a
+drawing. On a small photo of a newspaper it got most headlines right and one word wrong ("Moon", and in another run "Path", for "Plain"), so check what it reads
+from small pictures. Other models with vision parts are not tested on the Max.
+
+Draft models are off while the vision part is installed, because the two are not tested together. Studio only accepts PNG and JPEG
+pictures inside the message. llama-server itself would also fetch web addresses, which anyone who can chat could then use to reach
+your own network.
+
 ### Several chats at once
 
 On the Models page a compressed model can be set to answer 1, 2, 4 or 8 chats at the same time (1 is the default). The chats share one

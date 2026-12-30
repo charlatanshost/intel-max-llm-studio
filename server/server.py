@@ -51,6 +51,7 @@ import gguf_engine
 import memory_plan
 import turns
 import older_engine
+import pictures
 import max_card
 import max_engine
 import speedcheck
@@ -211,7 +212,7 @@ def discover() -> dict[str, Path]:
 def describe(path: Path) -> dict:
     """Facts about an installed model, read from its own config files."""
     if path.suffix == ".gguf":
-        return {**gguf_engine.describe(path), "engine": "llama.cpp"}
+        return {**gguf_engine.describe(path), "engine": "llama.cpp", "can_see": bool(gguf_engine.vision(path))}
 
     def read(name):
         try:
@@ -492,12 +493,23 @@ class Message(BaseModel):
     name: str | None = None
     reasoning_content: str | None = None
 
+    @property
+    def pictures(self) -> int:
+        return sum(p.get("type") == "image_url" for p in self.content) if isinstance(self.content, list) else 0
+
     def plain(self) -> dict:
         text = self.content or ""
         if isinstance(text, list):
-            if other := {str(p.get("type")) for p in text} - {"text"}:
-                raise HTTPException(status_code=400, detail=f"Only text can be sent, not {', '.join(sorted(other))}")
-            text = "\n".join(str(p.get("text") or "") for p in text)
+            if other := {str(p.get("type")) for p in text} - {"text", "image_url"}:
+                raise HTTPException(status_code=400, detail=f"Only text and pictures can be sent, not {', '.join(sorted(other))}")
+            if self.pictures:
+                try:
+                    text = [pictures.part(p) if p["type"] == "image_url" else {"type": "text", "text": str(p.get("text") or "")}
+                            for p in text]
+                except pictures.Unusable as exc:
+                    raise HTTPException(status_code=400, detail=str(exc)) from exc
+            else:
+                text = "\n".join(str(p.get("text") or "") for p in text)
         more = {k: v for k in ("tool_calls", "tool_call_id", "name", "reasoning_content") if (v := getattr(self, k))}
         return {"role": "system" if self.role == "developer" else self.role, "content": text, **more}
 
@@ -766,7 +778,8 @@ def stats():
                 "chats_choice": memory["chats"].get(n, 1),
                 "max_context": describe(p).get("context"),
                 # A loaded GGUF reports the context that actually fitted.
-                **({"context": e.context, "device": max_card.NAME, "system_bytes": e.system_bytes, "chats": e.chats}
+                **({"context": e.context, "device": max_card.NAME, "system_bytes": e.system_bytes, "chats": e.chats,
+                    "can_see": bool(e.vision)}
                    if isinstance(e := _loaded.get(n), gguf_engine.Engine) else {}),
             }
             for n, p in models.items()
@@ -1137,6 +1150,7 @@ def _described(found) -> list[dict]:
         r = hub.describe(m, vram, disk, CONFIG_MAPPING_NAMES, system)
         for v in r["versions"]:
             v["installed"] = _gguf_name(v["files"][0]) in installed
+            v["can_see"] = gguf_engine.vision_file(v["files"][0]).is_file()
         r["installed"] = m.id.split("/")[-1].lower() in installed
         r["instead_of"] = copy
         out.append(r)
@@ -1174,7 +1188,11 @@ def search(q: str = "", limit: int = 24):
 def _finish_gguf(d: downloads.Download) -> None:
     """Move the files into place, so a half-finished model never shows up in the list."""
     for f in d.note["files"]:
-        os.replace(d.folder / f["name"], gguf_engine.GGUF_DIR / Path(f["name"]).name)
+        to = gguf_engine.GGUF_DIR / Path(f["name"]).name
+        if f["name"] == d.note.get("vision"):
+            to = gguf_engine.vision_file(Path(d.note["for"]).name)
+            to.parent.mkdir(exist_ok=True)
+        os.replace(d.folder / f["name"], to)
     shutil.rmtree(d.folder, ignore_errors=True)
 
 
@@ -1189,7 +1207,8 @@ _downloads.find(MODELS_DIR, _finish_full)
 
 @app.post("/admin/install")
 def admin_install(repo: str, version: str = ""):
-    """Download a Hugging Face model. version is the first file of a GGUF version."""
+    """Download a Hugging Face model. version is the first file of a GGUF version. A model that can
+    see comes with its vision part, and if only that is missing, only that is downloaded."""
     # Strict on purpose: the last segment becomes a directory name, and a failed
     # download removes that directory. "Qwen/" would name MODELS_DIR itself.
     if not REPO_RE.fullmatch(repo):
@@ -1202,10 +1221,19 @@ def admin_install(repo: str, version: str = ""):
         v = next((v for v in r["versions"] if v["files"][0] == version), None)
         if r["problem"] or not v or v["problem"]:
             return {"ok": False, "error": r["problem"] or (v or {}).get("problem") or "no such version"}
-        if v["installed"]:
+        see = None if v["can_see"] else r["vision"]
+        if v["installed"] and not see:
             return {"ok": False, "error": "this version is already installed"}
+        note = {"repo": repo, "wanted": [], "size": 0}
+        if not v["installed"]:
+            note.update(wanted=v["files"], size=v["size"])
+        if see:
+            note.update(wanted=[*note["wanted"], see["file"]], size=note["size"] + see["size"],
+                        vision=see["file"], **{"for": version})
         key, dest = f"{repo} {v['label']}", INCOMING / _gguf_name(version)
-        return _start_download(dest, {"key": key, "repo": repo, "wanted": v["files"], "size": v["size"]}, _finish_gguf)
+        if v["installed"]:
+            key, dest = f"{repo} vision part", INCOMING / (gguf_engine.vision_file(version).stem.lower() + "-vision")
+        return _start_download(dest, {"key": key, **note}, _finish_gguf)
 
     from transformers.models.auto.configuration_auto import CONFIG_MAPPING_NAMES
     if original := hub.originals(hub.details([repo]), CONFIG_MAPPING_NAMES).get(repo):
@@ -1255,6 +1283,9 @@ def admin_delete(name: str):
     if models[name].is_file():
         for p in gguf_engine.parts(models[name]):
             p.unlink(missing_ok=True)
+        see = gguf_engine.vision(models[name])
+        if see and not any(p.suffix == ".gguf" and gguf_engine.vision_file(p.name) == see for p in discover().values()):
+            see.unlink()                # no other version of the model is left that uses it
     else:
         shutil.rmtree(models[name], ignore_errors=True)
     log("model", f"deleted {name} from disk")
@@ -1389,6 +1420,11 @@ def chat(req: ChatRequest):
         )
 
     name = req.model
+    seen = sum(m.pictures for m in req.messages)
+    if seen > pictures.MOST:
+        raise HTTPException(status_code=400, detail=f"{seen} pictures are too many for one request. The most is {pictures.MOST}")
+    if seen and not describe(discover()[name]).get("can_see"):
+        raise HTTPException(status_code=400, detail=f"{name} cannot see pictures")
     for m in req.messages:
         m.plain()                       # refuse what cannot be sent before loading anything
     if req.structured:
@@ -1398,6 +1434,8 @@ def chat(req: ChatRequest):
         if req.tools and req.tool_choice != "none" and not facts.get("can_use_tools"):
             raise HTTPException(status_code=400, detail=f"{name} was not made to use tools")
     entry = get_model(name)
+    if seen and not getattr(entry, "vision", None):
+        raise HTTPException(status_code=400, detail=f"{name} was loaded before its vision part was added. Eject it and load it again")
     cid = f"xpu-{uuid.uuid4().hex[:20]}"
     created = int(time.time())
 

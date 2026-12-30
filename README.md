@@ -20,6 +20,7 @@ driver step has not been done on a new machine.
 - Copies of a model that somebody broke by changing its settings: Studio recognises the same weights and uses the original's settings
 - Attaching text, code, PDF and Word (.docx) files to a message. Studio takes the text out of them, so pictures and scanned pages are
   not read. The page shows how many tokens a file takes and how much of it the model has read
+- Pictures in chats, for compressed models that have a vision part. Studio downloads that part with the model. Tried on the Max with Qwen4
 - Chats saved on the computer, so they are the same in every browser. You can search them, and save one as a Markdown or JSON file
 - An OpenAI-compatible API, with tool calls and structured answers (JSON or your own schema) for GGUF models. Tested with Qwen3-8B,
   Qwen4 and Inkling 2 Mini. The OpenCode coding assistant works with Qwen4. Ouro has no tool support, but does structured answers. Studio passes tool calls to your program and never

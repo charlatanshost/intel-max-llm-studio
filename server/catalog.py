@@ -118,6 +118,16 @@ def versions(files: list[tuple[str, int]], params: int = 0) -> list[dict]:
     return sorted(offered, key=lambda v: v["size"])
 
 
+def vision_part(files: list[tuple[str, int]]) -> dict | None:
+    """The file that lets the model see pictures: {file, size}. It is small, so take it at 16 bits."""
+    found = [(n, s or 0) for n, s in files if n.lower().endswith(".gguf") and "/" not in n and "mmproj" in n.lower()]
+    for kind in (r"[-._]F16\.", r"BF16\.", r"Q8_0\.", r""):
+        for n, s in sorted(found, key=lambda x: x[1]):
+            if re.search(kind, n, re.I):
+                return {"file": n, "size": s}
+    return None
+
+
 def kinds(repo: str, arch: str | None, template: str, tags) -> list[str]:
     """What the model is for. From its name, type and chat template, so a guess for some."""
     name, out = repo.split("/")[-1].lower(), []
@@ -148,13 +158,14 @@ def describe(m, vram: int, disk: int, transformers_arches, system: int = 0) -> d
         "repo": m.id, "downloads": m.downloads, "gated": bool(m.gated),
         "family": family(m.id), "tested": m.id.lower() in TESTED,
         "created": m.created_at.timestamp() if m.created_at else 0,
-        "custom_code": False, "problem": None, "versions": [],
+        "custom_code": False, "problem": None, "versions": [], "vision": None,
     }
     if "gguf" in tags or gguf:
         arch, known = gguf.get("architecture"), engine_arches()
         out.update(format="gguf", arch=arch, params=gguf.get("total") or 0,
                    context=gguf.get("context_length"), versions=versions(files, gguf.get("total") or 0))
         template = gguf.get("chat_template") or ""
+        out["vision"] = vision_part(files)
         for v in out["versions"]:
             over = v["size"] + HEADROOM - vram if vram else 0
             v["spill"] = max(0, over)       # goes in system memory, if the owner allows that much
@@ -191,7 +202,7 @@ def describe(m, vram: int, disk: int, transformers_arches, system: int = 0) -> d
             out["problem"] = "Not enough free disk space"
         template = str((cfg.get("tokenizer_config") or {}).get("chat_template") or "")
         out.update(format="full", arch=arch, params=params, size=size, custom_code=custom)
-    out["kinds"] = kinds(m.id, out["arch"], template, tags)
+    out["kinds"] = kinds(m.id, out["arch"], template, tags) + (["vision"] if out["vision"] else [])
     return out
 
 
