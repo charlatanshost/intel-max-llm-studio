@@ -42,6 +42,7 @@ from pydantic import BaseModel
 
 import catalog as hub
 import gguf_engine
+import memory_plan
 import max_card
 import max_engine
 import speedcheck
@@ -342,7 +343,9 @@ def get_model(name: str):
             _loading.clear()
         log("model", f"loaded {name} in {time.time() - t_load:.0f}s")
         entry = _loaded[name]
+        # Not with part of the model in system memory: the CPU's share would hide the differences.
         if isinstance(entry, gguf_engine.Engine) and os.environ.get("SPEED_CHECK") != "0" \
+                and not entry.system_bytes \
                 and not speedcheck.saved(models[name], gguf_engine.SYCL_BIN):
             start_speed_check(name, entry, models[name])
         return entry
@@ -355,8 +358,23 @@ def _load(name: str, path: str):
 
     if path.endswith(".gguf"):
         found = speedcheck.saved(Path(path), gguf_engine.SYCL_BIN) or {}
-        return gguf_engine.Engine(Path(path), Path(__file__).parent / "llama-server.log",
-                                  found.get("switches"))
+        memory = memory_plan.settings()
+        # With MGLRU on, this kernel crashed while a large model was loading. Using system
+        # memory makes that more likely, so it is left out until MGLRU is off.
+        system_gb = 0 if _mglru() else memory["system_gb"]
+        try:
+            engine = gguf_engine.Engine(
+                Path(path), Path(__file__).parent / "llama-server.log", found.get("switches"),
+                memory["context"].get(name), system_gb)
+        except memory_plan.DoesNotFit as exc:
+            if memory["system_gb"] and not system_gb:
+                raise RuntimeError(f"{exc} System memory is not used while the Linux setting MGLRU is on: "
+                                   "it crashed this kind of computer. To turn it off until the next restart, "
+                                   "run: echo n | sudo tee /sys/kernel/mm/lru_gen/enabled") from exc
+            raise
+        if engine.system_bytes:
+            log("model", f"{name}: {engine.system_bytes / 2 ** 30:.1f} GB in system memory, replies will be slower")
+        return engine
 
     if max_engine.supports(Path(path)):
         return max_engine.MaxEngine(Path(path))
@@ -452,6 +470,7 @@ def _mglru() -> bool:
 def stats():
     """Everything the manager page displays: GPU, models, throughput."""
     models = discover()
+    memory = memory_plan.settings()
     try:
         props = torch.xpu.get_device_properties(0)
         total = props.total_memory
@@ -501,14 +520,18 @@ def stats():
                 "path": str(p),
                 **describe(p),
                 "speed": speedcheck.saved(p, gguf_engine.SYCL_BIN) if p.suffix == ".gguf" else None,
+                "context_choice": memory["context"].get(n),
+                "max_context": describe(p).get("context"),
                 # A loaded GGUF reports the context that actually fitted.
-                **({"context": e.context, "device": gguf_engine.LABEL}
+                **({"context": e.context, "device": gguf_engine.LABEL, "system_bytes": e.system_bytes}
                    if isinstance(e := _loaded.get(n), gguf_engine.Engine) else {}),
             }
             for n, p in models.items()
         ],
         "ram": os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE"),
         "mglru": _mglru(),
+        "system_gb": memory["system_gb"],
+        "system_gb_max": memory_plan.largest_limit(),
         "disk_free": shutil.disk_usage(MODELS_DIR).free if MODELS_DIR.exists() else 0,
     }
 
@@ -791,6 +814,15 @@ def set_defaults(temperature: float | None = None, top_p: float | None = None,
     return {"ok": True, "defaults": DEFAULTS}
 
 
+@app.post("/admin/memory")
+def set_memory(system_gb: int | None = None, name: str | None = None, context: int | None = None):
+    """How much system memory models may use, and one model's context (0 is automatic).
+    Used from the next load on."""
+    if name is not None and name not in discover():
+        return {"ok": False, "error": f"unknown model {name!r}"}
+    return {"ok": True, **memory_plan.save(system_gb, name, context)}
+
+
 @app.post("/admin/load")
 def admin_load(name: str):
     if name not in discover():
@@ -833,10 +865,11 @@ def _described(found) -> list[dict]:
     except Exception:                                            # noqa: BLE001
         vram = 0
     disk = shutil.disk_usage(MODELS_DIR).free if MODELS_DIR.exists() else 0
+    system = memory_plan.settings()["system_gb"] * 1024 ** 3
     installed = set(discover())
     out = []
     for m in found:
-        r = hub.describe(m, vram, disk, CONFIG_MAPPING_NAMES)
+        r = hub.describe(m, vram, disk, CONFIG_MAPPING_NAMES, system)
         for v in r["versions"]:
             v["installed"] = _gguf_name(v["files"][0]) in installed
         r["installed"] = m.id.split("/")[-1].lower() in installed

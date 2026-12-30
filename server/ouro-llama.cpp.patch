@@ -234,10 +234,21 @@ index b88ef53..5876628 100644
      // make each work-item deal with more elements since sycl global range can not exceed max int
      const src_t * x = static_cast<const src_t *>(vx);
 diff --git a/ggml/src/ggml-sycl/dmmv.cpp b/ggml/src/ggml-sycl/dmmv.cpp
-index 19af72c..2ad358e 100644
+index 19af72c..395816e 100644
 --- a/ggml/src/ggml-sycl/dmmv.cpp
 +++ b/ggml/src/ggml-sycl/dmmv.cpp
-@@ -1924,6 +1924,138 @@ bool ggml_sycl_dequantize_mul_mat_vec_glu_reorder_esimd(enum ggml_type src0_type
+@@ -1857,7 +1857,9 @@ static void q8_0_esimd_launch_scaled(const Policy & policy, const float * y, con
+     GGML_ASSERT(ncols % QK8_0 == 0);
+ 
+     const int nblk_row = ncols / QK8_0;
+-    if (nblk_row >= 64) {
++    if (nblk_row >= 128) {
++        q8_0_esimd_launch<16>(policy, y, ncols, nrows, workgroups, stream);
++    } else if (nblk_row >= 64) {
+         q8_0_esimd_launch<8>(policy, y, ncols, nrows, workgroups, stream);
+     } else if (nblk_row >= 32) {
+         q8_0_esimd_launch<4>(policy, y, ncols, nrows, workgroups, stream);
+@@ -1924,6 +1926,138 @@ bool ggml_sycl_dequantize_mul_mat_vec_glu_reorder_esimd(enum ggml_type src0_type
      }
  }
  

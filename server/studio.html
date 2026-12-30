@@ -123,6 +123,8 @@
   #kinds button[aria-pressed=true] { background: var(--raise); border-color: var(--accent); }
   #filters { display: flex; flex-wrap: wrap; gap: 10px; align-items: end; } #filters label { font-size: 13px; flex: 1 1 150px; max-width: 230px; }
   .inline { display: flex; gap: 10px; align-items: end; flex-wrap: wrap; } .inline label { font-size: 13px; width: 120px; }
+  #ramset { margin: 0 0 14px; } #ramset summary { cursor: pointer; } #ramset .inline { align-items: center; } #ramgb { width: 80px; margin: 0 8px; }
+  .ctxpick { font-size: 12.5px; color: var(--muted); display: flex; align-items: center; gap: 8px; margin-top: 6px; } .ctxpick select { width: auto; }
   details.speed { font-size: 12.5px; color: var(--muted); margin-top: 4px; } details.speed summary { cursor: pointer; } details.speed p { margin: 8px 0; } details.speed table { font-variant-numeric: tabular-nums; }
   #toast { position: fixed; bottom: 42px; left: 50%; transform: translateX(-50%); background: var(--fg); color: var(--bg); padding: 8px 16px; border-radius: 8px; max-width: 80vw; z-index: 9; }
   @media (max-width: 900px) {
@@ -194,7 +196,12 @@
   </div></section>
 
   <section id="models" class="page" hidden><div>
-    <h1>My models</h1><p class="muted" id="msum"></p><div id="mlist"></div>
+    <h1>My models</h1><p class="muted" id="msum"></p>
+    <details id="ramset"><summary>System memory: <span id="ramnow"></span></summary>
+      <p class="muted">When a model or a long chat does not fit on the card, the rest can go in the computer's own memory. The processor works on that part, so replies get much slower the more is there. Models that fit on the card are not affected.</p>
+      <div class="inline"><label for="ramgb" style="width:auto">Models may use up to<input type="number" id="ramgb" min="0" step="1"></label><span>GB</span><button id="ramsave">Save</button></div>
+      <p class="muted" id="ramnote"></p></details>
+    <div id="mlist"></div>
   </div></section>
 
   <section id="discover" class="page" hidden><div>
@@ -574,18 +581,42 @@ function speedEl(m) {
 }
 function renderModels() {
   if (!stats) return;
+  $('ramnow').textContent = stats.system_gb ? `up to ${stats.system_gb} GB for models` : 'off';
+  if (document.activeElement !== $('ramgb') && !$('ramgb').dataset.edited) $('ramgb').value = stats.system_gb;
+  $('ramgb').max = stats.system_gb_max;
+  $('ramnote').textContent = `0 turns it off. This computer can allow up to ${stats.system_gb_max} GB. Used the next time a model loads.` + (stats.mglru ? ' It stays off while the Linux setting MGLRU is on, because that combination crashed our test machine.' : '');
   const key = JSON.stringify([stats.models, stats.loading?.name, stats.disk_free >> 20, stats.checking]);
   if (key === modelsKey && $('mlist').children.length) return;   // keep focus between polls
   modelsKey = key;
   $('msum').textContent = `${stats.models.length} installed, ${gb(stats.models.reduce((a, m) => a + m.size, 0))} on disk, ${gb(stats.disk_free)} free. One model is loaded at a time.`;
   $('mlist').replaceChildren(...stats.models.map(m => {
-    const facts = [m.engine === 'llama.cpp' ? 'Compressed (GGUF)' + (m.device ? ', on the ' + m.device : '') : m.engine === 'max' ? 'Full size, tuned for the Max 1100' : 'Full size', m.arch, m.context && m.context.toLocaleString() + ' token context', m.layers && m.layers + ' layers', gb(m.size)].filter(Boolean).join(', ');
-    return h('div', {className: 'item'}, h('div', {}, h('b', {textContent: m.name}), m.loaded && h('span', {className: 'tag ok', textContent: 'Loaded'}), m.custom_code && h('span', {className: 'tag warn', textContent: 'Runs its own code', title: 'This model ships Python code that runs on this machine when loaded'}), h('div', {className: 'sub', textContent: facts}), h('div', {className: 'sub mono', textContent: m.path}), speedEl(m)),
+    const facts = [m.engine === 'llama.cpp' ? 'Compressed (GGUF)' + (m.device ? ', on the ' + m.device : '') : m.engine === 'max' ? 'Full size, tuned for the Max 1100' : 'Full size', m.arch, m.context && m.context.toLocaleString() + ' token context', m.layers && m.layers + ' layers', gb(m.size), m.system_bytes && mem(m.system_bytes) + ' in system memory'].filter(Boolean).join(', ');
+    return h('div', {className: 'item'}, h('div', {}, h('b', {textContent: m.name}), m.loaded && h('span', {className: 'tag ok', textContent: 'Loaded'}), m.custom_code && h('span', {className: 'tag warn', textContent: 'Runs its own code', title: 'This model ships Python code that runs on this machine when loaded'}), h('div', {className: 'sub', textContent: facts}), h('div', {className: 'sub mono', textContent: m.path}), contextPicker(m), speedEl(m)),
       h('div', {className: 'go'}, h('button', {className: m.loaded ? '' : 'pri', textContent: m.loaded ? 'Eject' : 'Load', disabled: !!stats.loading, onclick: () => m.loaded ? eject(m.name) : load(m.name)}),
         h('button', {textContent: 'Delete', disabled: m.loaded || !!stats.loading, onclick: async () => { if (!confirm(`Delete ${m.name} (${gb(m.size)}) from disk? To use it again you would have to download it again.`)) return; const d = await post('/admin/delete', {name: m.name}); toast(d.ok ? m.name + ' deleted' : d.error); tick(); }})));
   }));
   if (!stats.models.length) $('mlist').append(h('p', {}, 'Nothing installed yet. ', h('button', {textContent: 'Find a model', onclick: () => show('discover')})));
 }
+
+// Longer than what fits on the card needs system memory.
+function contextPicker(m) {
+  if (m.engine !== 'llama.cpp' || !m.max_context) return null;
+  const sizes = [8192, 16384, 32768, 65536, 131072, 262144, 524288, 1048576].filter(n => n < m.max_context).concat(m.max_context);
+  if (m.context_choice && !sizes.includes(m.context_choice)) sizes.push(m.context_choice);
+  const s = h('select', {onchange: async () => {
+    const d = await post('/admin/memory', {name: m.name, context: s.value});
+    toast(!d.ok ? d.error : m.loaded ? 'Saved. Eject and load the model again to use it.' : 'Saved. Used when the model loads.'); tick(); }},
+    h('option', {value: 0, textContent: 'Automatic, what fits on the card'}), ...sizes.map(n => h('option', {value: n, textContent: n.toLocaleString() + ' tokens'})));
+  s.value = m.context_choice || 0;
+  return h('label', {className: 'ctxpick'}, 'Context', s);
+}
+$('ramgb').oninput = () => $('ramgb').dataset.edited = '1';
+$('ramsave').onclick = async () => {
+  const n = Math.round(+$('ramgb').value);
+  if (!(n >= 0 && n <= stats.system_gb_max)) return toast(`Choose 0 to ${stats.system_gb_max} GB.`);
+  const d = await post('/admin/memory', {system_gb: n}); delete $('ramgb').dataset.edited;
+  toast(!d.ok ? d.error : n ? `Models may use up to ${n} GB of system memory from the next load.` : 'Models stay on the card.'); tick();
+};
 
 /* ---------- discover ---------- */
 let found = [], searchNo = 0, kind = '';
@@ -597,8 +628,8 @@ const bits = l => { const m = l.match(/Q(\d)/i); return m ? m[1] + '-bit' : /MXF
 const usable = r => r.versions.filter(v => !v.problem);
 const inSize = b => { const [lo, hi] = ($('fsize').value || '0-9999').split('-'); return b / 1e9 > lo && b / 1e9 <= hi; };
 const pickOf = r => {
-  const ok = usable(r), fit = ok.filter(v => inSize(v.size)), from = fit.length ? fit : ok;
-  return from.find(v => v.files[0] === chosen[r.repo]) || from.find(v => /Q4_K_M|MXFP4$/.test(v.label)) || from.find(v => /Q4|MXFP4/.test(v.label)) || from[0] || r.versions[0];
+  const all = usable(r), whole = all.filter(v => !v.spill), ok = whole.length ? whole : all, fit = ok.filter(v => inSize(v.size)), from = fit.length ? fit : ok;
+  return all.find(v => v.files[0] === chosen[r.repo]) || from.find(v => /Q4_K_M|MXFP4$/.test(v.label)) || from.find(v => /Q4|MXFP4/.test(v.label)) || from[0] || r.versions[0];
 };
 const sizeOf = r => (r.versions.length ? pickOf(r).size : r.size) || 0;
 const title = r => r.repo.split('/')[1].replace(/-gguf$/i, '');
@@ -607,13 +638,14 @@ function resultEl(r) {
   const facts = [r.format === 'gguf' ? 'Compressed (GGUF)' : 'Full size', r.params && big(r.params) + ' parameters', !v && r.size && gb(r.size), r.context && r.context.toLocaleString() + ' token context', r.downloads != null && big(r.downloads) + ' downloads'].filter(Boolean).join(', ');
   const btn = h('button', {className: inst || bad ? '' : 'pri', textContent: inst ? 'Installed' : 'Download', disabled: inst || !!bad, onclick: () => install(r, v)});
   const sel = v && h('select', {ariaLabel: 'Version of ' + title(r), onchange: () => { chosen[r.repo] = sel.value; renderResults(); const again = [...document.querySelectorAll('#results select')].find(x => x.ariaLabel === 'Version of ' + title(r)); if (again) again.focus(); }},
-    ...r.versions.map(x => h('option', {value: x.files[0], selected: x === v, disabled: !!x.problem && !r.problem, textContent: [bits(x.label), x.label, gb(x.size)].filter(Boolean).join(', ') + (x.installed ? ' (installed)' : x.problem === 'Not enough free disk space' ? ' (not enough disk space)' : x.problem ? ' (too large)' : '')})));
+    ...r.versions.map(x => h('option', {value: x.files[0], selected: x === v, disabled: !!x.problem && !r.problem, textContent: [bits(x.label), x.label, gb(x.size)].filter(Boolean).join(', ') + (x.installed ? ' (installed)' : x.problem === 'Not enough free disk space' ? ' (not enough disk space)' : x.problem ? ' (too large)' : x.spill ? ' (needs system memory)' : '')})));
   return h('div', {className: 'item'}, h('div', {}, h('b', {textContent: title(r)}), 
       r.tested && h('span', {className: 'tag ok', textContent: 'Tested on the Max', title: 'We have run this model on a Max 1100'}),
       ...r.kinds.filter(k => k !== 'chat').map(k => h('span', {className: 'tag', textContent: KINDS[k][0], title: KINDS[k][1]})),
       r.gated && h('span', {className: 'tag warn', textContent: 'Needs Hugging Face access'}), r.custom_code && h('span', {className: 'tag warn', textContent: 'Runs its own code'}),
       h('div', {className: 'sub', textContent: facts}), h('div', {className: 'sub'}, h('a', {href: 'https://huggingface.co/' + r.repo, target: '_blank', rel: 'noopener noreferrer', textContent: r.repo})),
-      bad && h('div', {className: 'sub', style: 'color:var(--warn)', textContent: bad})),
+      bad && h('div', {className: 'sub', style: 'color:var(--warn)', textContent: bad}),
+      !bad && v && v.spill > 0 && h('div', {className: 'sub', style: 'color:var(--warn)', textContent: `Larger than the card. About ${mem(v.spill)} or more would go in system memory, so replies are slower.`})),
     h('div', {className: 'go'}, sel, btn));
 }
 const FILTERS = {

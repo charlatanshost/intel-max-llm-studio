@@ -138,7 +138,7 @@ def family(repo: str) -> str:
     return next((who for key, who in FAMILIES if key in name), "Other")
 
 
-def describe(m, vram: int, disk: int, transformers_arches) -> dict:
+def describe(m, vram: int, disk: int, transformers_arches, system: int = 0) -> dict:
     """One Hugging Face model as the page shows it."""
     tags, gguf, cfg = set(m.tags or []), m.gguf or {}, m.config or {}
     files = [(s.rfilename, s.size or 0) for s in m.siblings or []]
@@ -154,7 +154,9 @@ def describe(m, vram: int, disk: int, transformers_arches) -> dict:
                    context=gguf.get("context_length"), versions=versions(files, gguf.get("total") or 0))
         template = gguf.get("chat_template") or ""
         for v in out["versions"]:
-            v["problem"] = ("Too large for this card" if vram and v["size"] + HEADROOM > vram
+            over = v["size"] + HEADROOM - vram if vram else 0
+            v["spill"] = max(0, over)       # goes in system memory, if the owner allows that much
+            v["problem"] = ("Too large for this card" if over > system
                             else "Not enough free disk space" if v["size"] > disk else None)
         if not out["versions"]:
             out["problem"] = "No complete GGUF model in this repository"

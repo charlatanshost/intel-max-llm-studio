@@ -114,7 +114,7 @@ engine() {
     set -u
     cmake -S "$SRC" -B "$BUILD" -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=icx -DCMAKE_CXX_COMPILER=icpx \
         -DGGML_SYCL=ON -DGGML_SYCL_TARGET=INTEL -DLLAMA_BUILD_TESTS=ON -DLLAMA_BUILD_UI=OFF
-    nice cmake --build "$BUILD" -j "$(nproc)" --target llama-server test-backend-ops
+    nice cmake --build "$BUILD" -j "$(nproc)" --target llama-server llama-fit-params test-backend-ops
 }
 
 service() {

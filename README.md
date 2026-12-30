@@ -15,6 +15,7 @@ driver step has not been done on a new machine.
 - A speed check the first time a GGUF model loads: it measures the model, switches off any speedup that slows it down or changes
   its answers, and shows which steps take the most time. It takes about 15 to 60 seconds in the background and waits while you chat
 - Full-size Qwen3 and Ouro through a faster PyTorch engine, and other Hugging Face models through the standard one
+- Optional use of system memory, up to a limit you set, for longer contexts and models that do not fit on the card (slower)
 
 | Model | Format | Reply speed on a Max 1100 | Reading a long prompt |
 |---|---|---|---|

@@ -24,6 +24,8 @@ import subprocess
 import time
 from pathlib import Path
 
+import memory_plan
+
 ROOT = Path(__file__).resolve().parent.parent
 GGUF_DIR = Path(os.environ.get("GGUF_DIR", ROOT / "gguf"))
 # build-one: small-multiply kernel, combined loop controllers, layer mixing, short convolutions, expert sum and
@@ -35,7 +37,8 @@ GGUF_DIR = Path(os.environ.get("GGUF_DIR", ROOT / "gguf"))
 # Fallbacks, newest first: build-wide, build-bias, build-prompt (no position bias in flash attention), build-conv (results vary slightly per run), build-mix (no convolutions), build-dev (no layer
 # mixing), build-next (small-multiply kernel only), build-sycl (none of them)
 # build-experts: gate, up and activation of the chosen experts in one job, and no 64-bit divisions in hot kernels
-SYCL_BIN = ROOT / "llama.cpp/build-experts/bin/llama-server"
+# build-q8: the same, 16 threads for long 8-bit rows, and the memory planner (llama-fit-params)
+SYCL_BIN = ROOT / "llama.cpp/build-q8/bin/llama-server"
 SETVARS = "/opt/intel/oneapi/setvars.sh"
 LABEL = "Max 1100"
 # Ouro caches every loop separately, about 1.6 MB per token of context, so its
@@ -185,7 +188,8 @@ class _InklingThoughts:
 class Engine:
     """One running llama-server."""
 
-    def __init__(self, path: Path, log_path: Path, switches: dict | None = None):
+    def __init__(self, path: Path, log_path: Path, switches: dict | None = None,
+                 context: int | None = None, system_gb: int = 0):
         self.path = path
         # Speed settings found by speedcheck.py. The engine reads this file while it runs.
         self.switches = dict(switches or {})
@@ -193,7 +197,8 @@ class Engine:
         self.steps_file = log_path.with_name("llama-server.control.steps")
         self.set_switches(self.switches)
         self.log_path = log_path
-        self.arch = describe(path)["arch"]
+        facts = describe(path)
+        self.arch = facts["arch"]
         with socket.socket() as s:
             s.bind(("127.0.0.1", 0))
             self.port = s.getsockname()[1]
@@ -204,19 +209,37 @@ class Engine:
         # the driver for minutes.
         # Without -c, llama-server shrinks the context to fit the card.
         args = ["-m", str(path), "--host", "127.0.0.1", "--port", str(self.port),
-                "-np", "1", "-ngl", "999", "--reasoning-format", "none",
-                "--fit-target", "4096"]
+                "-np", "1", "--reasoning-format", "none",
+                "--fit-target", str(memory_plan.CARD_RESERVE)]
+        env = dict(os.environ)
+        env["ZES_ENABLE_SYSMAN"] = "1"          # lets it read free GPU memory
+        env["ONEAPI_DEVICE_SELECTOR"] = "level_zero:gpu"
         self.draft = drafter(path)
+        self.system_bytes = 0                   # model data in system memory because the card is full
+        placed = None
+        planner, free = SYCL_BIN.with_name("llama-fit-params"), memory_plan.card_free()
+        if planner.exists() and free:
+            found = memory_plan.plan(
+                memory_plan.runner(planner, path, SETVARS, env), self.arch, facts["context"] or 0,
+                self.draft[0].stat().st_size // 1024 ** 2 if self.draft else 0,
+                context, system_gb, free, memory_plan.ram_available())
+            placed, self.system_bytes = found["args"], found["system"]
+            if not found["draft"]:
+                self.draft = None
+        elif context or system_gb:
+            raise RuntimeError("this engine build has no memory planner. Run setup.sh again, "
+                               "or set the context to Automatic and the system memory to 0")
+        args += placed or ["-ngl", "999"]
+        if self.system_bytes:
+            # Read into memory of its own: mapped files would be dropped and read from disk again.
+            args += ["--load-mode", "none"]
         if self.draft:
             tokens, confidence = DRAFT_SETTINGS.get(
                 self.draft[0].name.rsplit(".", 2)[0].lower(), (DRAFT_TOKENS, 0.0))
             args += ["--spec-type", self.draft[1], "-md", str(self.draft[0]), "-ngld", "999",
                      "--spec-draft-n-max", str(tokens), "--spec-draft-p-min", str(confidence)]
-        if self.arch in CONTEXT_CAP:
+        if self.arch in CONTEXT_CAP and not placed:
             args += ["-c", str(CONTEXT_CAP[self.arch])]
-        env = dict(os.environ)
-        env["ZES_ENABLE_SYSMAN"] = "1"          # lets it read free GPU memory
-        env["ONEAPI_DEVICE_SELECTOR"] = "level_zero:gpu"
         # Multiplies all experts of a pass in one launch on the matrix units, in bf16.
         # llama.cpp's default here (F32) runs them one at a time.
         env.setdefault("GGML_SYCL_DYNAMIC_PRECISION", "BF16")

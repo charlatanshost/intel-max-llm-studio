@@ -304,6 +304,34 @@ short, so there is no figure to compare it with. Qwen3-8B and Ouro gave identica
 way, so it does not remove the 8-bit rounding described above. F16 was not tried: the llama.cpp documentation warns that
 large activations can overflow.
 
+### Using system memory for what does not fit
+
+Studio can put part of a model in system memory. On the Models page, set how many GB models may use (0, the default, is off) and pick a
+context per model. "Automatic" shortens the context until everything fits on the card. With a longer one, the part that does not fit goes
+to system memory and the CPU works on it. `server/memory_plan.py` asks llama.cpp's `llama-fit-params` for the split before anything
+loads. It keeps 4 GB of the card and 8 GB of system memory free, and refuses a plan over the limit.
+
+| Model | Context | In system memory | Replies | Long prompts |
+|---|---|---|---|---|
+| Qwen4-35B-A3B Q4_K_M | 262,144 | none extra | 53 tok/s | 858 tok/s |
+| Qwen4-35B-A3B Q4_K_M | 1,000,192 | 3.1 GB | 49 tok/s | 691 tok/s |
+| Qwen3-8B Q8_0, with its draft model | 40,960 | none | 76 tok/s | 3,217 tok/s |
+| Qwen3-8B Q8_0, forced to overflow | 40,960 | 4.9 GB | 16 tok/s | 701 tok/s |
+
+Single runs, with short chats in a large context. A chat that fills a million tokens and a model larger than the card are not tested yet.
+
+- Mixture-of-experts models suit this best. Only expert weights move, and few of them are used per token.
+- An ordinary model loses whole layers to the CPU. The draft model is also turned off when a model overflows.
+- Ouro is refused. Its loops share weights, and llama.cpp takes them off the card as soon as one loop does not fit.
+- Qwen4 always keeps about 11 GB in system memory, even when the rest fits on the card. That does not count towards the limit.
+- It stays off while MGLRU is on (see the kernel crash described in this guide).
+
+### Threads per row in 8-bit multiplies
+
+Q8_0 rows of 4,096 values or more now use 16 threads instead of 8. In a separate test a 4,096 x 2,048 multiply took 19 us instead of 32,
+but Qwen4, which has that size, was no faster (16.5 ms per token both ways). Qwen3-8B Q8_0 gained about 2% per token without its draft
+model, and Ouro nothing. The largest multiplies already read 640-740 GB/s, close to the limit measured below for plain reads.
+
 ### 64-bit division is very slow
 
 The Max has no hardware for 64-bit integer division, so it is emulated. In a SYCL kernel it is easy to write by accident, because

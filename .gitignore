@@ -16,4 +16,5 @@ __pycache__/
 /server/listen-address
 # Written while the app runs.
 /server/speed-checks.json
+/server/memory-settings.json
 /server/llama-server.control*
