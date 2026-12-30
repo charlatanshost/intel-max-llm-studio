@@ -173,7 +173,10 @@ class SameSiteOnly:
 
 
 class PasswordGate:
-    """With a password set, everything but the login needs it, except on this computer itself."""
+    """While the password is on, everything but the login needs it. This computer itself only if the owner chose that."""
+
+    # What the desktop icon and the card logger on this computer read. Neither says what is in a chat.
+    HARMLESS = {"/health", "/admin/events"}
 
     def __init__(self, app):
         self.app = app
@@ -190,7 +193,8 @@ class PasswordGate:
         except CookieError:
             token = None
         scope["login"] = token.value if token else ""
-        if not scope["at_computer"] and scope["path"] != "/login" and access.needed():
+        here = scope["at_computer"]
+        if access.needed(here) and scope["path"] != "/login" and not (here and scope["method"] == "GET" and scope["path"] in self.HARMLESS):
             problem, status = "Log in first, or send the password as API key", 401
             ok = access.logged_in(scope["login"])
             kind, _, key = headers.get("authorization", "").partition(" ")
@@ -611,7 +615,7 @@ async def login(request: Request):
     client = access.sender(request.client.host if request.client else "")
     try:
         password = json.loads(await _body(request, 4096))["password"]
-        ok = access.needed() and isinstance(password, str) and await run_in_threadpool(access.right, password, client)
+        ok = access.exists() and isinstance(password, str) and await run_in_threadpool(access.right, password, client)
     except (ValueError, KeyError, TypeError):
         ok = False
     except access.Refused as exc:
@@ -619,11 +623,14 @@ async def login(request: Request):
     if not ok:
         log("access", f"wrong password from {client}")
         return JSONResponse({"ok": False, "error": "That password is not right"}, 401)
-    answer = JSONResponse({"ok": True})
-    https = "https" in (request.url.scheme, request.headers.get("x-forwarded-proto"))
-    answer.set_cookie(access.COOKIE, await run_in_threadpool(access.new_login), max_age=access.DAYS * 86400,
-                      httponly=True, samesite="strict", secure=https)
     log("access", f"login from {client}")
+    return await run_in_threadpool(_with_login, {"ok": True}, request)
+
+
+def _with_login(data: dict, request: Request) -> JSONResponse:
+    answer = JSONResponse(data)
+    https = "https" in (request.url.scheme, request.headers.get("x-forwarded-proto"))
+    answer.set_cookie(access.COOKIE, access.new_login(), max_age=access.DAYS * 86400, httponly=True, samesite="strict", secure=https)
     return answer
 
 
@@ -644,7 +651,8 @@ def _saved_address() -> str:
 
 @app.get("/access")
 def access_state(request: Request):
-    return {"ok": True, "password": access.needed(), "open": HOST not in LOCAL_NAMES,
+    return {"ok": True, "password": access.exists(), "on": access.needed(), "here": access.here(),
+            "logged_in": access.logged_in(request.scope.get("login", "")), "open": HOST not in LOCAL_NAMES,
             "open_next": (os.environ.get("HOST") or _saved_address()) not in LOCAL_NAMES,
             "at_computer": request.scope["at_computer"], "port": request.scope["server"][1],
             "addresses": [f"http://{a}:{request.scope['server'][1]}" for a in _addresses()]}
@@ -661,32 +669,41 @@ def _addresses() -> list[str]:
 
 class Access(BaseModel):
     password: str | None = None
-    remove: StrictBool = False
+    reset: StrictBool = False
+    on: StrictBool | None = None
+    here: StrictBool | None = None      # ask on this computer too
     open: StrictBool | None = None
 
 
 @app.post("/access")
 def change_access(change: Access, request: Request):
-    """Set or remove the password, or choose whether other devices can connect after the next restart."""
+    """Set the password, turn it on or off, reset it (there is none then), choose whether this computer is
+    asked too, or whether other devices can connect after the next restart."""
     if not request.scope["at_computer"]:
         raise HTTPException(status_code=403, detail="This can only be changed on the computer itself")
     try:
         if change.password is not None:
-            access.set_password(change.password)
+            access.set_password(change.password, change.here)
             log("access", "a new password was set")
-        elif change.remove:
+        elif change.reset or change.on is False:
             if HOST not in LOCAL_NAMES or _saved_address() not in LOCAL_NAMES:
-                raise access.Refused("Close Studio to other devices and restart it first")
-            access.remove()
-            log("access", "the password was removed")
+                raise access.Refused("Other devices can connect, so the password stays on. Close Studio to them and restart it first")
+            access.remove() if change.reset else access.choose(on=False)
+            log("access", "the password was reset" if change.reset else "the password was turned off")
+        elif change.on or change.here is not None:
+            access.choose(change.on, change.here)
+            log("access", "the password was turned on" if change.on else f"this computer is {'also' if change.here else 'not'} asked for the password")
         elif change.open is not None:
             if change.open and not access.needed():
-                raise access.Refused("Set a password first")
+                raise access.Refused("Set a password and turn it on first")
             (Path(__file__).parent / "listen-address").write_text("0.0.0.0\n" if change.open else "127.0.0.1\n")
             log("access", f"after a restart, other devices {'can' if change.open else 'cannot'} connect")
     except access.Refused as exc:
         return {"ok": False, "error": str(exc)}
-    return access_state(request)
+    state = access_state(request)
+    if access.needed(True) and not state["logged_in"]:      # whoever just chose this is not locked out by it
+        return _with_login({**state, "logged_in": True}, request)
+    return state
 
 
 # ---------- saved chats and attached files ----------

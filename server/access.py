@@ -1,12 +1,14 @@
 """
-An optional password for everyone who does not sit at this computer.
+An optional password. It can be turned off and on again without losing it.
 
-Without a password nothing changes. With one, each request needs a login (a cookie) or the password
-as API key, except from this computer itself. The password is stored as a scrypt hash, and logins as
+While it is on, each request needs a login (a cookie) or the password as API key. This computer
+itself is only asked if the owner chose that too ("here"), for example because several people have
+an account on it. The password is stored as a scrypt hash, and logins as
 hashes too, in the chats folder that only the server's account can read.
 
 This does not encrypt the connection. For the internet, put it behind a VPN or an HTTPS proxy.
-Set or remove it by hand: python server/access.py [remove]
+If it is forgotten, the server's account can set a new one: python server/access.py, or remove it
+with python server/access.py remove
 """
 
 import hashlib
@@ -57,6 +59,13 @@ def _read() -> dict:
     return _state[1]
 
 
+def _read_or_nothing() -> dict:
+    try:
+        return _read()
+    except ValueError:              # damaged: a new password repairs it
+        return {}
+
+
 def _write(d: dict) -> None:
     global _state
     chats._write(_path(), json.dumps(d))
@@ -67,17 +76,35 @@ def _hash(password: str, salt: str) -> str:
     return hashlib.scrypt(password.encode(), salt=bytes.fromhex(salt), n=2 ** 15, r=8, p=1, maxmem=2 ** 26).hex()
 
 
-def needed() -> bool:
+def exists() -> bool:
     return bool(_read().get("hash"))
 
 
-def set_password(password: str) -> None:
-    """Ends every login."""
+def needed(at_computer: bool = False) -> bool:
+    d = _read()
+    return bool(d.get("hash")) and d.get("on", True) and (not at_computer or d.get("here", False))
+
+
+def here() -> bool:
+    return bool(_read().get("here"))
+
+
+def choose(on: bool | None = None, here: bool | None = None) -> None:
+    with _lock:
+        d = _read()
+        if not d.get("hash"):
+            raise Refused("Set a password first")
+        _write({**d, **({} if on is None else {"on": on}), **({} if here is None else {"here": here})})
+
+
+def set_password(password: str, here: bool | None = None) -> None:
+    """Turns it on, and ends every login."""
     if not SHORTEST <= len(password) <= LONGEST:
         raise Refused(f"Use {SHORTEST} to {LONGEST} characters")
     salt = secrets.token_hex(16)
     with _lock:
-        _write({"salt": salt, "hash": _hash(password, salt), "logins": {}})
+        _write({"salt": salt, "hash": _hash(password, salt), "logins": {}, "on": True,
+                "here": bool(_read_or_nothing().get("here")) if here is None else here})
         _good.clear()
 
 
@@ -156,7 +183,7 @@ form { width: min(320px, 88vw); display: grid; gap: 12px; } h1 { font-size: 20px
 input, button { font: inherit; padding: 10px 12px; border-radius: 8px; border: 1px solid #8888; width: 100%; box-sizing: border-box; }
 button { background: #5b4bd6; color: #fff; border: 0; cursor: pointer; }</style>
 <form><h1>Local LLM Studio</h1><label for="p">Password</label><input id="p" type="password" autocomplete="current-password" autofocus required>
-<button>Log in</button><p role="alert"></p></form><script>
+<button>Log in</button><p role="alert"></p><details><summary>Forgot it?</summary><p>On the computer, open a terminal in Studio's folder and run<br><code>xpu-env/bin/python server/access.py</code></p></details></form><script>
 document.forms[0].onsubmit = async e => { e.preventDefault(); const say = document.querySelector('[role=alert]'); say.textContent = '';
   try { const r = await fetch('/login', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({password: p.value})});
     const d = await r.json(); if (d.ok) location.reload(); else { say.textContent = d.error; p.select(); } } catch { say.textContent = 'The server did not answer.'; } };

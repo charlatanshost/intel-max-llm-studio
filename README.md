@@ -105,14 +105,15 @@ Put single-file `.gguf` models in `gguf/` and Hugging Face model folders in `mod
 To do the steps by hand, see the [guide](docs/intel-max-1100-llm-guide.md#building-the-patched-llamacpp) and the
 [service notes](deploy/README.md).
 
-**Security:** by default only the computer it runs on can use Studio. To use it from a phone or another computer, set a password on the
-Developer page, choose "Let other devices connect" there, and restart the server. Without a password (`0.0.0.0` in
-`server/listen-address`), anyone on the network can chat, and download, run or delete models. Programs on other devices send the
-password as their API key. This computer itself needs no password. It does not encrypt the connection: use it at home or through a VPN,
+**Security:** by default only the computer it runs on can use Studio. Under Settings you can set a password,
+turn it on and off, and reset it. It can also ask on this computer, for every account on it. To use Studio from a phone or another
+computer, set a password, tick "Let other devices on the network connect" there, and restart the server. Without a password (`0.0.0.0` in
+`server/listen-address`), anyone on the network can chat, and download, run or delete models. Programs send the
+password as their API key. It does not encrypt the connection: use it at home or through a VPN,
 and do not open the port to the internet. If you forget the password, run `xpu-env/bin/python server/access.py` to set a new one. If you added the sealed container, they can also run programs in it. Some models include their own Python code, which runs when you load them. Studio marks those.
 
 **Your chats** and swarm runs are plain files in `chats/`, readable by the account that runs the server. The computer itself opens them without asking.
-With a password set, logging in is enough on other devices. Without one, another device needs the code shown under Developer, and until it has it, that browser keeps its own chats. The code does
+With a password set, logging in is enough on other devices. Without one, another device needs the code shown under Settings, and until it has it, that browser keeps its own chats. The code does
 not encrypt anything: chats still cross your network as plain text. To change the code, delete `chats/code`.
 
 ## License

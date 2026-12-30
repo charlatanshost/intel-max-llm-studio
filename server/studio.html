@@ -156,6 +156,7 @@
   .part { display: grid; gap: 6px; margin-bottom: 12px; } .part > div { display: flex; gap: 8px; } .part textarea { resize: vertical; }
   .ctxpick { font-size: 12.5px; color: var(--muted); display: flex; align-items: center; gap: 8px; margin-top: 6px; } .ctxpick select { width: auto; }
   details.speed { font-size: 12.5px; color: var(--muted); margin-top: 4px; } details.speed summary { cursor: pointer; } details.speed p { margin: 8px 0; } details.speed table { font-variant-numeric: tabular-nums; }
+  .choice { display: flex; gap: 10px; align-items: baseline; margin: 10px 0; cursor: pointer; } .choice .muted { display: block; font-size: 12.5px; }
   #toast { position: fixed; bottom: 42px; left: 50%; transform: translateX(-50%); background: var(--fg); color: var(--bg); padding: 8px 16px; border-radius: 8px; max-width: 80vw; z-index: 9; }
   @media (max-width: 900px) {
     #chat, #chat.nochats, #chat.noparams, #chat.nochats.noparams { grid-template-columns: minmax(0,1fr); position: relative; }
@@ -183,6 +184,7 @@
   <button data-tab="models"><svg viewBox="0 0 24 24"><path d="M3 6h7l2 2h9v11H3z"/></svg>Models</button>
   <button data-tab="card"><svg viewBox="0 0 24 24"><path d="M3 4v16M3 7h18v9H3M7 16v3h7v-3"/><circle cx="14.5" cy="11.5" r="2.3"/></svg>Card</button>
   <button data-tab="discover"><svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="6"/><path d="M16 16l5 5"/></svg>Discover</button>
+  <button data-tab="settings"><svg viewBox="0 0 24 24"><path d="M4 7h9M19 7h1M4 17h1M11 17h9"/><circle cx="16" cy="7" r="2.6"/><circle cx="8" cy="17" r="2.6"/></svg>Settings</button>
 </nav>
 <header>
   <button id="picker" title="Choose a model (Ctrl+L)"><b class="dot" id="pdot"></b><span id="pname">Connecting…</span><i id="pbar" style="width:0"></i></button>
@@ -193,7 +195,7 @@
   <section id="chat">
     <aside id="chats"><button id="new" style="width:100%">New chat</button><input type="search" id="chatfind" placeholder="Search chats" aria-label="Search chats" autocomplete="off" maxlength="500" style="width:100%;margin-top:8px"><div id="findnote" class="muted" role="status"></div><div id="chatlist" style="margin-top:8px"></div><div id="where" hidden></div><button class="bare" id="chatopen" style="margin-top:10px" title="A chat saved with Save as file, Everything (JSON)">Open a saved file</button><input type="file" id="chatfile" accept=".json,application/json" multiple hidden></aside>
     <div id="convo">
-      <div id="tools"><button class="bare" id="tchats">Chats</button><span style="flex:1"></span><select id="exportas" aria-label="Save this chat as a file"><option value="">Save as file…</option><option value="md">To read (Markdown)</option><option value="json">Everything (JSON)</option></select><button class="bare" id="tparams">Settings</button></div>
+      <div id="tools"><button class="bare" id="tchats">Chats</button><span style="flex:1"></span><select id="exportas" aria-label="Save this chat as a file"><option value="">Save as file…</option><option value="md">To read (Markdown)</option><option value="json">Everything (JSON)</option></select><button class="bare" id="tparams">Chat settings</button></div>
       <div id="log"><div class="col" id="msgs"></div></div>
       <div id="compose"><div class="col" id="box">
         <div id="files" aria-live="polite"></div>
@@ -242,13 +244,9 @@
   </div></section>
   <section id="dev" class="page" hidden><div>
     <h1>Developer</h1>
-    <p class="muted">OpenAI-compatible server. Point any OpenAI client at the base URL with any API key. On another device, the key is the password if you set one.</p>
+    <p class="muted">OpenAI-compatible server. Point any OpenAI client at the base URL with any API key. If you turned on a password under Settings, that is the key.</p>
     <h2>Base URL</h2>
     <div class="inline"><code class="mono" id="base"></code><button id="copybase">Copy</button></div>
-    <h2>Other devices</h2><div id="accessbox"></div>
-    <div id="codebox" hidden><h2>Your chats on other devices</h2>
-      <p class="muted">Chats are saved on this computer. Another device on your network needs this code to open them.</p>
-      <div class="inline"><code class="mono" id="chatcode"></code><button id="copycode">Copy</button></div></div>
     <h2>Example request</h2>
     <pre class="block" id="curl"></pre>
     <p class="muted">GGUF models also take <code class="mono">tools</code> and <code class="mono">response_format</code>. The models marked Tools can call tools. Studio passes the calls to your program, which runs them.</p>
@@ -263,6 +261,15 @@
     </div>
     <p class="muted">These go back to the built-in values when the server restarts.</p>
     <h2>Runtime</h2><div id="runtime" class="mono muted"></div>
+  </div></section>
+
+  <section id="settings" class="page" hidden><div>
+    <h1>Settings</h1>
+    <h2>Password</h2><div id="passbox"></div>
+    <h2>Other devices</h2><div id="netbox"></div>
+    <div id="codebox" hidden><h2>Your chats on other devices</h2>
+      <p class="muted">Chats are saved on this computer. Another device on your network needs this code to open them.</p>
+      <div class="inline"><code class="mono" id="chatcode"></code><button id="copycode">Copy</button></div></div>
   </div></section>
 
   <section id="models" class="page" hidden><div>
@@ -442,7 +449,7 @@ async function connect() {
 }
 async function enterCode() {
   if (busy()) return;
-  const t = prompt('Enter the chat code. The computer shows it in Studio, under Developer.');
+  const t = prompt('Enter the chat code. The computer shows it in Studio, under Settings.');
   if (!t) return;
   store('studio.code', t.trim());
   const e = await connect();
@@ -474,12 +481,13 @@ const model = () => stats && stats.models.find(m => m.name === picked);
 
 /* ---------- navigation ---------- */
 function show(t) {
-  if (!['chat', 'swarm', 'dev', 'models', 'card', 'discover'].includes(t)) t = 'chat';
+  if (!['chat', 'swarm', 'dev', 'models', 'card', 'discover', 'settings'].includes(t)) t = 'chat';
   tab = t; location.hash = t;
   for (const s of document.querySelectorAll('main > section')) s.hidden = s.id !== t;
   for (const b of document.querySelectorAll('nav button')) b.dataset.tab === t ? b.setAttribute('aria-current', 'page') : b.removeAttribute('aria-current');
   if (t === 'swarm') { renderSwarm(); getTeams(); getFolders(); }
-  if (t === 'dev') { refreshDev(); refreshHw(); renderAccess(); }
+  if (t === 'dev') { refreshDev(); refreshHw(); }
+  if (t === 'settings') renderAccess();
   if (t === 'card') refreshCard();
   if (t === 'discover' && !$('results').children.length) suggested();
   if (t === 'models') renderModels();
@@ -1178,23 +1186,40 @@ const base = location.origin + '/v1';
 $('base').textContent = base; $('copybase').onclick = () => copy(base); $('copycode').onclick = () => copy($('chatcode').textContent);
 async function renderAccess(a) {
   try { a ||= await get('/access'); } catch { return; }
-  if (!a.ok) return;
-  if ($('accessbox').contains(document.activeElement) && document.activeElement.value) return;
-  const change = async b => { const r = await plainFetch('/access', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(b)}), d = await r.json(); if (!d.ok) return toast(d.error || d.detail), false; document.activeElement?.blur(); renderAccess(d); return true; };
-  const line = t => h('p', {className: 'muted', textContent: t}), out = [];
-  if (a.open && !a.password) out.push(h('p', {className: 'note bad', textContent: 'Every device on your network can use Studio now: chat, and download, run or delete models. Set a password below.'}));
-  else out.push(line(a.open ? 'Other devices can use Studio with the password. Programs send it as their API key.' : 'Only this computer can use Studio.'));
-  if (a.open && a.addresses.length) out.push(line('Open this on the other device: ' + a.addresses.join(' or ')));
-  if (a.open !== a.open_next) out.push(h('p', {className: 'note', textContent: `After Studio restarts, other devices ${a.open_next ? 'can' : 'cannot'} connect. To restart it: sudo systemctl restart local-llm-xpu`}));
-  if (a.at_computer) {
-    const p1 = h('input', {type: 'password', autocomplete: 'new-password', ariaLabel: 'New password', placeholder: 'At least 10 characters'}), p2 = h('input', {type: 'password', autocomplete: 'new-password', ariaLabel: 'The same password again', placeholder: 'Again'});
-    out.push(h('form', {className: 'inline', onsubmit: async e => { e.preventDefault(); if (p1.value !== p2.value) return toast('The two passwords are not the same.'); if (await change({password: p1.value})) toast('The password is set.'); }}, p1, p2, h('button', {textContent: a.password ? 'Change password' : 'Set password'}),
-      a.password && !a.open && !a.open_next && h('button', {type: 'button', textContent: 'Remove password', onclick: () => change({remove: true})})));
-    if (a.password) out.push(line('Changing it logs out every device.'));
-    if (a.password || a.open_next) out.push(h('button', {textContent: a.open_next ? 'Close Studio to other devices' : 'Let other devices connect', onclick: () => change({open: !a.open_next})}));
-    out.push(line('The password does not encrypt the connection. Use it at home or through a VPN, and do not open this port to the internet.'));
-  } else if (a.password) out.push(h('button', {textContent: 'Log out', onclick: async () => { await plainFetch('/logout', {method: 'POST'}); location.reload(); }}));
-  $('accessbox').replaceChildren(...out);
+  if (!a.ok) return $('passbox').replaceChildren(h('p', {className: 'muted', textContent: 'Restart Studio to use these settings.'}));
+  if ([...$('settings').querySelectorAll('input[type=password]')].some(x => x.value)) return;      // someone is typing one
+  const line = t => h('p', {className: 'muted', textContent: t}), pass = [], net = [];
+  const change = async (b, said) => {
+    const r = await plainFetch('/access', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(b)}), d = await r.json();
+    if (r.status === 401) return location.reload();
+    if (d.ok) { $('passbox').replaceChildren(); toast(said); } else toast(d.error || d.detail);
+    renderAccess(d.ok ? d : undefined);
+  };
+  const tick_ = (label, on, f, tip) => h('label', {className: 'choice'}, h('input', {type: 'checkbox', checked: on, disabled: !a.at_computer, onchange: e => f(e.target.checked)}), h('span', {}, label, tip && h('span', {className: 'muted', textContent: tip})));
+  const form = (label, extra) => {
+    const one = (name, hint) => h('input', {type: 'password', autocomplete: 'new-password', ariaLabel: name, placeholder: hint}), p1 = one('New password', 'At least 10 characters'), p2 = one('The same password again', 'Again');
+    return h('form', {className: 'inline', onsubmit: e => { e.preventDefault(); if (p1.value !== p2.value) return toast('The two passwords are not the same.'); change({password: p1.value, ...extra}, 'The password is set and on.'); }}, p1, p2, h('button', {className: 'pri', textContent: label}));
+  };
+  if (!a.password) {
+    pass.push(line('No password is set. Everyone who can open Studio can use it' + (a.open ? ', and that is every device on your network.' : ', and that is every account on this computer.')));
+    // While only this computer can connect, a password that skips this computer would do nothing.
+    if (a.at_computer) pass.push(form('Set password', {here: !a.open}));
+  } else {
+    pass.push(tick_('Ask for the password', a.on, on => change({on}, on ? 'The password is on.' : 'The password is off.'), 'Turning it off keeps the password for later.'));
+    if (a.on) pass.push(tick_('Ask on this computer too', a.here, here => change({here}, here ? 'This computer is asked too.' : 'This computer is not asked.'), 'For every account on it. Programs on this computer then need the password as their API key.'));
+    if (a.on && !a.here && !a.open) pass.push(h('p', {className: 'note', textContent: 'Nobody is asked now: only this computer can open Studio, and it is not asked.'}));
+    if (a.at_computer) pass.push(h('details', {}, h('summary', {textContent: 'Change or reset the password'}), line('A new password logs out every device and account.'), form('Change password', {here: a.here}),
+      h('button', {textContent: 'Reset password', style: 'margin-top:10px', onclick: () => { if (confirm('Reset the password? Studio then asks for none until you set a new one.')) change({reset: true}, 'The password was reset. None is set now.'); }})));
+    if (a.on && a.logged_in) pass.push(h('button', {textContent: 'Log out', style: 'margin-top:12px', onclick: async () => { await plainFetch('/logout', {method: 'POST'}); location.reload(); }}));
+    pass.push(line('A login lasts 30 days. Programs send the password as their API key.'));
+  }
+  if (!a.at_computer) pass.push(line('These settings can only be changed on the computer itself.'));
+  if (a.open && !(a.password && a.on)) net.push(h('p', {className: 'note bad', textContent: 'Every device on your network can use Studio without a password: chat, and download, run or delete models.'}));
+  net.push(tick_('Let other devices on the network connect', a.open_next, open_ => change({open: open_}, 'Saved. It takes effect after a restart.'), 'Such as a phone. Needs the password to be on.'));
+  if (a.open !== a.open_next) net.push(h('p', {className: 'note', textContent: `Restart Studio to ${a.open_next ? 'let them in' : 'keep them out'}: sudo systemctl restart local-llm-xpu`}));
+  if (a.open && a.addresses.length) net.push(line('On the other device, open ' + a.addresses.join(' or ')));
+  net.push(line('The password does not encrypt the connection. Use this at home or through a VPN, and do not open the port to the internet.'));
+  $('passbox').replaceChildren(...pass); $('netbox').replaceChildren(...net);
 }
 async function refreshDev() {
   $('curl').textContent = `curl ${base}/chat/completions \\\n  -H "Content-Type: application/json" \\\n  -d '{"model": "${picked || 'MODEL_NAME'}", "messages": [{"role": "user", "content": "Hello"}]}'`;

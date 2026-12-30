@@ -34,6 +34,12 @@ d = json.loads(f.read_text()); d["logins"][a._digest(u)] = 1; a._write(d); asser
 u = a.new_login(); [a.new_login() for _ in range(a.MOST_LOGINS)]; assert len(json.loads(f.read_text())["logins"]) == a.MOST_LOGINS and not a.logged_in(u)
 u = a.new_login(); a.set_password("another password"); assert not a.logged_in(u) and not a.right(GOOD, "x") and a.right("another password", "x")
 many = [a.new_login() for _ in range(30)]; assert all(a.logged_in(x) for x in many), "none is lost when they come quickly"
+# Off and on again keeps the password and the logins. This computer is only asked if that was chosen.
+u = a.new_login(); assert a.needed() and not a.needed(True) and not a.here()
+a.choose(on=False); assert a.exists() and not a.needed() and not a.needed(True) and a.right("another password", "x")
+a.choose(on=True); assert a.needed() and a.logged_in(u); a.choose(here=True); assert a.needed(True) and a.here(); a.choose(on=False); assert not a.needed(True) and a.here()
+a.set_password(GOOD); assert a.needed(True) and a.here(), "a new password turns it on and keeps the choice"
+a.set_password(GOOD, False); assert not a.needed(True)
 # Only a direct connection under a local name is this computer.
 L = lambda c, **h: a.local(c, {k.replace("_", "-"): v for k, v in h.items()})
 assert L("127.0.0.1", host="localhost:8001") and L("::1", host="[::1]:8001")
@@ -43,5 +49,6 @@ assert not any(L("127.0.0.1", host="localhost", **{h.replace("-", "_"): "1.2.3.4
 f.write_text("{"); os.utime(f, (1, 1))
 try: a.needed(); raise SystemExit("open door")
 except ValueError: pass
-a.remove(); assert not a.needed()
+a.set_password(GOOD); assert a.right(GOOD, "x"), "a new password repairs it"
+a.remove(); assert not a.needed() and not a.exists() and "first" in refused(a.choose, True)
 print("all passed")

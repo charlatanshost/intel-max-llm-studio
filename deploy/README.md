@@ -10,8 +10,8 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now local-llm-xpu
 ```
 
-The server only accepts connections from the same computer. To open it to other devices, set a password on the
-Developer page and choose "Let other devices connect" there, then restart it.
+The server only accepts connections from the same computer. To open it to other devices, set a password
+under Settings and tick "Let other devices on the network connect" there, then restart it.
 
 ## Card temperatures (optional)
 
