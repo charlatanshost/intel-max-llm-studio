@@ -1,0 +1,48 @@
+# Roadmap
+
+What we plan to do with Local LLM Studio for Intel Max, roughly in order. There are no dates, and the order can change. What already
+works is in the [README](README.md). Ideas and test results are welcome as GitHub issues, above all from other Max cards.
+
+The aim stays the same: run models as their authors designed them, as fast as a Max card allows, and make that as easy as it is with CUDA.
+
+## Next: the swarm
+
+- [x] Roles, and a model for each role
+- [x] A review for mistakes before the final answer
+- [x] Workers can use the files in one folder, with your approval for each change
+- [x] Workers can build on each other: each one sees the results before its own. Tried with a small model on the processor, not yet
+      on a Max card
+- [ ] Saved runs: keep each run on the computer, to open it again and compare it with others
+- [ ] Running programs: let workers test the code they write, in a sealed container without internet access
+- [ ] A calculator for the reviewer. Only workers with a folder have one now
+
+## Studio
+
+- [ ] Pause, cancel and continue downloads
+- [ ] Search in chats, and export them
+- [ ] Pictures as input, for models that can see
+- [ ] An optional password, for use on a network
+- [ ] Questions about a whole folder of documents
+- [ ] Using several Max cards together. Now models run on the first one
+
+## Speed
+
+- [ ] Read prompts faster when several chats run at once
+- [ ] Try larger reading steps for long prompts on Qwen3 and Qwen4. Too large a step has hung the driver, so this needs care
+- [ ] Port more of the [CUDA shortcuts missing on Intel](docs/cuda-shortcuts-missing-on-intel.md), and measure the finished ones on
+      more models
+
+## Testing
+
+- [ ] Other Max cards, such as the Max 1550, and machines with several cards. We only have one Max 1100
+- [ ] The kernel driver step on a new machine
+- [ ] A model larger than the card, partly in system memory
+- [ ] A chat that fills Qwen4's whole context, about a million tokens. We have tested up to 553,000
+- [ ] Draft models in longer chats and at higher temperatures
+
+## Known problems
+
+- **Freezes.** Our test machine has frozen or restarted a few times during this work, twice with a fatal PCIe error recorded for the
+  card. We have not found the cause. A [small logger](server/tests/card-log.py) now records the card's state, to help find it.
+- **Intel's software for these cards.** We do not count on new fixes from Intel for Max cards. That is why setup installs fixed
+  versions that we have tested, and why we fix what we can here.

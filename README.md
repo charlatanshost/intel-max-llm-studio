@@ -25,10 +25,10 @@ driver step has not been done on a new machine.
   Qwen4 and Inkling 2 Mini. The OpenCode coding assistant works with Qwen4. Ouro has no tool support, but does structured answers. Studio passes tool calls to your program and never
   runs them itself. Coding assistants need long contexts, which you can set for each model under Models
 - Up to 8 chats or programs answered at once by a compressed model
-- A Swarm page: a planner splits a job, up to 8 workers do the parts side by side or one at a time, and a checker writes the final
-  answer. You can build teams with your own roles. Each role can use its own model if they fit on the card together, tested
+- A Swarm page: a planner splits a job, up to 8 workers do the parts, and a checker writes the final answer. The workers go side by side,
+  one at a time, or building on each other's results. You can build teams with your own roles. Each role can use its own model if they fit on the card together, tested
   on the Max with Qwen4 and Qwen3-8B. The workers can read the files in one folder that you choose, and create or change text files there
-  after you approve each change. They cannot run anything A reviewer can look for wrong sums and contradictions first. You can change the plan before the workers start. Tested with Qwen3-8B
+  after you approve each change. They cannot run anything. A reviewer can look for wrong sums and contradictions first. You can change the plan before the workers start. Tested with Qwen3-8B
 - Optional use of system memory, up to a limit you set, for longer contexts and models that do not fit on the card (slower)
 
 | Model | Format | Reply speed on a Max 1100 | Reading a long prompt |
@@ -40,6 +40,7 @@ driver step has not been done on a new machine.
 
 ## Documentation
 
+- [Roadmap](ROADMAP.md): what comes next
 - [Running LLMs fast on the Max 1100](docs/intel-max-1100-llm-guide.md): results, fixes, testing and known problems
 - [CUDA shortcuts missing on Intel](docs/cuda-shortcuts-missing-on-intel.md): what to port next
 - [Running it as a service](deploy/README.md)

@@ -197,7 +197,7 @@
     <div id="s_opts">
       <label>Team <select id="s_team"></select></label> <button id="s_edit">Edit roles</button>
       <label>Up to <select id="s_n"></select> workers</label>
-      <label>working <select id="s_turn"><option value="">side by side</option><option value="1">one at a time</option></select></label>
+      <label>working <select id="s_turn"><option value="">side by side</option><option value="1">one at a time</option><option value="build">building on each other</option></select></label>
       <label>Files <select id="s_folder"></select></label>
       <label><input type="checkbox" id="s_check"> Show me the plan first</label>
       <label><input type="checkbox" id="s_review"> Look for mistakes first (slower)</label>
@@ -1047,6 +1047,7 @@ $('s_n').append(...[2, 3, 4, 6, 8].map(n => h('option', {value: n, textContent: 
 $('s_n').value = opts.n || 4; $('s_check').checked = !!opts.check; $('s_review').checked = opts.review !== false; $('s_think').checked = !!opts.think; $('s_job').value = sw.job; $('s_turn').value = opts.turn || '';
 const keep = () => { store('studio.swarmopts', {n: +$('s_n').value, check: $('s_check').checked, review: $('s_review').checked, think: $('s_think').checked, turn: $('s_turn').value, team: opts.team || '', folder: opts.folder || ''}); swarmHint(); };
 for (const k of ['s_n', 's_check', 's_review', 's_think', 's_turn']) $(k).onchange = keep;
+$('s_turn').addEventListener('change', () => { if (sw.asking) renderSwarm(); });
 
 /* The workers may read and, with approval, change the files of one folder on the computer. */
 let folders = null;
@@ -1196,9 +1197,9 @@ function roleOf(t) {
 function planEditor() {
   const list = h('div', {}), row = t => h('div', {className: 'part'},
     h('div', {}, h('input', {value: t.title, ariaLabel: 'Title', oninput: e => t.title = e.target.value}), h('button', {textContent: 'Remove', onclick: () => { sw.tasks.splice(sw.tasks.indexOf(t), 1); renderSwarm(); }})),
-    sw.team?.roles.length && roleOf(t), h('textarea', {value: t.task, rows: 3, ariaLabel: 'Instructions', oninput: e => t.task = e.target.value}));
+    sw.team?.roles.length ? roleOf(t) : '', h('textarea', {value: t.task, rows: 3, ariaLabel: 'Instructions', oninput: e => t.task = e.target.value}));
   list.append(...sw.tasks.map(row));
-  return h('div', {}, h('h2', {textContent: 'The plan'}), h('p', {className: 'muted', textContent: 'Change anything you like, then start the workers. They cannot see each other\'s work.'}), list,
+  return h('div', {}, h('h2', {textContent: 'The plan'}), h('p', {className: 'muted', textContent: 'Change anything you like, then start the workers. ' + ($('s_turn').value === 'build' ? 'They go from top to bottom, and each one sees the results above its own.' : 'They cannot see each other\'s work.')}), list,
     h('button', {textContent: 'Add a part', disabled: sw.tasks.length >= 8, onclick: () => { sw.tasks.push({title: '', task: ''}); renderSwarm(); }}), ' ',
     h('button', {className: 'pri', textContent: 'Start the workers', disabled: !sw.tasks.length, onclick: () => runSwarm(sw.tasks)}));
 }
@@ -1275,7 +1276,7 @@ async function runSwarm(tasks = null) {
   let last = '';
   try {
     const r = await fetch('/swarm', {method: 'POST', signal: ctl.signal, headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({model: picked || names[0], team, folder: opts.folder || '', in_turn: !!$('s_turn').value, job, workers: tasks ? 8 : +$('s_n').value, tasks, plan_only: only, thinking: $('s_think').checked, review: $('s_review').checked})});
+      body: JSON.stringify({model: picked || names[0], team, folder: opts.folder || '', in_turn: !!$('s_turn').value, build: $('s_turn').value === 'build', job, workers: tasks ? 8 : +$('s_n').value, tasks, plan_only: only, thinking: $('s_think').checked, review: $('s_review').checked})});
     if (!r.ok) throw new Error((await r.json().catch(() => ({}))).detail || r.statusText);
     const rd = r.body.getReader(), dec = new TextDecoder(); let buf = '';
     for (;;) {

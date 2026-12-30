@@ -91,4 +91,14 @@ for context in (4096, 8192, 32768):                               # reading for 
     assert ev[-1]["type"] == "end" and "Forced answer" in s["final"][-1]["content"], (context, ev[-1])
 ev, s = go([[("list_files", {})]], context=262144); assert s["rounds"] == swarm.ROUNDS + 1 and ev[-1]["type"] == "end"
 ev, s = go([[("write_file", {"path": "x.txt", "content": "y" * 30000})], "x"], [(True, "")], context=8192); assert ev[-1]["type"] in ("end", "error")
+# Building on each other with files: the next worker gets the record too.
+seen = {"context": 16384}; ap = sf.Approvals()
+base = model([W, "I wrote nothing", "I wrote nothing", "Second"], seen); told = []
+def spy(messages, *a, **k):
+    told.append(messages[-1]["content"]); return base(messages, *a, **k)
+(box.root / "new/b.txt").unlink()
+for e in swarm.run("The job", 2, 16384, spy, count, tasks=[{"title": "One", "task": "x"}, {"title": "Two", "task": "y"}], files=box, approvals=ap, build=True):
+    if e["type"] == "change":
+        ap.answer(e["key"], True)
+two = next(t for t in told if "Your part: Two" in t); assert "I wrote nothing" in two and "new/b.txt was saved" in two
 print("all passed")

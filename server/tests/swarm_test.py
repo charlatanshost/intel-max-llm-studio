@@ -133,6 +133,19 @@ for e in r:
 r.close(); time.sleep(0.3)
 assert m.now == 0 and len(m.asked) == 2, "stopping also cancels the workers that have not started"
 
+# Building on each other: each worker sees what came before, in order, and nothing else changes that.
+m = Model(bad=("P1",)); ev, bad = go(m, build=True); told = [a[0][-1]["content"] for a in m.asked]
+assert not bad and m.most == 1 and "Result of" not in told[1] and "Result of P0" in told[2] and "Result of P0" in told[3] and "### Part: P1" not in told[3]
+assert "one after the other" in m.asked[0][0][0]["content"] and "at the same time" not in m.asked[0][0][0]["content"]
+m = Model(); go(m, in_turn=True); assert not any("Workers before you" in a[0][-1]["content"] for a in m.asked), "one at a time stays as it was"
+for context in (3000, 4096, 8192, 40960):
+    for thinks in (False, True):
+        m = Model(parts=8, answer="{} " + "long text " * 9000, slow=0); ev, bad = go(m, workers=8, context=context, thinks=thinks, build=True, review=True)
+        assert not bad, (context, thinks, bad)
+        for messages, most, _ in m.asked:
+            assert sum(count(x["content"]) for x in messages) + most <= context, (context, thinks, most)
+        n = sum("Your part: " in a[0][-1]["content"] for a in m.asked); assert n < 2 or "Workers before you" in m.asked[n][0][-1]["content"]
+
 # Whatever the sizes, all results and the final answer fit in the checker's chat.
 for context in (4096, 8192, 40960):
     for thinks, review in ((False, False), (True, False), (False, True), (True, True)):

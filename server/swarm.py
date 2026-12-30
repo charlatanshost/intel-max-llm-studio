@@ -87,10 +87,11 @@ def words(tokens: int) -> int:
     return max(50, tokens // 2 // 50 * 50)
 
 
-def about_files(files) -> str:
+def about_files(files, build: bool = False) -> str:
     return ("\n\nThe workers can list, search and read the files in the user's folder, and create or change text files there. "
-            "They cannot run anything. No two workers may change the same file, and a worker cannot see what another one "
-            f"changes. Name the files each part is about. The folder has:\n{files.listing(60)}") if files else ""
+            "They cannot run anything. " + ("" if build else "No two workers may change the same file, and a worker cannot see "
+                                             "what another one changes. ") +
+            f"Name the files each part is about. The folder has:\n{files.listing(60)}") if files else ""
 
 
 def with_tools(files) -> str:
@@ -100,21 +101,25 @@ def with_tools(files) -> str:
             "what your part needs. An answer without a tool call ends your work, so make all changes first. At the end, say briefly what you found or changed.") if files else ""
 
 
-def planner_prompt(job: str, workers: int, team: dict, files=None) -> list[dict]:
+def planner_prompt(job: str, workers: int, team: dict, files=None, build: bool = False) -> list[dict]:
+    how = ("They work one after the other, and each one sees the results of those before it. Put the parts in an order that uses "
+           "this: first what others need, then what builds on it, such as judging, improving or combining.") if build else \
+        "They work at the same time and cannot see each other's work, so no part may need the result of another."
     who = "\n".join(f"- {r['name']}: {' '.join(r['instructions'].split())[:300]}" for r in team["roles"])
     if who:
         who = ("\n\nEach worker has one of these roles. Give every part to the role that suits it best. A role may get "
                f"several parts, or none if it has nothing useful to add:\n{who}")
     return [{"role": "system", "content":
-             f"You split a job into parts for up to {workers} workers. They work at the same time and cannot see each "
-             "other's work, so no part may need the result of another. Together the parts cover the whole job without "
+             f"You split a job into parts for up to {workers} workers. {how} "
+             "Together the parts cover the whole job without "
              "doing anything twice. Use fewer parts when the job is small. For each part give a short title and "
              "instructions of a few sentences, with every detail of the job that the worker needs. Do not do the job "
-             "yourself. Answer in JSON." + who + about_files(files) + also(team["planner"])},
+             "yourself. Answer in JSON." + who + about_files(files, build) + also(team["planner"])},
             {"role": "user", "content": job}]
 
 
-def worker_prompt(job: str, tasks: list[dict], i: int, most: int, role: dict, files=None) -> list[dict]:
+def worker_prompt(job: str, tasks: list[dict], i: int, most: int, role: dict, files=None,
+                  earlier: list[tuple[str, str]] = ()) -> list[dict]:
     you = f"\n\nYour role: {role['name']}." if role["name"] != "worker" else ""
     others = [t["title"] for k, t in enumerate(tasks) if k != i]
     return [{"role": "system", "content":
@@ -123,7 +128,10 @@ def worker_prompt(job: str, tasks: list[dict], i: int, most: int, role: dict, fi
              f"Stay under {most} words, because longer results are cut off." + with_tools(files) + you + also(role)},
             {"role": "user", "content":
              f"The whole job:\n{job}\n\nYour part: {tasks[i]['title']}\n{tasks[i]['task']}"
-             + (f"\n\nOther workers do: {'; '.join(others)}" if others else "")}]
+             + (f"\n\nOther workers do: {'; '.join(others)}" if others else "")
+             + (f"\n\nWorkers before you have finished these parts:\n\n{joined(earlier)}\n\nBuild on them for your own part "
+                "instead of repeating them. They can be wrong: say so where you find a mistake, and use the right version."
+                if earlier else "")}]
 
 
 def joined(results: list[tuple[str, str]]) -> str:
@@ -232,8 +240,9 @@ def shorten(text: str, tokens: int, count) -> str:
 def run(job: str, workers: int, context: int, ask, count, tasks: list[dict] | None = None,
         plan_only: bool = False, thinks: bool = False, review: bool = False, team: dict | None = None,
         contexts: dict | None = None, in_turn: bool = False, files: swarm_files.Folder | None = None,
-        approvals: swarm_files.Approvals | None = None):
+        approvals: swarm_files.Approvals | None = None, build: bool = False):
     """
+    With `build` the workers go one after the other and see the results of those before them.
     With `files` the workers may use tools in that folder; every change waits for an answer in `approvals`.
     Then ask() also gets tools=(list, whether they may be used now) and yields ("calls", [...]).
 
@@ -246,6 +255,7 @@ def run(job: str, workers: int, context: int, ask, count, tasks: list[dict] | No
     t0, stop, events, used = time.time(), threading.Event(), queue.Queue(), []
     job, workers, team = job.strip(), max(1, min(MOST, workers)), clean_team(team)
     roles = {r["name"]: r for r in team["roles"]}
+    in_turn = in_turn or build
 
     def room(*some) -> int:
         """The shortest chat among the models of these roles."""
@@ -417,14 +427,16 @@ def run(job: str, workers: int, context: int, ask, count, tasks: list[dict] | No
         return said + ("\n(This result was cut off here.)" if done.get("reason") == "length" else "")
 
     def together(jobs: dict, in_turn: bool = False) -> dict:
-        """Run these agents, at the same time or in turn, and pass their events on. Gives {id: answer or None}."""
+        """Run these agents, at the same time or in turn, and pass their events on. A job that is a function gets
+        the answers so far and returns what to do. Gives {id: answer or None}."""
         answers = {}
 
         def work(some):
             for who in some:
                 try:
                     if not stop.is_set():
-                        answers[who] = (tool_agent if files and isinstance(who, int) else agent)(who, *jobs[who])
+                        args = jobs[who](answers) if callable(jobs[who]) else jobs[who]
+                        answers[who] = (tool_agent if files and isinstance(who, int) else agent)(who, *args)
                 except Stopped:
                     pass
                 except Exception as exc:                         # noqa: BLE001
@@ -454,7 +466,9 @@ def run(job: str, workers: int, context: int, ask, count, tasks: list[dict] | No
         told = max(count(r["instructions"]) for r in [*roles.values(), *(team[k] for k in FIXED)])
         job_tokens = count(job) + (told if told > 100 else 0)
         ends = room(team["checker"], *([team["reviewer"]] if review else []))
-        parts = room(*(roles.values() or [team["worker"]]))
+        # A third of a worker's chat is for the results before its own.
+        share = 2 / 3 if build else 1
+        parts = int(room(*(roles.values() or [team["worker"]])) * share)
         if tasks:
             tasks = clean_tasks(tasks, workers, team["roles"])
         else:
@@ -463,7 +477,7 @@ def run(job: str, workers: int, context: int, ask, count, tasks: list[dict] | No
                 yield {"type": "note", "text": f"Each chat has only {min(ends, parts):,} tokens, so the job is split into "
                                                f"at most {fit} part{'s' if fit > 1 else ''}. A longer context under Models allows more."}
                 workers = fit
-            ask_plan = planner_prompt(job, workers, team, files)
+            ask_plan = planner_prompt(job, workers, team, files, build)
             left = room(team["planner"]) - sum(count(m["content"]) for m in ask_plan) - 200
             if left < LEAST:
                 raise Problem("The job and the roles are too long for the planner's chat. Shorten them, or choose a longer "
@@ -481,18 +495,29 @@ def run(job: str, workers: int, context: int, ask, count, tasks: list[dict] | No
             return
         # The instructions of a part are text the worker has to read as well.
         longest = max(count(t["task"]) for t in tasks)
-        parts = room(*(roles.get(t.get("role"), team["worker"]) for t in tasks))
+        parts = int(room(*(roles.get(t.get("role"), team["worker"]) for t in tasks)) * share)
         limit = limits(ends, job_tokens + (0 if longest < 300 else longest), len(tasks), thinks, review, parts)
-        todo = {}
-        for i, t in enumerate(tasks):
-            role = roles.get(t.get("role"), team["worker"])
-            todo[i] = (role, worker_prompt(job, tasks, i, words(limit["result"]), role, files),
-                       limit["result" if files else "work"])
-        answers = yield from together(todo, in_turn)
-        if not answers:
-            raise Problem("None of the agents finished their part.")
+
         def became(i):
             return f"\n[Record of the program, which is right where the text above says something else: {record(i)}]" if files else ""
+
+        def do(i, before=None):
+            role = roles.get(tasks[i].get("role"), team["worker"])
+            before = sorted(before or {})
+            each = min(limit["result"], int(room(role) * (1 - share)) // max(1, len(before)) - 100)
+            earlier = [(tasks[k]["title"], shorten(so_far[k], each, count) + became(k)) for k in before]
+            return (role, worker_prompt(job, tasks, i, words(limit["result"]), role, files, earlier),
+                    limit["result" if files else "work"])
+        so_far = {}
+
+        def after(i):
+            def then(answers):
+                so_far.update(answers)
+                return do(i, so_far)
+            return then
+        answers = yield from together({i: after(i) if build else do(i) for i in range(len(tasks))}, in_turn)
+        if not answers:
+            raise Problem("None of the agents finished their part.")
         results = [(tasks[i]["title"], shorten(answers[i], limit["result"], count) + became(i)) for i in sorted(answers)]
         missing = [t["title"] for i, t in enumerate(tasks) if i not in answers]
         notes = ""

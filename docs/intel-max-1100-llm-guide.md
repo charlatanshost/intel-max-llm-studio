@@ -375,6 +375,12 @@ A team gives the workers roles with their own instructions, and the planner give
 reviewer and checker can have extra instructions too. Workers go side by side or one at a time. One at a time also works with a model
 that is loaded for a single chat, which then has the whole context and can use its draft model.
 
+"Building on each other" also goes one at a time, but each worker sees the results of those before it. Use it when a later part needs
+an earlier one, such as counting, then pricing, then writing the order. In the other two ways no worker sees another's work. The planner
+puts the parts in a fitting order, and you can change them under "Show me the plan first". Up to a third of a worker's chat is
+kept for the earlier results, and longer ones are cut. A mistake can be passed on, so the workers are told to correct what they find.
+This was tried with Qwen3-8B on the processor, not yet on the Max.
+
 Each role can use its own model. Studio then unloads what is loaded and loads the largest model first. Unless you chose a context
 under Models, a model with one agent gets 16,384 tokens, and one with several workers gets 8,192 for each. If they do not fit together,
 the swarm stops with a message before it starts. Two models at once have run
@@ -768,8 +774,9 @@ mean the graph needs combining. Profile again after each round. Here the biggest
   server now runs two short practice prompts while a model loads. The first load ever took 96 s with them and later loads about
   20 s, and replies then started after 0.03 s. With llama.cpp's own server, send it a short and a long prompt first.
 - **Direct I/O does not work** for loading to this card. `--load-mode dio` falls back to normal reads.
-- **One unexplained PCIe crash.** The machine rebooted once during testing with a fatal PCIe error, and one model weight
-  had reached the card damaged earlier that evening. The PyTorch engine now verifies its weights after upload.
+- **Unexplained PCIe crashes.** Twice, a fatal PCIe error from the card was recorded when the machine went down during testing, both
+  times around tests of the PyTorch engine. Before the first, one model weight had reached the card damaged. That engine now checks
+  its weights after upload and copies through one fixed block of memory. It has not happened since, but the cause is not proven.
 - **CPU clock drops.** The CPU sometimes fell from 3.7 GHz to 800 MHz under load. That slows the PyTorch engine 2-4x and
   cut Inkling from 33 to 17.5 tok/s, so log the CPU clock beside every benchmark. No overheating or active thermal limit
   was reported, and Linux was asking for maximum performance but allowing 800 MHz. Raising the minimum

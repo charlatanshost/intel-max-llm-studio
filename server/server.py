@@ -1574,6 +1574,7 @@ class SwarmRequest(BaseModel):
     review: bool = False                # look for mistakes before the final answer
     team: dict | None = None            # roles, see swarm.clean_team
     in_turn: bool = False               # one worker after the other
+    build: bool = False                 # and each sees the results before its own
     folder: str = ""                    # the workers may use the files in it, see swarm_files.py
 
 
@@ -1653,7 +1654,7 @@ def delete_team(name: str):
 def run_swarm(req: SwarmRequest):
     """Several agents on one job (swarm.py). The events of all of them share one connection."""
     found, team = discover(), swarm.clean_team(req.team)
-    wanted = swarm.models_of(team, req.model, 1 if req.in_turn else max(1, min(swarm.MOST, req.workers)), req.review)
+    wanted = swarm.models_of(team, req.model, 1 if req.in_turn or req.build else max(1, min(swarm.MOST, req.workers)), req.review)
     facts = {}
     for name in wanted:
         if name not in found:
@@ -1721,7 +1722,7 @@ def run_swarm(req: SwarmRequest):
         contexts = {n: e.context for n, e in engines.items()}
         it = swarm.run(req.job, req.workers, contexts.get(req.model) or min(contexts.values()), ask,
                        lambda text: max(e.count(text) for e in engines.values()), req.tasks, req.plan_only,
-                       req.thinking or not all(map(can_choose, engines)), req.review, team, contexts, req.in_turn, files, _approvals)
+                       req.thinking or not all(map(can_choose, engines)), req.review, team, contexts, req.in_turn, files, _approvals, req.build)
         try:
             async for event in iterate_in_threadpool(it):
                 if event["type"] in ("failed", "error"):
