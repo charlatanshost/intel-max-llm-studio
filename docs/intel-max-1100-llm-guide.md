@@ -351,10 +351,19 @@ wait for a place. The length of each result is limited so that the checker can r
 planner makes fewer parts when that context is short. A worker that fails does not stop the others: the checker is told what is missing.
 The workers only write text. They cannot use tools, files or the internet.
 
-On the Max, Qwen3-8B Q4_K_M with 4 workers finished two jobs (`server/tests/swarm_card.py`, one run each) in 22 and 28 seconds, with
-2,250 and 1,975 tokens. The four workers of the first job wrote 1,282 tokens in 7.5 seconds, about 170 tok/s together. The planner and
-the checker each work alone, at about 70 tok/s, and take more than half of the time. This model's checker mostly joins the parts and
-corrects little, so check facts and figures yourself. The page itself was tested with the model on the processor.
+Two jobs on the Max with 4 workers (`server/tests/swarm_card.py`, one run each):
+
+| Model | Job | Planner | Four workers together | Checker | Total |
+|---|---|---|---|---|---|
+| Qwen3-8B Q4_K_M | compare four heaters | 3.9 s | 7.5 s, 1,282 tokens | 11.1 s | 22.5 s |
+| Qwen3-8B Q4_K_M | tomato guide | 6.1 s | 9.4 s, 761 tokens | 12.7 s | 28.2 s |
+| Qwen4-35B-A3B Q4_K_M | compare four heaters | 14.0 s | 30.7 s, 3,707 tokens | 52.5 s | 97.2 s |
+| Qwen4-35B-A3B Q4_K_M | tomato guide | 17.8 s | 30.2 s, 3,240 tokens | 45.1 s | 93.1 s |
+
+The Qwen3 runs were made before the agents were told how many words they may write. Without that, all four Qwen4 workers were cut off
+at their limit; with it none were. Qwen4 writes longer, more detailed answers. Neither checker is reliable: Qwen4 passed on a worker's
+wrong electricity use (half of what its own numbers give) and contradictory feeding advice. Check facts and figures yourself.
+The page itself was tested with the model on the processor.
 
 ### Using system memory for what does not fit
 

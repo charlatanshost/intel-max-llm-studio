@@ -32,33 +32,40 @@ def plan_schema(workers: int) -> dict:
             "properties": {"tasks": {"type": "array", "items": part, "minItems": 1, "maxItems": workers}}}
 
 
+def words(tokens: int) -> int:
+    """A length in words that stays within this many tokens, also in tables and lists."""
+    return max(50, tokens // 2 // 50 * 50)
+
+
 def planner_prompt(job: str, workers: int) -> list[dict]:
     return [{"role": "system", "content":
              f"You split a job into parts for up to {workers} workers. They work at the same time and cannot see each "
              "other's work, so no part may need the result of another. Together the parts cover the whole job without "
              "doing anything twice. Use fewer parts when the job is small. For each part give a short title and "
-             "complete instructions, including every detail of the job that the worker needs. Do not do the job "
+             "instructions of a few sentences, with every detail of the job that the worker needs. Do not do the job "
              "yourself. Answer in JSON."},
             {"role": "user", "content": job}]
 
 
-def worker_prompt(job: str, tasks: list[dict], i: int) -> list[dict]:
+def worker_prompt(job: str, tasks: list[dict], i: int, most: int) -> list[dict]:
     others = [t["title"] for k, t in enumerate(tasks) if k != i]
     return [{"role": "system", "content":
              "You are one of several workers on a job. Do only your own part, completely and correctly. Say so when you "
-             "are not sure of something. Give the result itself, without talking about the job or the other workers."},
+             "are not sure of something. Give the result itself, without talking about the job or the other workers. "
+             f"Stay under {most} words, because longer results are cut off."},
             {"role": "user", "content":
              f"The whole job:\n{job}\n\nYour part: {tasks[i]['title']}\n{tasks[i]['task']}"
              + (f"\n\nOther workers do: {'; '.join(others)}" if others else "")}]
 
 
-def checker_prompt(job: str, results: list[tuple[str, str]], missing: list[str]) -> list[dict]:
+def checker_prompt(job: str, results: list[tuple[str, str]], missing: list[str], most: int) -> list[dict]:
     parts = "\n\n".join(f"### Part: {title}\n{text}" for title, text in results)
     gap = f"\n\nThese parts failed, so say what is missing: {'; '.join(missing)}" if missing else ""
     return [{"role": "system", "content":
              "Several workers each did a part of a job. Check their results for mistakes, contradictions and gaps, "
              "correct them, and write the one complete answer to the job. The reader does not see the parts, so do not "
-             "mention the workers or refer to the parts."},
+             "mention the workers or refer to the parts. "
+             f"Stay under {most} words, because a longer answer is cut off."},
             {"role": "user", "content": f"The job:\n{job}\n\nThe results:\n\n{parts}{gap}\n\nNow write the final answer to the job."}]
 
 
@@ -146,7 +153,7 @@ def run(job: str, workers: int, context: int, ask, count, tasks: list[dict] | No
         if not answer:
             raise Problem("used up its tokens while thinking" if done.get("reason") == "length" else "gave no answer")
         events.put({"type": "done", "id": who, **done})
-        return answer
+        return answer + ("\n(This result was cut off here.)" if done.get("reason") == "length" else "")
 
     def together(jobs: dict) -> dict:
         """Run these agents at the same time and pass their events on. Gives {id: answer or None}."""
@@ -203,12 +210,12 @@ def run(job: str, workers: int, context: int, ask, count, tasks: list[dict] | No
         # The instructions of a part are text the worker has to read as well.
         longest = max(count(t["task"]) for t in tasks)
         limit = limits(context, job_tokens + (0 if longest < 300 else longest), len(tasks), thinks)
-        answers = yield from together({i: (worker_prompt(job, tasks, i), limit["work"]) for i in range(len(tasks))})
+        answers = yield from together({i: (worker_prompt(job, tasks, i, words(limit["result"])), limit["work"]) for i in range(len(tasks))})
         if not answers:
             raise Problem("None of the agents finished their part.")
         results = [(tasks[i]["title"], shorten(answers[i], limit["result"], count)) for i in sorted(answers)]
         missing = [t["title"] for i, t in enumerate(tasks) if i not in answers]
-        final = yield from together({"final": (checker_prompt(job, results, missing), limit["final"])})
+        final = yield from together({"final": (checker_prompt(job, results, missing, words(limit["final"])), limit["final"])})
         if "final" not in final:
             raise Problem("The checker did not finish. The parts are still below.")
         yield {"type": "end", "seconds": round(time.time() - t0, 1), "tokens": sum(used)}

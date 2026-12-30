@@ -1,7 +1,7 @@
 """
 Runs two swarm jobs with a real model: how long do they take, and do the workers write side by side?
 Uses the card. Studio must have nothing loaded.
-Run: python server/tests/card-log.py run xpu-env/bin/python server/tests/swarm_card.py <model.gguf> <chats> [tokens for each]
+Run: python server/tests/card-log.py run xpu-env/bin/python server/tests/swarm_card.py <model.gguf> <chats> [tokens for each] [job 1 or 2]
 """
 import sys
 import threading
@@ -19,6 +19,8 @@ JOBS = ["Compare four ways to heat a small workshop: electric, propane, wood sto
         "upkeep, then recommend one for a workshop used only at weekends.",
         "Write a beginner's guide to growing tomatoes on a balcony: choosing plants and pots, soil and feeding, watering, and "
         "common problems. Finish with a checklist for each week of the first month."]
+if len(sys.argv) > 4:
+    JOBS = [JOBS[int(sys.argv[4]) - 1]]
 found = speedcheck.saved(path, gguf_engine.SYCL_BIN) or {}
 t0 = time.time()
 engine = gguf_engine.Engine(path, Path("/tmp") / "swarm-card.log", found.get("switches"), context=each * chats, chats=chats)
@@ -59,7 +61,7 @@ try:
             elif e["type"] == "text":
                 text[who] = text.get(who, "") + e["text"]
             elif e["type"] == "done":
-                print(f"  {who}: {began[who]:.1f} to {at:.1f} s, {e['tokens']} tokens, {e['speed']} tok/s, {e['reason']}")
+                print(f"  {who}: {began[who]:.1f} to {at:.1f} s, {e['tokens']} tokens, {e['speed']} tok/s, {e['reason']}", flush=True)
             elif e["type"] in ("failed", "error", "note"):
                 print("  PROBLEM", e)
             elif e["type"] == "end":

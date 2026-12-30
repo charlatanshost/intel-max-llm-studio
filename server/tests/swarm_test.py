@@ -71,6 +71,17 @@ ev, bad = go(Model(), plan_only=True); assert ev[-1]["type"] == "plan"
 m = Model(); ev, bad = go(m, tasks=[{"title": "Mine", "task": "x"}, {"title": "", "task": ""}])
 assert not bad and len(m.asked) == 2 and "Result of Mine" in m.asked[-1][0][-1]["content"], "an edited plan is used as it is"
 assert go(Model(), job="  ")[1] and go(Model(), job="word " * 20000)[1]
+m = Model(); go(m, context=8192)
+assert "Stay under 750 words" in m.asked[1][0][0]["content"] and "Stay under 1350 words" in m.asked[-1][0][0]["content"], m.asked[1]
+
+
+class Cut(Model):
+    def __call__(self, *a):
+        for kind, item in super().__call__(*a):
+            yield kind, {**item, "reason": "length"} if kind == "done" and not a[3] else item
+
+
+m = Cut(); ev, bad = go(m); assert not bad and m.asked[-1][0][-1]["content"].count("cut off here") == 3
 ev, bad = go(Model(answer=""));  assert bad and "gave no answer" not in bad[0]["error"]
 
 # Whatever the sizes, all results and the final answer fit in the checker's chat.
