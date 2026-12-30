@@ -563,8 +563,8 @@ The checks are in `server/tests/full_models_test.py`.
 
 **Repeatable replies at full size.** At temperature 0 the full-size engine gave one of two test questions two different
 replies, four times each in eight tries. PyTorch asks oneDNN for repeatable maths only when
-`torch.backends.mkldnn.deterministic` is on, and it is off by default. With it on, both questions gave the same reply three
-times out of three, at the same speed (about 39 tokens/s). That is a small sample.
+`torch.backends.mkldnn.deterministic` is on, and it is off by default. With it on, both questions gave the same reply six
+times out of six over two runs, at the same speed (about 39 tokens/s).
 
 ## The automatic speed check
 
@@ -665,8 +665,9 @@ mean the graph needs combining. Profile again after each round. Here the biggest
 
 The test computer went down twice with the same fatal record in the next boot's kernel log: a memory write sent by the
 card, marked as bad data. Both times test scripts were using the full-size engine, and before the first one a weight had
-reached the card damaged. The cause is not known. The engine now sends weights through one fixed, pinned buffer instead
-of a new piece of ordinary memory each time. One test since then ran without trouble, which does not prove anything yet.
+reached the card damaged. The cause is not known. The engine now sends weights, and brings results back, through fixed, pinned
+memory instead of a new piece of ordinary memory each time. The few tests since then ran without trouble, which does not prove
+that the problem is solved.
 
 `server/tests/card-log.py` helps to find out more. It writes the card's memory, power, clock, temperature and error counts, the
 programs using it and Studio's last actions to `server/card.log`, and forces every line onto the disk, so the log survives a

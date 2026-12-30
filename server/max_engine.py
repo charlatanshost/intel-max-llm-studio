@@ -77,6 +77,11 @@ _PLAIN = (_attn_in, _between, _attn_out)
 _FUSED = tuple(torch.compile(f) for f in _PLAIN)
 
 
+def _fixed(size: int, dtype):
+    """Memory on the computer that stays in place, for everything sent to or from the card."""
+    return torch.empty(size, dtype=dtype, pin_memory=DEVICE == "xpu")
+
+
 class _Uploader:
     """Copies weights to the card through one buffer that stays in place, and proves they arrived.
 
@@ -88,7 +93,8 @@ class _Uploader:
     SIZE = 32 * 2 ** 20         # values, so 64 MB
 
     def __init__(self):
-        self.buffer = torch.empty(self.SIZE, dtype=DTYPE, pin_memory=DEVICE == "xpu")
+        self.buffer = _fixed(self.SIZE, DTYPE)
+        self.arrived = _fixed(1, torch.int64)
 
     def _copy(self, flat, to) -> int:
         """Copy to the card and return the sum of the source's raw values."""
@@ -110,7 +116,8 @@ class _Uploader:
             for p in pieces:
                 want += self._copy(p.reshape(-1), flat[at:at + p.numel()])
                 at += p.numel()
-            if flat.view(torch.int16).sum(dtype=torch.int64).item() == want:
+            self.arrived.copy_(flat.view(torch.int16).sum(dtype=torch.int64))
+            if self.arrived.item() == want:
                 return t
         raise RuntimeError(f"{name} arrived on the GPU corrupted twice. The card is probably "
                            "in a bad state after a stall; reboot the machine.")
@@ -124,7 +131,8 @@ class MaxEngine:
         self.loops = cfg.get("total_ut_steps", 1) if self.arch == "ouro" else 1
         self.heads, self.kv = cfg["num_attention_heads"], cfg["num_key_value_heads"]
         self.context = min(MAX_CONTEXT[self.arch], cfg["max_position_embeddings"])
-        self.tok = AutoTokenizer.from_pretrained(str(path))
+        # Only the tokenizer files are needed. Without this the library stops to ask about Ouro's code.
+        self.tok = AutoTokenizer.from_pretrained(str(path), trust_remote_code=False)
         eos = cfg.get("eos_token_id")
         self.eos = set(eos if isinstance(eos, list) else [eos]) | {self.tok.eos_token_id}
         try:
@@ -139,6 +147,7 @@ class MaxEngine:
         self.cos = torch.cat([ang.cos()] * 2, -1).to(DEVICE, DTYPE)
         self.sin = torch.cat([-ang.sin(), ang.sin()], -1).to(DEVICE, DTYPE)
 
+        self.scores = _fixed(self.head.shape[0], torch.float32)
         self.K: list = [None] * (self.n_layers * self.loops)
         self.V: list = [None] * (self.n_layers * self.loops)
         self.size = 0
@@ -227,6 +236,11 @@ class MaxEngine:
             x = _norm(x, self.norm)
         return x
 
+    def _fetch(self, x):
+        """The scores of every possible next token after x, one position, as numpy."""
+        self.scores.copy_(F.linear(x, self.head).view(-1).float())     # waits for the card
+        return self.scores.numpy().copy()
+
     @torch.inference_mode()
     def _prefill(self, ids: list[int], pos: int):
         """Run ids from pos; return the last position's logits as numpy."""
@@ -235,7 +249,7 @@ class MaxEngine:
             part = ids[a:a + PREFILL_CHUNK]
             x = F.embedding(torch.tensor([part], device=DEVICE), self.emb)
             x = self._run(x, pos + a, fused=False)
-        return F.linear(x[:, -1:], self.head)[0].float().cpu().numpy()
+        return self._fetch(x[:, -1:])
 
     @torch.inference_mode()
     def _step(self, token: int, pos: int):
@@ -243,7 +257,7 @@ class MaxEngine:
         self._reserve(pos + 1)
         x = F.embedding(torch.tensor([[token]], device=DEVICE), self.emb)
         x = self._run(x, pos, fused=True)
-        return F.linear(x, self.head)[0, 0].float().cpu().numpy()
+        return self._fetch(x)
 
     def _warm(self) -> None:
         self._prefill([1] * 32, 0)
@@ -258,7 +272,7 @@ class MaxEngine:
                 break
             keep += 1
         self.cached = self.cached[:keep]
-        row = self._prefill(prompt[keep:], keep)[0]
+        row = self._prefill(prompt[keep:], keep)
         seq = list(prompt)
         self.cached = list(prompt)
         for made in range(1, limit + 1):

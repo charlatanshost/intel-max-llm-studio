@@ -79,6 +79,21 @@ with tempfile.TemporaryDirectory() as tmp:
     ids = torch.randint(2, 50, (1, 20))
     with torch.inference_mode():
         want = ref(ids).logits[0, -1].float()
-    got = torch.from_numpy(e._prefill(ids[0].tolist(), 0)[0])
+    got = torch.from_numpy(first := e._prefill(ids[0].tolist(), 0))
     assert (got - want).abs().max() < 0.05 * want.abs().max(), (got - want).abs().max()
     print("ok  the engine gives the same numbers as the library")
+
+    # Scores handed out earlier must not change when the next ones arrive.
+    kept = first.copy()
+    with torch.inference_mode():
+        want = ref(torch.cat([ids, torch.tensor([[7]])], 1)).logits[0, -1].float()
+    second = torch.from_numpy(e._step(7, 20))
+    assert (first == kept).all() and second.shape == (50,)
+    assert (second - want).abs().max() < 0.05 * want.abs().max()
+    ask = {"messages": [{"role": "user", "content": "x"}], "temperature": 0, "top_p": 1, "max_tokens": 9}
+    e.tok.chat_template = "{% for m in messages %}t3 t4 t5{% endfor %}"
+    e.tok.backend_tokenizer.pre_tokenizer = __import__("tokenizers").pre_tokenizers.Whitespace()
+    replies = [list(e.chat({**ask, **more})) for more in ({}, {}, {"repeat_penalty": 1.3, "temperature": 0.8, "seed": 1})]
+    drop = [[item for item in r if item[0] == "text"] for r in replies]
+    assert drop[0] == drop[1] and all(r[-1][0] == "done" for r in replies)
+    print("ok  word by word it still agrees, and whole replies work")
