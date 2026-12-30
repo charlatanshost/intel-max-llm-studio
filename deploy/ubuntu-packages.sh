@@ -25,7 +25,7 @@ add_source() { # key address, key file, source line, list file
 }
 
 sudo apt-get update
-sudo apt-get install -y --no-upgrade git cmake g++ make curl gpg ca-certificates pkg-config python3-venv
+sudo apt-get install -y --no-upgrade git cmake g++ make curl gpg ca-certificates pkg-config python3-venv poppler-utils
 
 saved() { # group: checks the saved files of a group and lists the ones to install, without the kernel driver and its tools
     local group pkg version sum files=()

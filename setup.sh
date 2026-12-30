@@ -55,6 +55,7 @@ check() {
     for c in git cmake make g++ curl python3 pkg-config; do
         command -v "$c" >/dev/null || bad "$c" "sudo apt install $c"
     done
+    command -v pdftotext >/dev/null || bad "pdftotext (reads attached PDF files)" "sudo apt install poppler-utils"
     if command -v python3 >/dev/null && ! python3 -c 'import ensurepip, venv' 2>/dev/null; then
         bad "Python virtual environments" "sudo apt install python3-venv"
     fi

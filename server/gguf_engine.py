@@ -297,6 +297,19 @@ class Engine:
         return {"text": d["content"], "words": words, "reply": d["timings"]["predicted_per_second"],
                 "prompt": d["timings"]["prompt_per_second"]}
 
+    def count(self, text: str) -> int:
+        """Tokens in this text."""
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=60)
+        try:
+            conn.request("POST", "/tokenize", json.dumps({"content": text}), {"Content-Type": "application/json"})
+            r = conn.getresponse()
+            body = r.read()
+        finally:
+            conn.close()
+        if r.status != 200:
+            raise RuntimeError(_message(body))
+        return len(json.loads(body)["tokens"])
+
     def alive(self) -> bool:
         return self.proc.poll() is None
 
@@ -344,7 +357,8 @@ class Engine:
         raise RuntimeError("llama-server did not become ready in time")
 
     def chat(self, body: dict):
-        """Yield ("text", piece) items, then one ("done", {...}). Closing the
+        """Yield ("text", piece) items, then one ("done", {...}). With return_progress in the
+        body, also ("progress", {...}) while the prompt is read. Closing the
         generator drops the connection, which makes llama-server stop."""
         conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=600)
         tags = _InklingThoughts() if (self.arch or "").startswith("inkling") else None
@@ -375,6 +389,8 @@ class Engine:
                 d = json.loads(data)
                 if d.get("error"):
                     raise RuntimeError(_message(data))
+                if d.get("prompt_progress"):
+                    yield "progress", d["prompt_progress"]
                 for c in d.get("choices") or []:
                     text = c.get("delta", {}).get("content")
                     if text and tags:

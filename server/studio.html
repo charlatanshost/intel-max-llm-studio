@@ -104,6 +104,13 @@
   #input { border: 0; background: none; resize: none; max-height: 240px; outline: none; display: block; }
   #box > div { display: flex; justify-content: space-between; align-items: center; gap: 10px; padding: 4px 4px 0 8px; font-size: 12px; color: var(--muted); }
 
+  #box > #files { flex-wrap: wrap; justify-content: flex-start; gap: 6px; padding: 0 4px 6px; } #box > #files:empty { display: none; }
+  .file { border: 1px solid var(--line); border-radius: 6px; padding: 2px 4px 2px 9px; display: flex; align-items: center; gap: 6px; max-width: 100%; overflow-wrap: anywhere; }
+  .file.bad { color: var(--bad); }
+  #chat.drop #box { border-color: var(--accent); border-style: dashed; }
+  .sent details.think { background: none; margin-bottom: 6px; } .sent details.think div { max-height: 50vh; overflow: auto; font: 12.5px/1.5 var(--mono); }
+  #where { font-size: 12px; color: var(--muted); padding: 12px 9px; } #where button { margin-top: 6px; }
+
   #params label.f { display: block; margin: 14px 0; font-size: 13px; }
   #params label.f > span { display: flex; justify-content: space-between; align-items: center; margin-bottom: 5px; }
   #params label.f > span input { width: 84px; padding: 2px 6px; text-align: right; }
@@ -149,13 +156,14 @@
 
 <main>
   <section id="chat">
-    <aside id="chats"><button id="new" style="width:100%">New chat</button><div id="chatlist" style="margin-top:8px"></div></aside>
+    <aside id="chats"><button id="new" style="width:100%">New chat</button><div id="chatlist" style="margin-top:8px"></div><div id="where" hidden></div></aside>
     <div id="convo">
       <div id="tools"><button class="bare" id="tchats">Chats</button><button class="bare" id="tparams">Settings</button></div>
       <div id="log"><div class="col" id="msgs"></div></div>
       <div id="compose"><div class="col" id="box">
+        <div id="files" aria-live="polite"></div>
         <textarea id="input" rows="2" placeholder="Type a message" aria-label="Message"></textarea>
-        <div><span id="ctx" class="num"></span><button class="pri" id="send">Send</button></div>
+        <div><button class="bare" id="attach" title="Text, code, PDF or Word files. You can also drop them here.">Attach files</button><input type="file" id="filepick" multiple hidden><span id="ctx" class="num" style="flex:1"></span><button class="pri" id="send">Send</button></div>
       </div></div>
     </div>
     <aside id="params">
@@ -180,6 +188,9 @@
     <p class="muted">OpenAI-compatible server. Point any OpenAI client at the base URL with any API key.</p>
     <h2>Base URL</h2>
     <div class="inline"><code class="mono" id="base"></code><button id="copybase">Copy</button></div>
+    <div id="codebox" hidden><h2>Your chats on other devices</h2>
+      <p class="muted">Chats are saved on this computer. Another device on your network needs this code to open them.</p>
+      <div class="inline"><code class="mono" id="chatcode"></code><button id="copycode">Copy</button></div></div>
     <h2>Example request</h2>
     <pre class="block" id="curl"></pre>
     <h2>Activity</h2>
@@ -254,10 +265,145 @@ function recall(k, d) { try { return JSON.parse(localStorage.getItem(k)) ?? d; }
 
 /* ---------- state ---------- */
 let stats = null, defaults = {temperature: .7, top_p: .9, max_tokens: 1024};
-let chats = recall('studio.chats', []), cur = null, picked = recall('studio.model', null);
+let chats = [], cur = null, picked = recall('studio.model', null);
 let running = null;            // {chat, msg, ctl} while a reply streams
 let tab = 'chat';
-const save = () => store('studio.chats', chats);
+
+/* ---------- saving chats ----------
+   Chats live on the computer that runs the server. A chat whose messages are not loaded yet has no
+   `messages`. A device without the code keeps its chats in the browser. */
+let home = 'browser';                       // or 'computer'
+const syncs = new WeakMap(), gone = new Set();
+const sync = c => syncs.get(c) || (syncs.set(c, {}), syncs.get(c));
+const newId = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 6).padEnd(4, '0');
+const bodyOf = c => JSON.stringify({title: c.title, messages: c.messages, system: c.system || '', params: c.params || {}, think: c.think !== false});
+async function api(path, opt = {}) {
+  const r = await fetch('/chats' + path, {...opt, headers: {'Content-Type': 'application/json', 'X-Chat-Code': recall('studio.code', '')}});
+  const d = await r.json().catch(() => ({}));
+  if (!r.ok) throw Object.assign(new Error(d.detail || d.error || r.statusText), {status: r.status});
+  return d;
+}
+function save(c = cur, wait = 400) {
+  if (home === 'browser') return store('studio.chats', chats);
+  if (!c || !c.messages || (!c.rev && !c.messages.length)) return;
+  const s = sync(c); s.dirty = true;
+  clearTimeout(s.timer); s.timer = setTimeout(() => push(c), wait);
+}
+function push(c) {                          // one save at a time for each chat
+  const s = sync(c); clearTimeout(s.timer);
+  if (s.busy) return s.busy;
+  return s.busy = (async () => {
+    while (s.dirty && !s.dead) {
+      s.dirty = false;
+      const body = bodyOf(c);
+      try {
+        c.rev = (await api(`/${c.id}?rev=${c.rev || 0}`, {method: 'PUT', body})).rev; s.at = Date.now(); s.failed = false;
+      } catch (e) {
+        s.dirty = true;
+        if (e.status === 409) { try { await conflict(c, body, s.sent); } catch { s.timer = setTimeout(() => push(c), 5000); break; } }
+        else {
+          if (!s.failed) toast('This chat is not saved yet: ' + e.message);
+          s.failed = true;
+          if (!e.status || e.status >= 500) s.timer = setTimeout(() => push(c), 5000);
+          break;
+        }
+      }
+      s.sent = body;
+    }
+  })().finally(() => s.busy = null);
+}
+// Another tab or device saved this chat first. Keep both.
+async function conflict(c, body, before) {
+  let there = null;
+  try { there = await api('/' + c.id); } catch (e) { if (e.status !== 404) throw e; }
+  if (there && [body, before].includes(bodyOf(there))) { c.rev = there.rev; return; }   // our own save, its answer was lost
+  const old = c.id;
+  c.id = newId(); c.rev = 0;
+  if (there) {
+    c.title += ' (copy)';
+    chats.splice(chats.indexOf(c) + 1, 0, {id: old, title: there.title, rev: there.rev});
+    toast('This chat was also changed somewhere else. Your version is saved as a copy.');
+  }
+  renderList();
+}
+// Fills in what an older version did not store.
+const tidy = c => { c.system ??= ''; c.params ??= {}; c.think ??= true; for (const m of c.messages) if (m.role === 'assistant' && !m.finish && !m.error && running?.msg !== m) m.error = 'This reply was interrupted.'; };
+async function pull() {                     // take over what changed elsewhere
+  const t0 = Date.now(), d = await api('');
+  if (d.code) { $('chatcode').textContent = d.code; $('codebox').hidden = false; }
+  const mine = new Map(chats.map(c => [c.id, c])), out = [];
+  const held = c => { const s = sync(c); return s.dirty || s.busy || running?.chat === c; };
+  for (const x of d.chats) {
+    if (gone.has(x.id)) continue;
+    const c = mine.get(x.id); mine.delete(x.id);
+    if (!c) { out.push({id: x.id, title: x.title, rev: x.rev}); continue; }
+    if (x.rev > (c.rev || 0) && !held(c)) { c.stale = true; c.title = x.title; }
+    out.push(c);
+  }
+  // Not on the computer: new here, or deleted elsewhere.
+  const extra = [...mine.values()].filter(c => !c.rev || held(c) || sync(c).at >= t0);
+  chats = [...extra, ...out];
+}
+async function open(c) {
+  open.want = c;
+  if (!c.messages || c.stale) {
+    let d;
+    try { d = await api('/' + c.id); } catch (e) { toast(e.message); return false; }
+    if (!sync(c).dirty) { Object.assign(c, d); delete c.stale; tidy(c); }
+  }
+  if (open.want !== c) return true;
+  cur = c; renderChat(); return true;
+}
+async function connect() {
+  try { home = 'computer'; await pull(); }
+  catch (e) {
+    home = 'browser'; chats = recall('studio.chats', []).filter(c => c.messages); chats.forEach(tidy);
+    $('where').hidden = false;
+    $('where').replaceChildren('Chats on this device are kept in this browser.', h('button', {textContent: 'Use the chats on the computer', onclick: enterCode}));
+    return e.status === 403 ? 'code' : e.message;
+  }
+  $('where').hidden = true;
+  // Move chats an earlier version kept in this browser. Each leaves the browser once it is saved.
+  const old = recall('studio.chats', []).filter(c => c.messages && c.messages.length);
+  let left = old;
+  for (const c of old) {
+    c.rev = 0; const id = c.id; tidy(c);
+    chats = chats.filter(x => x.id !== id); chats.push(c);
+    sync(c).dirty = true; await push(c);
+    if (!sync(c).dirty) left = left.filter(x => x !== c);
+  }
+  if (left.length) store('studio.chats', left); else localStorage.removeItem('studio.chats');
+  if (old.length) { try { await pull(); } catch {} }
+  return '';
+}
+async function enterCode() {
+  if (busy()) return;
+  const t = prompt('Enter the chat code. The computer shows it in Studio, under Developer.');
+  if (!t) return;
+  store('studio.code', t.trim());
+  const e = await connect();
+  if (e) toast(e === 'code' ? 'That code is not right.' : e);
+  cur = null; await openFirst();
+}
+async function openFirst() {
+  for (const c of chats.slice(0, 5)) if (await open(c)) return;
+  newChat();
+}
+addEventListener('visibilitychange', async () => {
+  if (home !== 'computer') return;
+  if (document.hidden) { for (const c of chats) if (sync(c).dirty) push(c); return; }
+  refresh();
+});
+async function refresh() {
+  try { await pull(); } catch { return; }
+  if (!cur || !chats.includes(cur)) return openFirst();
+  cur.stale ? open(cur) : renderList();
+}
+addEventListener('beforeunload', e => {
+  const late = home === 'computer' ? chats.filter(c => sync(c).dirty || sync(c).busy) : [];
+  if (late.length) { late.forEach(c => push(c)); e.preventDefault(); }
+});
+
 const isFast = m => !!m && m.engine !== 'pytorch';
 const loadsFast = n => isFast(stats.models.find(m => m.name === n));
 const model = () => stats && stats.models.find(m => m.name === picked);
@@ -292,7 +438,7 @@ function renderStatus() {
   $('eject').hidden = !up || !!l; $('eject').title = up ? 'Unload ' + up : '';
   const c = s.checking;
   $('f_state').textContent = l ? 'Loading' : up ? up + ' ready' + (c && c.name === up ? `, checking speed ${Math.round(100 * c.done / c.total)}% (you can chat)` : '') : 'No model loaded';
-  $('f_speed').textContent = s.throughput.last ? `Last reply ${s.throughput.last.tok_s} tok/s` : '';
+  $('f_speed').textContent = s.throughput.last?.tok_s ? `Last reply ${s.throughput.last.tok_s} tok/s` : '';
   $('f_disk').textContent = gb(s.disk_free) + ' disk free';
   $('thinkrow').hidden = !(model() && model().can_toggle_thinking);
   renderCtx();
@@ -403,35 +549,41 @@ function split(text) {
 
 /* ---------- chats ---------- */
 function newChat() {
-  const blank = chats.find(c => !c.messages.length);
-  cur = blank || {id: Date.now().toString(36) + Math.random().toString(36).slice(2, 6), title: 'New chat', messages: [], system: '', params: {}, think: true};
+  const blank = chats.find(c => c.messages && !c.messages.length);
+  open.want = cur = blank || {id: newId(), title: 'New chat', messages: [], system: '', params: {}, think: true};
   if (!blank) chats.unshift(cur);
   save(); renderChat(); $('input').focus();
 }
 function renderList() {
   $('chatlist').replaceChildren(...chats.map(c => h('div', {className: 'chatrow' + (c === cur ? ' sel' : '')},
-    h('button', {textContent: c.title, title: 'Double-click to rename', onclick: () => { if (c !== cur) { cur = c; renderChat(); } },
-      ondblclick: () => { const t = prompt('Rename chat', c.title); if (t && t.trim()) { c.title = t.trim(); save(); renderList(); } }}),
+    h('button', {textContent: c.title, title: 'Double-click to rename', onclick: () => { if (c !== cur) open(c); },
+      ondblclick: async () => { const t = prompt('Rename chat', c.title); if (t && t.trim() && await open(c)) { c.title = t.trim(); save(c); renderList(); } }}),
     h('button', {className: 'bare', textContent: 'Delete', ariaLabel: 'Delete ' + c.title, onclick: () => removeChat(c)}))));
 }
-function removeChat(c) {
-  if (c.messages.length && !confirm(`Delete "${c.title}"?`)) return;
+async function removeChat(c) {
+  if (!(c.messages && !c.messages.length) && !confirm(`Delete "${c.title}"?`)) return;
   if (running && running.chat === c) running.ctl.abort();
-  chats = chats.filter(x => x !== c); save();
-  if (c === cur) { cur = chats[0]; cur ? renderChat() : newChat(); } else renderList();
+  chats = chats.filter(x => x !== c);
+  if (c === cur) openFirst(); else renderList();
+  if (home === 'browser') return save();
+  const s = sync(c); s.dead = true; clearTimeout(s.timer); gone.add(c.id);
+  await s.busy;
+  try { await api('/' + c.id, {method: 'DELETE'}); }
+  catch (e) { gone.delete(c.id); s.dead = false; toast('The chat was not deleted: ' + e.message); refresh(); }
 }
 function fillBody(el, m, live) {
   const s = split(m.content), wasOpen = el.querySelector('details')?.open;
   const kids = [];
   if (s.think) kids.push(h('details', {className: 'think', open: wasOpen ?? false}, h('summary', {textContent: s.done ? 'Thoughts' : live ? 'Thinking…' : 'Thoughts (cut off)'}), h('div', {textContent: s.think})));
   if (s.answer) kids.push(...markdown(s.answer));
-  if (live && !m.content) kids.push(h('span', {className: 'muted', textContent: stats.loaded.includes(m.model) ? 'Reading the prompt…' : loadsFast(m.model) ? 'Loading the model first…' : 'Loading the model first. This can take about 90 seconds…'}));
+  if (live && !s.think && !s.answer) kids.push(h('span', {className: 'muted num', textContent: running?.read != null ? `Reading the prompt, ${running.read}%` : stats.loaded.includes(m.model) ? 'Reading the prompt…' : loadsFast(m.model) ? 'Loading the model first…' : 'Loading the model first. This can take about 90 seconds…'}));
   el.replaceChildren(...kids);
 }
 function messageEl(m, i) {
   const live = running && running.msg === m, body = h('div', {className: 'body'});
   const el = h('div', {className: 'msg ' + m.role}, h('div', {className: 'who', textContent: m.role === 'user' ? 'You' : m.model || 'Assistant'}), body);
-  if (m.role === 'user') body.textContent = m.content; else fillBody(body, m, live);
+  if (m.role === 'user') { body.textContent = m.content; body.hidden = !m.content; } else fillBody(body, m, live);
+  if (m.files) body.before(h('div', {className: 'sent'}, ...m.files.map(fileEl)));
   if (live) { running.body = body; return el; }
   if (m.finish === 'length') el.append(h('div', {className: 'note', textContent: 'Stopped at the max tokens limit. Raise it in Settings and regenerate for a longer reply.'}));
   if (m.finish === 'stopped') el.append(h('div', {className: 'note', textContent: 'You stopped this reply.'}));
@@ -446,8 +598,16 @@ function messageEl(m, i) {
   return el;
 }
 const busy = () => running ? (toast('Wait for the current reply, or stop it.'), true) : false;
+// The text goes into the page only when opened, since a file can be millions of characters.
+function fileEl(f) {
+  const text = h('div', {tabIndex: 0}), most = 200000;
+  return h('details', {className: 'think', ontoggle: () => { text.textContent = f.text.length > most ? f.text.slice(0, most) + '\n\n(Only the start is shown. The model gets all of it.)' : f.text; }},
+    h('summary', {className: 'num', textContent: `${f.name}, ${f.exact ? '' : 'about '}${f.tokens.toLocaleString()} tokens`}), text);
+}
+const withFiles = m => (m.files || []).map(f => `<file name="${f.name.replace(/["<>\n]/g, ' ')}">\n${f.text}\n</file>\n\n`).join('') + m.content;
 function edit(m, body) {
   if (busy()) return;
+  body.hidden = false;
   const ta = h('textarea', {value: m.content, rows: Math.min(14, m.content.split('\n').length + 2)});
   const done = resend => { m.content = ta.value; if (resend) cur.messages.length = cur.messages.indexOf(m) + 1; save(); resend ? reply() : renderChat(true); };
   const row = h('div', {className: 'acts', style: 'margin:6px 0 0;gap:6px'}, h('button', {textContent: 'Save', onclick: () => done(false)}), m.role === 'user' && h('button', {textContent: 'Save and resend', onclick: () => done(true)}), h('button', {className: 'bare', textContent: 'Cancel', onclick: () => renderChat(true)}));
@@ -457,7 +617,7 @@ function renderChat(keep) {
   const top = $('log').scrollTop;
   renderList();
   $('msgs').replaceChildren(...(cur.messages.length ? cur.messages.map(messageEl)
-    : [h('div', {id: 'empty'}, h('h2', {textContent: 'Start a chat'}), h('div', {className: 'muted', textContent: 'Everything runs on this machine. Chats are saved in this browser.'}))]));
+    : [h('div', {id: 'empty'}, h('h2', {textContent: 'Start a chat'}), h('div', {className: 'muted', textContent: 'Everything runs on this machine. Chats are saved ' + (home === 'computer' ? 'on this computer.' : 'in this browser.')}))]));
   $('log').scrollTop = keep ? top : $('log').scrollHeight;
   $('p_system').value = cur.system; $('p_think').checked = cur.think !== false;
   renderParams(); renderSend(); renderCtx();
@@ -466,29 +626,69 @@ function renderSend() { $('send').textContent = running ? 'Stop' : 'Send'; }
 function renderCtx() {
   if (!cur) return;
   const last = [...cur.messages].reverse().find(m => m.usage), m = model();
-  $('ctx').textContent = last && m && m.context ? `Context: ${last.usage.total_tokens.toLocaleString()} of ${m.context.toLocaleString()} tokens` : 'Enter to send, Shift+Enter for a new line';
+  const add = files.reduce((a, f) => a + (f.tokens || 0), 0), total = add + (last ? last.usage.total_tokens : 0);
+  const over = add && m && m.context && total > m.context;
+  $('ctx').style.color = over ? 'var(--warn)' : '';
+  if (over) $('ctx').textContent = `Too long: about ${total.toLocaleString()} tokens, and this model is set to ${m.context.toLocaleString()}. Raise its context under Models, or attach less.`;
+  else if (add) $('ctx').textContent = `About ${total.toLocaleString()}${m && m.context ? ' of ' + m.context.toLocaleString() : ''} tokens with the attached files`;
+  else $('ctx').textContent = last && m && m.context ? `Context: ${last.usage.total_tokens.toLocaleString()} of ${m.context.toLocaleString()} tokens` : 'Enter to send, Shift+Enter for a new line';
 }
+
+/* ---------- attached files ---------- */
+let files = [];                 // {name, text, tokens, exact, error}, waiting to be sent
+function renderFiles() {
+  $('files').replaceChildren(...files.map(f => h('span', {className: 'file num' + (f.error ? ' bad' : ''), title: f.name},
+    f.error || (f.text == null ? `Reading ${f.name}…` : `${f.name}, ${f.exact ? '' : 'about '}${f.tokens.toLocaleString()} tokens`),
+    h('button', {className: 'bare', textContent: 'Remove', ariaLabel: 'Remove ' + f.name, onclick: () => { files = files.filter(x => x !== f); renderFiles(); $('input').focus(); }}))));
+  renderCtx();
+}
+async function addFiles(list) {
+  const added = [...list].map(file => ({name: file.name || 'Pasted file', file}));
+  files.push(...added); renderFiles();
+  await Promise.all(added.map(async f => {
+    try {
+      if (f.file.size > 50 * 1024 ** 2) throw new Error(`${f.name} is larger than 50 MB`);
+      const r = await fetch('/attach?' + new URLSearchParams({name: f.name}), {method: 'POST', body: f.file, headers: {'Content-Type': 'application/octet-stream'}});
+      const d = await r.json();
+      if (!d.ok) throw new Error(d.error || (typeof d.detail === 'string' ? d.detail : r.statusText));
+      Object.assign(f, {text: d.text, tokens: d.tokens, exact: d.exact});
+    } catch (e) { f.error = e instanceof TypeError ? `${f.name} could not be read. Folders do not work.` : e.message; }
+    delete f.file; renderFiles();
+  }));
+}
+$('attach').onclick = () => $('filepick').click();
+$('filepick').onchange = () => { addFiles($('filepick').files); $('filepick').value = ''; $('input').focus(); };
+$('input').addEventListener('paste', e => {
+  if (e.clipboardData.files.length && !e.clipboardData.types.includes('text/plain')) { e.preventDefault(); addFiles(e.clipboardData.files); }
+});
+const carriesFiles = e => e.dataTransfer && e.dataTransfer.types.includes('Files');
+document.addEventListener('dragover', e => { if (carriesFiles(e)) { e.preventDefault(); $('chat').classList.add('drop'); } });
+document.addEventListener('dragleave', e => { if (!e.relatedTarget) $('chat').classList.remove('drop'); });
+document.addEventListener('drop', e => { if (!carriesFiles(e)) return; e.preventDefault(); $('chat').classList.remove('drop'); show('chat'); addFiles(e.dataTransfer.files); });
 
 function send() {
   if (running) return running.ctl.abort();
-  const text = $('input').value.trim();
-  if (!text) return;
+  const text = $('input').value.trim(), ready = files.filter(f => f.text != null);
+  if (files.some(f => f.text == null && !f.error)) return toast('Still reading the attached files.');
+  if (!text && !ready.length) return;
   if (!picked) return openPicker();
-  if (!cur.messages.length && cur.title === 'New chat') cur.title = text.slice(0, 48);
-  cur.messages.push({role: 'user', content: text});
+  if (!cur.messages.length && cur.title === 'New chat') cur.title = (text || ready[0].name).slice(0, 48);
+  cur.messages.push({role: 'user', content: text, ...(ready.length && {files: ready.map(({name, text, tokens, exact}) => ({name, text, tokens, exact}))})});
+  files = []; renderFiles();
   $('input').value = ''; grow(); reply();
 }
 async function reply() {
   if (!picked) { renderChat(); return openPicker(); }
   const chat = cur, m = {role: 'assistant', content: '', model: picked};
-  const history = chat.messages.filter(x => x.content).map(x => ({role: x.role, content: x.role === 'assistant' ? split(x.content).answer : x.content}));
+  const history = chat.messages.filter(x => x.content || x.files).map(x => ({role: x.role, content: x.role === 'assistant' ? split(x.content).answer : withFiles(x)}));
   if (chat.system.trim()) history.unshift({role: 'system', content: chat.system.trim()});
-  const req = {model: picked, messages: history, stream: true, ...chat.params};
+  const req = {model: picked, messages: history, stream: true, progress: true, ...chat.params};
   if (model() && model().can_toggle_thinking) req.enable_thinking = chat.think !== false;
   chat.messages.push(m);
   const run = running = {chat, msg: m, ctl: new AbortController(), body: null};
-  save(); renderChat();
+  save(chat); renderChat();
   let dirty = false;
+  const keep = setInterval(() => { if (m.content) save(chat, 0); }, bodyOf(chat).length > 1e6 ? 30000 : 5000);
   const paint = setInterval(() => {
     if (!dirty || cur !== chat) return;
     dirty = false;
@@ -510,7 +710,8 @@ async function reply() {
         if (data === '[DONE]') continue;
         const d = JSON.parse(data);
         if (d.error) throw new Error(d.error.message);
-        const c = d.choices[0];
+        const c = d.choices[0], g = d.progress;
+        if (g && g.total > g.cache) { run.read = Math.min(100, Math.round(100 * (g.processed - g.cache) / (g.total - g.cache))); dirty = true; }
         if (c.delta.content) { m.content += c.delta.content; dirty = true; }
         if (c.finish_reason) { m.finish = c.finish_reason; m.usage = d.usage; m.stats = d.stats; }
       }
@@ -519,7 +720,7 @@ async function reply() {
   } catch (e) {
     if (e.name === 'AbortError') m.finish = 'stopped'; else m.error = 'Reply failed: ' + e.message;
   }
-  clearInterval(paint); running = null; save();
+  clearInterval(paint); clearInterval(keep); running = null; save(chat, 0);
   if (cur === chat) { const log = $('log'); renderChat(log.scrollHeight - log.scrollTop - log.clientHeight > 80); } else renderSend();
   tick();
 }
@@ -546,7 +747,7 @@ function renderParams() {
     const v = cur.params[k] ?? def(), chat = cur;
     const num = h('input', {type: 'number', min, max, step: 'any', value: v ?? '', placeholder: k === 'seed' ? 'random' : 'model'});
     const sl = k !== 'seed' && h('input', {type: 'range', min, max, step, value: v ?? min, ariaLabel: label});
-    const set = x => { if (x === '' || isNaN(x)) delete chat.params[k]; else { x = Math.min(max, Math.max(min, +x)); chat.params[k] = step >= 1 ? Math.round(x) : x; } save(); };
+    const set = x => { if (x === '' || isNaN(x)) delete chat.params[k]; else { x = Math.min(max, Math.max(min, +x)); chat.params[k] = step >= 1 ? Math.round(x) : x; } save(chat); };
     num.onchange = () => { set(num.value); num.value = chat.params[k] ?? def() ?? ''; if (sl) sl.value = num.value || min; };
     if (sl) sl.oninput = () => { set(sl.value); num.value = chat.params[k]; };
     return h('label', {className: 'f'}, h('span', {}, label, num), sl);
@@ -721,7 +922,7 @@ async function pollDl() {
 
 /* ---------- developer ---------- */
 const base = location.origin + '/v1';
-$('base').textContent = base; $('copybase').onclick = () => copy(base);
+$('base').textContent = base; $('copybase').onclick = () => copy(base); $('copycode').onclick = () => copy($('chatcode').textContent);
 async function refreshDev() {
   $('curl').textContent = `curl ${base}/chat/completions \\\n  -H "Content-Type: application/json" \\\n  -d '{"model": "${picked || 'MODEL_NAME'}", "messages": [{"role": "user", "content": "Hello"}]}'`;
   try {
@@ -773,8 +974,7 @@ $('savedef').onclick = async () => {
 
 /* ---------- start ---------- */
 (async () => {
-  for (const c of chats) for (const m of c.messages) if (m.role === 'assistant' && !m.finish && !m.error) m.error = 'This reply was interrupted.';
-  cur = chats[0]; cur ? renderChat() : newChat();
+  await connect(); await openFirst();
   show(location.hash.slice(1) || 'chat');
   await tick(); pollDl();
   try { defaults = (await get('/system')).defaults; renderParams(); } catch {}

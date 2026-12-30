@@ -17,6 +17,9 @@ driver step has not been done on a new machine.
 - A speed check the first time a GGUF model loads: it measures the model, switches off any speedup that slows it down or changes
   its answers, and shows which steps take the most time. It takes about 15 to 60 seconds in the background and waits while you chat
 - Full-size Qwen3 and Ouro through a faster PyTorch engine, and other Hugging Face models through the standard one
+- Attaching text, code, PDF and Word (.docx) files to a message. Studio takes the text out of them, so pictures and scanned pages are
+  not read. The page shows how many tokens a file takes and how much of it the model has read
+- Chats saved on the computer, so they are the same in every browser
 - Optional use of system memory, up to a limit you set, for longer contexts and models that do not fit on the card (slower)
 
 | Model | Format | Reply speed on a Max 1100 | Reading a long prompt |
@@ -93,6 +96,10 @@ To do the steps by hand, see the [guide](docs/intel-max-1100-llm-guide.md#buildi
 **Security:** the server has no login, so by default only the computer it runs on can use it. To open it to your whole network, put
 `0.0.0.0` in `server/listen-address` and restart the server. Anyone on the network can then chat, and download, run or delete models,
 so only do this on a network you trust. Some models include their own Python code, which runs when you load them. Studio marks those.
+
+**Your chats** are plain files in `chats/`, readable by the account that runs the server. The computer itself opens them without asking.
+Another device on the network needs the code shown under Developer, and until it has it, that browser keeps its own chats. The code does
+not encrypt anything: chats still cross your network as plain text. To change the code, delete `chats/code`.
 
 ## License
 

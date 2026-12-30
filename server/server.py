@@ -35,13 +35,15 @@ from urllib.parse import urlsplit
 
 import torch
 import uvicorn
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 from starlette.datastructures import Headers
-from starlette.concurrency import iterate_in_threadpool
+from starlette.concurrency import iterate_in_threadpool, run_in_threadpool
 from pydantic import BaseModel
 
+import attachments
 import catalog as hub
+import chats
 import gguf_engine
 import memory_plan
 import max_card
@@ -478,6 +480,8 @@ class ChatRequest(BaseModel):
     seed: int | None = None
     # Only templates that know the switch (Qwen3 and similar) react to it.
     enable_thinking: bool | None = None
+    # Adds chunks that say how much of the prompt has been read.
+    progress: bool = False
 
 
 @app.get("/v1/models")
@@ -490,6 +494,89 @@ def list_models():
             for n in discover()
         ],
     }
+
+
+# ---------- saved chats and attached files ----------
+async def _body(request: Request, largest: int) -> bytes:
+    data = bytearray()
+    async for part in request.stream():
+        data += part
+        if len(data) > largest:
+            raise HTTPException(status_code=413, detail=f"Larger than {largest // 1024 ** 2} MB")
+    return bytes(data)
+
+
+def _chat_owner(request: Request) -> None:
+    client = request.client.host if request.client else ""
+    if not chats.allowed(client, request.url.hostname or "", request.headers.get("x-chat-code", "")):
+        raise HTTPException(status_code=403, detail="The chat code is needed on this device")
+
+
+@app.get("/chats")
+def chat_list(request: Request):
+    _chat_owner(request)
+    # The code is only of use when other devices can reach this server.
+    return {"ok": True, "chats": chats.listing(), "code": None if HOST in LOCAL_NAMES else chats.code()}
+
+
+@app.get("/chats/{chat}")
+def chat_load(chat: str, request: Request):
+    _chat_owner(request)
+    try:
+        found = chats.load(chat)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="This chat could not be read") from exc
+    if found is None:
+        raise HTTPException(status_code=404, detail="This chat was deleted")
+    return found
+
+
+@app.put("/chats/{chat}")
+async def chat_save(chat: str, rev: int, request: Request):
+    _chat_owner(request)
+    data = await _body(request, chats.LARGEST)
+    try:
+        body = json.loads(data)
+        if not isinstance(body, dict) or not isinstance(body.get("messages"), list):
+            raise ValueError("not a chat")
+        return {"ok": True, "rev": await run_in_threadpool(chats.save, chat, body, rev)}
+    except chats.Conflict:
+        raise HTTPException(status_code=409, detail="This chat was changed somewhere else") from None
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="This is not a chat") from exc
+
+
+@app.delete("/chats/{chat}")
+def chat_delete(chat: str, request: Request):
+    _chat_owner(request)
+    try:
+        chats.delete(chat)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="This is not a chat") from exc
+    return {"ok": True}
+
+
+_reading = threading.Semaphore(2)
+
+
+@app.post("/attach")
+async def attach(name: str, request: Request):
+    """The text of a file and how many tokens it takes. The file itself is not kept."""
+    data = await _body(request, attachments.LARGEST)
+
+    def work():
+        with _reading:
+            text = attachments.text_of(name[-200:], data)
+        engine = next((e for e in list(_loaded.values()) if isinstance(e, gguf_engine.Engine)), None)
+        try:
+            return text, engine.count(text), True
+        except Exception:                                        # noqa: BLE001
+            return text, len(text) // 4, False      # no model loaded: a rough guess
+    try:
+        text, tokens, exact = await run_in_threadpool(work)
+    except attachments.Unreadable as exc:
+        return {"ok": False, "error": str(exc)}
+    return {"ok": True, "text": text, "tokens": tokens, "exact": exact}
 
 
 @app.get("/health")
@@ -1125,12 +1212,18 @@ class _Monitor(StoppingCriteria):
                           dtype=torch.bool, device=input_ids.device)
 
 
+def _speed(tokens: int, seconds: float, ttft: float | None) -> float | None:
+    """Tokens per second while writing, without the time spent reading the prompt."""
+    left = seconds - (ttft or 0)
+    return round((tokens - 1 if ttft else tokens) / left, 2) if left > 0 and tokens > 1 else None
+
+
 def _record(name: str, tokens: int, seconds: float, ttft: float | None = None) -> None:
     _recent.append({
         "model": name,
         "tokens": tokens,
         "seconds": round(seconds, 2),
-        "tok_s": round(tokens / seconds, 2) if seconds > 0 else None,
+        "tok_s": _speed(tokens, seconds, ttft),
         "ttft": round(ttft, 2) if ttft else None,
         "at": int(time.time()),
     })
@@ -1164,7 +1257,7 @@ def _engine_finish(name: str, done: dict, seconds: float) -> tuple[dict, dict]:
                 f"tokens in {seconds:.1f}s")
     return ({k: usage.get(k, 0) for k in
              ("prompt_tokens", "completion_tokens", "total_tokens")},
-            {"tokens_per_second": round(n / seconds, 2) if seconds else None,
+            {"tokens_per_second": _speed(n, seconds, ttft),
              "time_to_first_token": round(ttft, 3),
              "generation_time": round(seconds, 2)})
 
@@ -1224,13 +1317,18 @@ def chat(req: ChatRequest):
 
         def gen_engine():
             with _chat_turn():
-                t0, pieces, upstream = time.time(), 0, engine.chat(_engine_body(req))
+                body = _engine_body(req)
+                if req.progress and isinstance(engine, gguf_engine.Engine):
+                    body["return_progress"] = True
+                t0, pieces, upstream = time.time(), 0, engine.chat(body)
                 finished = False
                 try:
                     for kind, item in upstream:
                         if kind == "text":
                             pieces += 1
                             yield event({"content": item})
+                        elif kind == "progress":
+                            yield event({}, progress={k: item.get(k, 0) for k in ("total", "cache", "processed", "time_ms")})
                         else:
                             finished = True
                             usage, stats_ = _engine_finish(name, item, time.time() - t0)
@@ -1305,7 +1403,7 @@ def chat(req: ChatRequest):
                     "prompt_tokens": prompt_n, "completion_tokens": n,
                     "total_tokens": prompt_n + n,
                 }, stats={
-                    "tokens_per_second": round(n / dt, 2) if dt else None,
+                    "tokens_per_second": _speed(n, dt, ttft),
                     "time_to_first_token": round(ttft, 3) if ttft else None,
                     "generation_time": round(dt, 2),
                 })
