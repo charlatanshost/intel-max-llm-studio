@@ -1,6 +1,7 @@
 """
 Several agents on one job, all with the same model: a planner splits the job, workers answer
-their parts at the same time, and a checker reads everything and writes the final answer.
+their parts at the same time, a reviewer lists mistakes if wanted, and a checker reads everything
+and writes the final answer.
 
 run() yields events for the page. It knows nothing about the server: it is given a function
 that asks the model and one that counts tokens.
@@ -58,15 +59,36 @@ def worker_prompt(job: str, tasks: list[dict], i: int, most: int) -> list[dict]:
              + (f"\n\nOther workers do: {'; '.join(others)}" if others else "")}]
 
 
-def checker_prompt(job: str, results: list[tuple[str, str]], missing: list[str], most: int) -> list[dict]:
-    parts = "\n\n".join(f"### Part: {title}\n{text}" for title, text in results)
+def joined(results: list[tuple[str, str]]) -> str:
+    return "\n\n".join(f"### Part: {title}\n{text}" for title, text in results)
+
+
+def review_prompt(job: str, results: list[tuple[str, str]], most: int) -> list[dict]:
+    return [{"role": "system", "content":
+             "Several workers each did a part of a job. You only look for mistakes in their results; somebody else writes the "
+             "final answer. First redo every calculation that can be redone from the numbers given, one short line each, with "
+             "the correct result and whether the text agrees. Use every factor the text gives, such as shares, rates and counts, and "
+             "carry a corrected number into the sums that follow from it. Next compare the parts with each other and look for statements "
+             "that contradict, also within one part. For each, say which side is right by common knowledge and why. If you cannot "
+             "tell, say so instead of choosing. Then end with a list of the real mistakes: quote the wrong words, "
+             "name the part, and give the correction and which conclusions change with it. Do not list matters of style or "
+             "things that are merely missing. Write \"No mistakes found\" if there are none. "
+             f"Stay under {most} words."},
+            {"role": "user", "content": f"The job:\n{job}\n\nThe results:\n\n{joined(results)}\n\nNow look for mistakes."}]
+
+
+def checker_prompt(job: str, results: list[tuple[str, str]], missing: list[str], most: int, review: str = "") -> list[dict]:
+    parts = joined(results)
+    found = (f"\n\nA reviewer looked for mistakes in the results and wrote:\n{review}\n\nCorrect the mistakes that are real, "
+             "everywhere they appear, and also every total, comparison and recommendation that depends on them. Do not "
+             "mention the review.") if review else ""
     gap = f"\n\nThese parts failed, so say what is missing: {'; '.join(missing)}" if missing else ""
     return [{"role": "system", "content":
              "Several workers each did a part of a job. Check their results for mistakes, contradictions and gaps, "
              "correct them, and write the one complete answer to the job. The reader does not see the parts, so do not "
              "mention the workers or refer to the parts. "
              f"Stay under {most} words, because a longer answer is cut off."},
-            {"role": "user", "content": f"The job:\n{job}\n\nThe results:\n\n{parts}{gap}\n\nNow write the final answer to the job."}]
+            {"role": "user", "content": f"The job:\n{job}\n\nThe results:\n\n{parts}{gap}{found}\n\nNow write the final answer to the job."}]
 
 
 def read_plan(text: str, workers: int) -> list[dict]:
@@ -90,28 +112,29 @@ def clean_tasks(tasks, workers: int) -> list[dict]:
     return out[:workers]
 
 
-def limits(context: int, job_tokens: int, tasks: int, thinks: bool) -> dict:
+def limits(context: int, job_tokens: int, tasks: int, thinks: bool, review: bool = False) -> dict:
     """How long each answer may get, so that the checker can read all of them in one chat."""
     final = min(8192, context // 2) if thinks else min(4096, context // 3)
-    each = (context - job_tokens - final - SPARE) // max(1, tasks)
+    notes = min(1536, context // 6) if review else 0        # the reviewer's list
+    each = (context - job_tokens - final - notes - SPARE) // max(1, tasks)
     if each < LEAST:
         raise Problem(f"The job takes about {job_tokens:,} tokens and each chat of this model has {context:,}, which leaves "
                       f"too little for {tasks} results. Use fewer agents, a shorter job, or a longer context under Models.")
     each = min(4096, each)
     # Thoughts are not passed on, but they need room as well.
     work = min(context - job_tokens - SPARE - context // 10, max(each, context // 2, 1024)) if thinks else each
-    return {"final": final, "result": each, "work": max(LEAST, work)}
+    return {"final": final, "result": each, "work": max(LEAST, work), "review": notes}
 
 
-def that_fit(context: int, job_tokens: int, workers: int, thinks: bool) -> int:
+def that_fit(context: int, job_tokens: int, workers: int, thinks: bool, review: bool = False) -> int:
     """How many parts the checker can read, at most `workers`."""
     for n in range(workers, 1, -1):
         try:
-            limits(context, job_tokens, n, thinks)
+            limits(context, job_tokens, n, thinks, review)
             return n
         except Problem:
             pass
-    limits(context, job_tokens, 1, thinks)
+    limits(context, job_tokens, 1, thinks, review)
     return 1
 
 
@@ -123,7 +146,7 @@ def shorten(text: str, tokens: int, count) -> str:
 
 
 def run(job: str, workers: int, context: int, ask, count, tasks: list[dict] | None = None,
-        plan_only: bool = False, thinks: bool = False):
+        plan_only: bool = False, thinks: bool = False, review: bool = False):
     """
     ask(messages, stop, max_tokens, schema) yields ("text", piece), ("thinking", ""), ("progress", percent)
     and at the end ("done", {"tokens", "speed", "reason"}). It ends early once stop is set.
@@ -191,7 +214,7 @@ def run(job: str, workers: int, context: int, ask, count, tasks: list[dict] | No
         if tasks:
             tasks = clean_tasks(tasks, workers)
         else:
-            fit = that_fit(context, job_tokens, workers, thinks)
+            fit = that_fit(context, job_tokens, workers, thinks, review)
             if fit < workers:
                 yield {"type": "note", "text": f"Each chat of this model has only {context:,} tokens, so the job is split into "
                                                f"at most {fit} part{'s' if fit > 1 else ''}. A longer context under Models allows more."}
@@ -209,13 +232,19 @@ def run(job: str, workers: int, context: int, ask, count, tasks: list[dict] | No
             return
         # The instructions of a part are text the worker has to read as well.
         longest = max(count(t["task"]) for t in tasks)
-        limit = limits(context, job_tokens + (0 if longest < 300 else longest), len(tasks), thinks)
+        limit = limits(context, job_tokens + (0 if longest < 300 else longest), len(tasks), thinks, review)
         answers = yield from together({i: (worker_prompt(job, tasks, i, words(limit["result"])), limit["work"]) for i in range(len(tasks))})
         if not answers:
             raise Problem("None of the agents finished their part.")
         results = [(tasks[i]["title"], shorten(answers[i], limit["result"], count)) for i in sorted(answers)]
         missing = [t["title"] for i, t in enumerate(tasks) if i not in answers]
-        final = yield from together({"final": (checker_prompt(job, results, missing, words(limit["final"])), limit["final"])})
+        notes = ""
+        if review:
+            # Its thoughts may use the room of the final answer, which does not exist yet. A failed review does not end the run.
+            room = limit["review"] + (limit["final"] if thinks else 0)
+            said = yield from together({"review": (review_prompt(job, results, words(limit["review"])), room)})
+            notes = shorten(said.get("review", ""), limit["review"], count)
+        final = yield from together({"final": (checker_prompt(job, results, missing, words(limit["final"]), notes), limit["final"])})
         if "final" not in final:
             raise Problem("The checker did not finish. The parts are still below.")
         yield {"type": "end", "seconds": round(time.time() - t0, 1), "tokens": sum(used)}

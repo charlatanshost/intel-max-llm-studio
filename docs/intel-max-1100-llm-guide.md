@@ -363,7 +363,21 @@ Two jobs on the Max with 4 workers (`server/tests/swarm_card.py`, one run each):
 The Qwen3 runs were made before the agents were told how many words they may write. Without that, all four Qwen4 workers were cut off
 at their limit; with it none were. Qwen4 writes longer, more detailed answers. Neither checker is reliable: Qwen4 passed on a worker's
 wrong electricity use (half of what its own numbers give) and contradictory feeding advice. Check facts and figures yourself.
-The page itself was tested with the model on the processor.
+
+These runs had no review. With "Look for mistakes first", now on by default, a reviewer redoes the sums and compares the parts, and the
+checker gets its list. `server/tests/swarm_review.py` gives the checker finished results with planted mistakes. Mistakes that the final
+answer got right on the Max, one run each at temperature 0:
+
+| Model | Job | Without review | With review | Reviewer thinks first | Review time |
+|---|---|---|---|---|---|
+| Qwen3-8B Q4_K_M | heater, 7 mistakes | 2 | 7 | 7 | 7 s, 11 s with thinking |
+| Qwen3-8B Q4_K_M | school trip, 6 mistakes | 5 | 5 | 5 | 8 s, 8 s |
+| Qwen4-35B-A3B Q4_K_M | heater, 7 mistakes | 7 | 7 | 7 | 17 s, 35 s |
+| Qwen4-35B-A3B Q4_K_M | school trip, 6 mistakes | 5 | 6 | 6 | 11 s, 31 s |
+
+Without a review Qwen3-8B also recommended the wrong appliance. The reviewer's instructions were tuned on the heater job, so the school
+trip is the fairer test. Its first instructions made answers worse, and it still misses things: Qwen3-8B left a wrong return time.
+Thinking made no difference here, so the reviewer only thinks when all agents do. The page was tested with the model on the processor.
 
 ### Using system memory for what does not fit
 

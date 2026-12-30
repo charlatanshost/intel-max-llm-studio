@@ -84,12 +84,27 @@ class Cut(Model):
 m = Cut(); ev, bad = go(m); assert not bad and m.asked[-1][0][-1]["content"].count("cut off here") == 3
 ev, bad = go(Model(answer=""));  assert bad and "gave no answer" not in bad[0]["error"]
 
+m = Model(); ev, bad = go(m, review=True)
+assert not bad and [e["id"] for e in ev if e["type"] == "done"][-2:] == ["review", "final"] and len(m.asked) == 6
+assert "reviewer" not in m.asked[-2][0][-1]["content"] and "wrote:\nFinal\n" in m.asked[-1][0][-1]["content"]
+
+
+class NoReview(Model):
+    def __call__(self, messages, *a):
+        if "only look for mistakes" in messages[0]["content"]:
+            raise RuntimeError("boom")
+        yield from super().__call__(messages, *a)
+
+
+m = NoReview(); ev, bad = go(m, review=True)
+assert not bad and ev[-1]["type"] == "end" and "reviewer" not in m.asked[-1][0][-1]["content"], "a failed review is left out"
+
 # Whatever the sizes, all results and the final answer fit in the checker's chat.
 for context in (4096, 8192, 40960):
-    for thinks in (False, True):
+    for thinks, review in ((False, False), (True, False), (False, True), (True, True)):
         for n in (1, 4, 8):
             m = Model(parts=n, answer="{} " + "long text " * 9000, slow=0)
-            ev, bad = go(m, workers=n, context=context, thinks=thinks)
+            ev, bad = go(m, workers=n, context=context, thinks=thinks, review=review)
             assert not bad, (context, n, bad)
             for messages, most, _ in m.asked:
                 used = sum(count(x["content"]) for x in messages) + most

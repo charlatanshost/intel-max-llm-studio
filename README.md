@@ -26,7 +26,7 @@ driver step has not been done on a new machine.
   runs them itself. Coding assistants need long contexts, which you can set for each model under Models
 - Up to 8 chats or programs answered at once by a compressed model
 - A Swarm page: a planner splits a job, up to 8 workers do the parts side by side with the same model, and a checker writes the final
-  answer. You can change the plan before the workers start. Tested with Qwen3-8B
+  answer. A reviewer can look for wrong sums and contradictions first. You can change the plan before the workers start. Tested with Qwen3-8B
 - Optional use of system memory, up to a limit you set, for longer contexts and models that do not fit on the card (slower)
 
 | Model | Format | Reply speed on a Max 1100 | Reading a long prompt |

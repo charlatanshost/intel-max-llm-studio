@@ -186,11 +186,12 @@
 
   <section id="swarm" class="page" hidden><div>
     <h1>Swarm</h1>
-    <p class="muted">Several agents work on one job with the loaded model. A planner splits the job, workers do the parts at the same time, and a checker corrects them and writes the final answer.</p>
+    <p class="muted">Several agents work on one job with the loaded model. A planner splits the job, workers do the parts at the same time, and a checker writes the final answer. A reviewer can look for wrong sums and contradictions first.</p>
     <textarea id="s_job" rows="5" placeholder="Describe the job, for example: Compare four ways to heat a small workshop, with costs, risks and a recommendation" aria-label="The job"></textarea>
     <div id="s_opts">
       <label>Up to <select id="s_n"></select> workers</label>
       <label><input type="checkbox" id="s_check"> Show me the plan first</label>
+      <label><input type="checkbox" id="s_review"> Look for mistakes first (slower)</label>
       <label id="s_thinkrow"><input type="checkbox" id="s_think"> Think before answering (slower)</label>
       <button class="pri" id="s_go">Run</button>
     </div>
@@ -1028,8 +1029,8 @@ $('savedef').onclick = async () => {
 const sw = {ctl: null, job: '', tasks: [], agents: {}, asking: false, note: '', error: '', end: null, ...recall('studio.swarm', {})};
 const opts = recall('studio.swarmopts', {});
 $('s_n').append(...[2, 3, 4, 6, 8].map(n => h('option', {value: n, textContent: n})));
-$('s_n').value = opts.n || 4; $('s_check').checked = !!opts.check; $('s_think').checked = !!opts.think; $('s_job').value = sw.job;
-for (const k of ['s_n', 's_check', 's_think']) $(k).onchange = () => { store('studio.swarmopts', {n: +$('s_n').value, check: $('s_check').checked, think: $('s_think').checked}); swarmHint(); };
+$('s_n').value = opts.n || 4; $('s_check').checked = !!opts.check; $('s_review').checked = opts.review !== false; $('s_think').checked = !!opts.think; $('s_job').value = sw.job;
+for (const k of ['s_n', 's_check', 's_review', 's_think']) $(k).onchange = () => { store('studio.swarmopts', {n: +$('s_n').value, check: $('s_check').checked, review: $('s_review').checked, think: $('s_think').checked}); swarmHint(); };
 const fresh = () => ({state: 'wait', text: ''});
 function swarmHint() {
   if (!stats) return;
@@ -1090,6 +1091,7 @@ function renderSwarm() {
       out.push(h('h2', {textContent: 'Final answer'}), body, h('div', {className: 'acts'},
         ...(f.state === 'done' ? [h('button', {className: 'bare', textContent: 'Copy', onclick: () => copy(f.text)}), h('button', {className: 'bare', textContent: 'Continue as a chat', onclick: swarmChat})] : []), st));
     }
+    if (sw.agents.review) out.push(h('h2', {textContent: 'Review'}), h('div', {className: 'agents'}, agentCard('review', 'What the reviewer found')));
     if (sw.tasks.length) out.push(h('h2', {textContent: 'Workers'}), h('div', {className: 'agents'}, ...sw.tasks.map((t, i) => agentCard(i, t.title, t.task))));
     else if (sw.agents.plan && sw.ctl) out.push(h('h2', {textContent: 'Planner'}), h('p', {className: 'muted', textContent: stats?.loaded.includes(picked) ? 'Splitting the job into parts…' : 'Loading the model first…'}));
   }
@@ -1107,7 +1109,7 @@ function swarmEvent(e) {
   else if (e.type === 'error') { sw.error = e.error; }
   else if (e.type === 'end') { sw.end = e; }
   else if (a) {
-    if (e.type === 'start') { a.state = 'run'; if (e.id === 'final') renderSwarm(); }
+    if (e.type === 'start') { a.state = 'run'; if (e.id === 'final' || e.id === 'review') renderSwarm(); }
     else if (e.type === 'text') a.text += e.text;
     else if (e.type === 'thinking') a.thinking = true;
     else if (e.type === 'progress') a.read = e.value;
@@ -1130,7 +1132,7 @@ async function runSwarm(tasks = null) {
   let last = '';
   try {
     const r = await fetch('/swarm', {method: 'POST', signal: ctl.signal, headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({model: m.name, job, workers: tasks ? 8 : +$('s_n').value, tasks, plan_only: only, thinking: $('s_think').checked})});
+      body: JSON.stringify({model: m.name, job, workers: tasks ? 8 : +$('s_n').value, tasks, plan_only: only, thinking: $('s_think').checked, review: $('s_review').checked})});
     if (!r.ok) throw new Error((await r.json().catch(() => ({}))).detail || r.statusText);
     const rd = r.body.getReader(), dec = new TextDecoder(); let buf = '';
     for (;;) {

@@ -1532,6 +1532,7 @@ class SwarmRequest(BaseModel):
     tasks: list[dict] | None = None     # a plan the user has checked; otherwise the planner makes one
     plan_only: bool = False
     thinking: bool = False
+    review: bool = False                # look for mistakes before the final answer
 
 
 @app.post("/swarm")
@@ -1577,7 +1578,7 @@ def run_swarm(req: SwarmRequest):
 
     async def stream():
         it = swarm.run(req.job, req.workers, engine.context, ask, engine.count, req.tasks, req.plan_only,
-                       req.thinking or not facts.get("can_toggle_thinking"))
+                       req.thinking or not facts.get("can_toggle_thinking"), req.review)
         try:
             async for event in iterate_in_threadpool(it):
                 if event["type"] in ("failed", "error"):
