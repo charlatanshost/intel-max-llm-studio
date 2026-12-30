@@ -561,8 +561,10 @@ that code and is not affected.
 Every model now writes a short test reply while loading, so one that cannot write fails there and not in the first chat.
 The checks are in `server/tests/full_models_test.py`.
 
-**Open problem:** at temperature 0 the full-size engine does not always repeat itself. One of two test questions gave two
-different replies, four times each in eight tries, on both library versions.
+**Repeatable replies at full size.** At temperature 0 the full-size engine gave one of two test questions two different
+replies, four times each in eight tries. PyTorch asks oneDNN for repeatable maths only when
+`torch.backends.mkldnn.deterministic` is on, and it is off by default. With it on, both questions gave the same reply three
+times out of three, at the same speed (about 39 tokens/s). That is a small sample.
 
 ## The automatic speed check
 
@@ -658,6 +660,17 @@ mean the graph needs combining. Profile again after each round. Here the biggest
   (`echo 100 | sudo tee /sys/devices/system/cpu/intel_pstate/min_perf_pct`) stopped it: 2 of 8 loads had a slow first
   prompt before, 0 of 8 after, with no reading below 2.8 GHz. Why the CPU picks 800 MHz is not known, and it may not
   happen on other machines. [cpu-slowdown-log.sh](../server/tests/cpu-slowdown-log.sh) records what the CPU reports.
+
+### Open: computer freezes with a PCIe error from the card
+
+The test computer went down twice with the same fatal record in the next boot's kernel log: a memory write sent by the
+card, marked as bad data. Both times test scripts were using the full-size engine, and before the first one a weight had
+reached the card damaged. The cause is not known. The engine now sends weights through one fixed, pinned buffer instead
+of a new piece of ordinary memory each time. One test since then ran without trouble, which does not prove anything yet.
+
+`server/tests/card-log.py` helps to find out more. It writes the card's memory, power, clock, temperature and error counts, the
+programs using it and Studio's last actions to `server/card.log`, and forces every line onto the disk, so the log survives a
+freeze. `deploy/card-log.service` starts it with the computer. `card-log.py run COMMAND` saves a command before running it.
 
 ## Why new models start slow on Intel
 

@@ -1,0 +1,16 @@
+[Unit]
+Description=Log of the Intel Max card, to leave a trace if the computer freezes
+
+[Service]
+Type=simple
+# The same user as local-llm-xpu.service, so that the log can name Studio's programs.
+User=CHANGE_ME
+# adm may read the kernel's messages.
+SupplementaryGroups=adm
+ExecStart=/usr/bin/python3 /srv/local-llm/server/tests/card-log.py
+Restart=on-failure
+RestartSec=30
+KillSignal=SIGINT
+
+[Install]
+WantedBy=multi-user.target

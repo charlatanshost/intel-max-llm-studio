@@ -28,6 +28,9 @@ from safetensors import safe_open
 from transformers import AutoTokenizer
 
 DEVICE, DTYPE = "xpu", torch.bfloat16
+# Without this, oneDNN may add numbers in a different order each time, and the same question can
+# get another answer at temperature 0.
+torch.backends.mkldnn.deterministic = True
 MAX_CONTEXT = {"ouro": 16384, "qwen3": 40960}    # Ouro needs 1.6 MB of cache per token
 GROW = 2048                                      # cache grows in steps of this many tokens
 PREFILL_CHUNK = 1024
@@ -74,17 +77,43 @@ _PLAIN = (_attn_in, _between, _attn_out)
 _FUSED = tuple(torch.compile(f) for f in _PLAIN)
 
 
-def _upload(host, name: str):
-    """Copy to the card and prove it arrived. After a stalled copy engine (seen in
-    the kernel log on 2026-12-27) weights reached the card corrupted, silently,
-    until the machine was rebooted."""
-    want = host.view(torch.int16).sum(dtype=torch.int64).item()
-    for _ in range(2):
-        t = host.to(DEVICE)
-        if t.view(torch.int16).sum(dtype=torch.int64).item() == want:
-            return t
-    raise RuntimeError(f"{name} arrived on the GPU corrupted twice. The card is probably "
-                       "in a bad state after a stall; reboot the machine.")
+class _Uploader:
+    """Copies weights to the card through one buffer that stays in place, and proves they arrived.
+
+    A plain copy hands the driver a new piece of ordinary memory for every weight, which is freed
+    straight after. The computer froze twice with a PCIe error from the card while tests used this
+    engine, and on 2026-12-27 a weight had reached the card damaged. Whether those copies are the
+    cause is not known."""
+
+    SIZE = 32 * 2 ** 20         # values, so 64 MB
+
+    def __init__(self):
+        self.buffer = torch.empty(self.SIZE, dtype=DTYPE, pin_memory=DEVICE == "xpu")
+
+    def _copy(self, flat, to) -> int:
+        """Copy to the card and return the sum of the source's raw values."""
+        total = 0
+        for a in range(0, flat.numel(), self.SIZE):
+            part = flat[a:a + self.SIZE].to(DTYPE)
+            total += part.view(torch.int16).sum(dtype=torch.int64).item()
+            staged = self.buffer[:part.numel()]
+            staged.copy_(part)
+            to[a:a + part.numel()].copy_(staged)       # waits, so the buffer is free again
+        return total
+
+    def __call__(self, name: str, *pieces):
+        """Join the pieces along their first dimension, on the card."""
+        shape = (sum(p.shape[0] for p in pieces), *pieces[0].shape[1:])
+        for _ in range(2):
+            t = torch.empty(shape, dtype=DTYPE, device=DEVICE)
+            flat, at, want = t.view(-1), 0, 0
+            for p in pieces:
+                want += self._copy(p.reshape(-1), flat[at:at + p.numel()])
+                at += p.numel()
+            if flat.view(torch.int16).sum(dtype=torch.int64).item() == want:
+                return t
+        raise RuntimeError(f"{name} arrived on the GPU corrupted twice. The card is probably "
+                           "in a bad state after a stall; reboot the machine.")
 
 
 class MaxEngine:
@@ -123,8 +152,10 @@ class MaxEngine:
             h = safe_open(str(f), "pt", device="cpu")
             index.update({k: h for k in h.keys()})
 
+        upload = _Uploader()
+
         def get(*names):
-            return _upload(torch.cat([index[n].get_tensor(n).to(DTYPE) for n in names]), names[0])
+            return upload(names[0], *(index[n].get_tensor(n) for n in names))
 
         self.emb = get("model.embed_tokens.weight")
         self.head = get("lm_head.weight") if "lm_head.weight" in index else self.emb
