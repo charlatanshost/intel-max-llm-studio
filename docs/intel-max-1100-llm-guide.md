@@ -312,13 +312,33 @@ every chat. Draft models are only used with 1. Full-size models answer one chat 
 
 | Model | Chats | One chat alone | All together, in total | Each, while together |
 |---|---|---|---|---|
-| Qwen3-8B Q4_K_M | 2 | 72 tok/s | 123 tok/s | 66 tok/s |
-| Qwen4-35B-A3B Q4_K_M | 2 | 54 tok/s | 48 tok/s | 28 tok/s |
-| Qwen4-35B-A3B Q4_K_M | 4 | 55 tok/s | 69 tok/s | 23 tok/s |
-| Qwen4-35B-A3B Q4_K_M | 8 | 55 tok/s | 70 tok/s | 16 tok/s |
+| Qwen3-8B Q4_K_M | 4 | 70 tok/s | 177 tok/s | 56 tok/s |
+| Qwen4-35B-A3B Q4_K_M | 2 | 55 tok/s | 56 tok/s | 43 tok/s |
+| Qwen4-35B-A3B Q4_K_M | 4 | 56 tok/s | 77 tok/s | 32 tok/s |
+| Qwen4-35B-A3B Q4_K_M | 8 | 55 tok/s | 79 tok/s | 20 tok/s |
+| Ouro-2.6B-Thinking Q8_0 | 4 | 25 tok/s | 58 tok/s | 17 tok/s |
+| Inkling 2 Mini Q8_0 | 4 | 38 tok/s | 58 tok/s | 19 tok/s |
 
-Single runs of `server/tests/chats_together.py`: different prompts of up to about 2,000 tokens, 128 tokens of reply, no draft model. The
-totals include the time to read all prompts, the speeds of one chat do not. Qwen4 gains little so far: its steps are tuned for one chat.
+Single runs of `server/tests/chats_together.py`: different prompts of up to about 2,000 tokens that all arrive at once, 128 tokens of
+reply, no draft model. The totals include the time to read all prompts, the speeds of one chat do not.
+
+While all chats are writing, without the prompts, Qwen4 makes (medians of 32 passes, in a test program):
+
+| Chats | Before | With the two steps below |
+|---|---|---|
+| 1 | 59 tok/s | 59 tok/s |
+| 2 | 58 tok/s | 84 tok/s |
+| 4 | 102 tok/s | 143 tok/s |
+| 8 | 167 tok/s | 213 tok/s |
+
+A VTune profile and the backend's own step times showed that two combined steps only worked for one token at a time:
+
+- The expert multiplies. Up to 8 tokens now use the same kernel as one token, where the general path first sorts the tokens by expert
+  (`GGML_SYCL_MOE_ESIMD_TOKENS`, default 8).
+- The mixing of Qwen4's parallel streams. Up to 4 tokens now share each read of the weights (`GGML_SYCL_FUSE_HC_TOKENS`, default 8).
+
+With several chats, one small convolution also ran on the CPU, because the backend refused a multiply whose weights are shared by all
+chats. It stays on the card now, which saves about half a millisecond per pass.
 
 Every chat had its own code word, and none showed up in another chat. Replies are often worded differently together than alone, even at
 temperature 0. Qwen4 does the same on the CPU, and for one chat alone when only the size of the pieces its prompt is read in changes.

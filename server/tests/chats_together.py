@@ -1,7 +1,7 @@
 """
 Do chats answered together get the same replies as alone, and how fast is that in total?
 Uses the card. Studio must have nothing loaded.
-Run: python server/tests/card-log.py run xpu-env/bin/python server/tests/chats_together.py <model.gguf> <chats>
+Run: python server/tests/card-log.py run xpu-env/bin/python server/tests/chats_together.py <model.gguf> <chats> [tokens for each]
 """
 import sys
 import threading
@@ -14,6 +14,7 @@ import memory_plan                                                # noqa: E402
 import speedcheck                                                 # noqa: E402
 
 path, chats = Path(sys.argv[1]), int(sys.argv[2])
+each = int(sys.argv[3]) if len(sys.argv) > 3 else 8192            # small, so that the card is not filled
 TOKENS = 128
 # Each chat has its own secret, so a mix-up between chats shows in the reply.
 NAMES = ["Alder", "Birch", "Cedar", "Dogwood", "Elm", "Fir", "Ginkgo", "Hazel"]
@@ -35,7 +36,7 @@ def ask(engine, i):
 found = speedcheck.saved(path, gguf_engine.SYCL_BIN) or {}
 t0 = time.time()
 engine = gguf_engine.Engine(path, Path("/tmp") / "chats-together.log", found.get("switches"),
-                            context=8192 * chats, chats=chats)      # small, so that the card is not filled
+                            context=each * chats, chats=chats)
 try:
     print(f"{path.name}: loaded for {chats} in {time.time() - t0:.0f}s, {engine.context:,} tokens each, "
           f"{memory_plan.card_free():,} MiB free", flush=True)
