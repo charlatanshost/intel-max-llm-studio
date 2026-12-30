@@ -162,6 +162,17 @@
     #chat aside { position: absolute; top: 40px; bottom: 0; width: 270px; z-index: 2; } #params { right: 0; }
     footer .opt { display: none; } .item { flex-wrap: wrap; }
   }
+  /* A phone: the sections go to the bottom, lists use the whole width. 16px text stops iPhones from zooming in on a field. */
+  @media (max-width: 600px) {
+    body { grid-template: 48px minmax(0,1fr) auto / minmax(0,1fr); height: 100dvh; }
+    nav { grid-row: 3; flex-direction: row; justify-content: space-around; border: 0; border-top: 1px solid var(--line); padding: 3px 0 max(3px, env(safe-area-inset-bottom)); }
+    nav button { flex: 1; width: auto; } footer { display: none; }
+    #picker { min-width: 0; max-width: 76vw; }
+    #compose textarea, input:not([type=checkbox]):not([type=range]), select { font-size: 16px; }
+    .item > :first-child { flex-basis: 100%; } .item .go { flex-wrap: wrap; width: 100%; } .item .go select { flex: 1; min-width: 0; max-width: none; }
+    button.bare { padding: 8px 9px; font-size: 13px; } .chatrow > :last-child { opacity: 1; }
+    #chat aside { width: min(300px, 86vw); box-shadow: 0 0 30px #0005; }
+  }
   @media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
 </style>
 
@@ -231,9 +242,10 @@
   </div></section>
   <section id="dev" class="page" hidden><div>
     <h1>Developer</h1>
-    <p class="muted">OpenAI-compatible server. Point any OpenAI client at the base URL with any API key.</p>
+    <p class="muted">OpenAI-compatible server. Point any OpenAI client at the base URL with any API key. On another device, the key is the password if you set one.</p>
     <h2>Base URL</h2>
     <div class="inline"><code class="mono" id="base"></code><button id="copybase">Copy</button></div>
+    <h2>Other devices</h2><div id="accessbox"></div>
     <div id="codebox" hidden><h2>Your chats on other devices</h2>
       <p class="muted">Chats are saved on this computer. Another device on your network needs this code to open them.</p>
       <div class="inline"><code class="mono" id="chatcode"></code><button id="copycode">Copy</button></div></div>
@@ -296,6 +308,9 @@ function h(tag, props = {}, ...kids) {
 }
 const gb = b => (b / 1e9).toFixed(1) + ' GB';
 const big = n => n >= 1e9 ? (n / 1e9).toFixed(1) + 'B' : n >= 1e6 ? (n / 1e6).toFixed(0) + 'M' : n >= 1e3 ? (n / 1e3).toFixed(0) + 'K' : String(n);
+// The login can end while the page is open. Loading the page again shows the login.
+const plainFetch = window.fetch;
+window.fetch = async (...a) => { const r = await plainFetch(...a); if (r.status === 401 && !fetch.gone) { fetch.gone = true; location.reload(); } return r; };
 const get = async u => (await fetch(u)).json();
 const post = async (u, q) => { const r = await fetch(u + '?' + new URLSearchParams(q), {method: 'POST'});
   const d = await r.json(); return r.ok ? d : {ok: false, error: d.detail || r.statusText}; };
@@ -378,7 +393,8 @@ async function conflict(c, body, before) {
 const tidy = c => { c.system ??= ''; c.params ??= {}; c.think ??= true; for (const m of c.messages) if (m.role === 'assistant' && !m.finish && !m.error && runs.get(c)?.msg !== m) m.error = 'This reply was interrupted.'; };
 async function pull() {                     // take over what changed elsewhere
   const t0 = Date.now(), d = await api('');
-  if (d.code) { $('chatcode').textContent = d.code; $('codebox').hidden = false; }
+  if (d.code) $('chatcode').textContent = d.code;
+  $('codebox').hidden = !d.code;
   const mine = new Map(chats.map(c => [c.id, c])), out = [];
   const held = c => { const s = sync(c); return s.dirty || s.busy || runs.has(c); };
   for (const x of d.chats) {
@@ -463,7 +479,7 @@ function show(t) {
   for (const s of document.querySelectorAll('main > section')) s.hidden = s.id !== t;
   for (const b of document.querySelectorAll('nav button')) b.dataset.tab === t ? b.setAttribute('aria-current', 'page') : b.removeAttribute('aria-current');
   if (t === 'swarm') { renderSwarm(); getTeams(); getFolders(); }
-  if (t === 'dev') { refreshDev(); refreshHw(); }
+  if (t === 'dev') { refreshDev(); refreshHw(); renderAccess(); }
   if (t === 'card') refreshCard();
   if (t === 'discover' && !$('results').children.length) suggested();
   if (t === 'models') renderModels();
@@ -613,7 +629,7 @@ function renderList() {
   const list = hunt ? chats.filter(c => hunt.hits.has(c.id)) : chats;
   $('findnote').textContent = !hunt ? '' : hunt.error || (list.length ? `${list.length} chat${list.length === 1 ? '' : 's'} found` : 'No chat has all these words');
   $('chatlist').replaceChildren(...list.map(c => h('div', {className: 'chatrow' + (c === cur ? ' sel' : '')},
-    h('button', {title: (runs.has(c) ? 'Answering. ' : '') + 'Double-click to rename', onclick: async () => { if (hunt) { const w = hunt.words; if (c === cur || await open(c) && c === cur) jumpTo(w); } else if (c !== cur) open(c); },
+    h('button', {title: (runs.has(c) ? 'Answering. ' : '') + 'Double-click to rename', onclick: async () => { if (innerWidth <= 600) $('chat').classList.add('nochats'); if (hunt) { const w = hunt.words; if (c === cur || await open(c) && c === cur) jumpTo(w); } else if (c !== cur) open(c); },
       ondblclick: async () => { const t = prompt('Rename chat', c.title); if (t && t.trim() && await open(c)) { c.title = t.trim(); save(c); renderList(); } }}, (runs.has(c) ? '● ' : '') + c.title, hunt && hunt.hits.get(c.id) && h('div', {className: 'piece'}, ...bolded(hunt.hits.get(c.id), hunt.words))),
     h('button', {className: 'bare', textContent: 'Delete', ariaLabel: 'Delete ' + c.title, onclick: () => removeChat(c)}))));
 }
@@ -813,7 +829,7 @@ function renderCtx() {
   $('ctx').style.color = over ? 'var(--warn)' : '';
   if (over) $('ctx').textContent = `Too long: about ${total.toLocaleString()} tokens, and this model is set to ${m.context.toLocaleString()}. Raise its context under Models, or attach less.`;
   else if (add) $('ctx').textContent = `About ${total.toLocaleString()}${m && m.context ? ' of ' + m.context.toLocaleString() : ''} tokens with the attached files${files.some(f => f.url) ? ', and the pictures on top' : ''}`;
-  else $('ctx').textContent = last && m && m.context ? `Context: ${last.usage.total_tokens.toLocaleString()} of ${m.context.toLocaleString()} tokens` : 'Enter to send, Shift+Enter for a new line';
+  else $('ctx').textContent = last && m && m.context ? `Context: ${last.usage.total_tokens.toLocaleString()} of ${m.context.toLocaleString()} tokens` : innerWidth <= 600 ? '' : 'Enter to send, Shift+Enter for a new line';
 }
 
 /* ---------- attached files ---------- */
@@ -1160,6 +1176,26 @@ async function pollDl() {
 /* ---------- developer ---------- */
 const base = location.origin + '/v1';
 $('base').textContent = base; $('copybase').onclick = () => copy(base); $('copycode').onclick = () => copy($('chatcode').textContent);
+async function renderAccess(a) {
+  try { a ||= await get('/access'); } catch { return; }
+  if (!a.ok) return;
+  if ($('accessbox').contains(document.activeElement) && document.activeElement.value) return;
+  const change = async b => { const r = await plainFetch('/access', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(b)}), d = await r.json(); if (!d.ok) return toast(d.error || d.detail), false; document.activeElement?.blur(); renderAccess(d); return true; };
+  const line = t => h('p', {className: 'muted', textContent: t}), out = [];
+  if (a.open && !a.password) out.push(h('p', {className: 'note bad', textContent: 'Every device on your network can use Studio now: chat, and download, run or delete models. Set a password below.'}));
+  else out.push(line(a.open ? 'Other devices can use Studio with the password. Programs send it as their API key.' : 'Only this computer can use Studio.'));
+  if (a.open && a.addresses.length) out.push(line('Open this on the other device: ' + a.addresses.join(' or ')));
+  if (a.open !== a.open_next) out.push(h('p', {className: 'note', textContent: `After Studio restarts, other devices ${a.open_next ? 'can' : 'cannot'} connect. To restart it: sudo systemctl restart local-llm-xpu`}));
+  if (a.at_computer) {
+    const p1 = h('input', {type: 'password', autocomplete: 'new-password', ariaLabel: 'New password', placeholder: 'At least 10 characters'}), p2 = h('input', {type: 'password', autocomplete: 'new-password', ariaLabel: 'The same password again', placeholder: 'Again'});
+    out.push(h('form', {className: 'inline', onsubmit: async e => { e.preventDefault(); if (p1.value !== p2.value) return toast('The two passwords are not the same.'); if (await change({password: p1.value})) toast('The password is set.'); }}, p1, p2, h('button', {textContent: a.password ? 'Change password' : 'Set password'}),
+      a.password && !a.open && !a.open_next && h('button', {type: 'button', textContent: 'Remove password', onclick: () => change({remove: true})})));
+    if (a.password) out.push(line('Changing it logs out every device.'));
+    if (a.password || a.open_next) out.push(h('button', {textContent: a.open_next ? 'Close Studio to other devices' : 'Let other devices connect', onclick: () => change({open: !a.open_next})}));
+    out.push(line('The password does not encrypt the connection. Use it at home or through a VPN, and do not open this port to the internet.'));
+  } else if (a.password) out.push(h('button', {textContent: 'Log out', onclick: async () => { await plainFetch('/logout', {method: 'POST'}); location.reload(); }}));
+  $('accessbox').replaceChildren(...out);
+}
 async function refreshDev() {
   $('curl').textContent = `curl ${base}/chat/completions \\\n  -H "Content-Type: application/json" \\\n  -d '{"model": "${picked || 'MODEL_NAME'}", "messages": [{"role": "user", "content": "Hello"}]}'`;
   try {

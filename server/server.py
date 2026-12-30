@@ -38,10 +38,12 @@ import torch
 import uvicorn
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
+from http.cookies import CookieError, SimpleCookie
 from starlette.datastructures import Headers
 from starlette.concurrency import iterate_in_threadpool, run_in_threadpool
 from pydantic import BaseModel, StrictBool, model_validator
 
+import access
 import attachments
 import catalog as hub
 import chats
@@ -170,7 +172,47 @@ class SameSiteOnly:
         return None
 
 
-app.add_middleware(SameSiteOnly)
+class PasswordGate:
+    """With a password set, everything but the login needs it, except on this computer itself."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] == "lifespan":
+            return await self.app(scope, receive, send)
+        if scope["type"] != "http":
+            return              # the server has no websockets
+        headers, client = Headers(scope=scope), (scope.get("client") or ("",))[0]
+        scope["at_computer"] = access.local(client, headers)
+        try:
+            token = SimpleCookie(headers.get("cookie", "")).get(access.COOKIE)
+        except CookieError:
+            token = None
+        scope["login"] = token.value if token else ""
+        if not scope["at_computer"] and scope["path"] != "/login" and access.needed():
+            problem, status = "Log in first, or send the password as API key", 401
+            ok = access.logged_in(scope["login"])
+            kind, _, key = headers.get("authorization", "").partition(" ")
+            if not ok and kind.lower() == "bearer" and key:
+                try:
+                    ok = await run_in_threadpool(access.right, key.strip(), access.sender(client))
+                    problem = "Wrong password"
+                except access.Refused as exc:
+                    problem, status = str(exc), 429
+            if not ok:
+                if scope["method"] == "GET" and "text/html" in headers.get("accept", ""):
+                    answer = HTMLResponse(access.PAGE, 401)
+                else:
+                    answer = JSONResponse({"ok": False, "detail": problem, "error": {"message": problem, "code": status, "type": "authentication_error"}}, status)
+                answer.headers["Cache-Control"] = "no-store"
+                return await answer(scope, receive, send)
+            scope["login_ok"] = True
+        await self.app(scope, receive, send)
+
+
+app.add_middleware(PasswordGate)
+app.add_middleware(SameSiteOnly)            # the last one added looks first
 
 _loaded: dict[str, tuple] = {}      # name -> (tokenizer, model)
 _load_lock = threading.Lock()
@@ -563,6 +605,90 @@ def list_models():
     }
 
 
+# ---------- who can use this server ----------
+@app.post("/login")
+async def login(request: Request):
+    client = access.sender(request.client.host if request.client else "")
+    try:
+        password = json.loads(await _body(request, 4096))["password"]
+        ok = access.needed() and isinstance(password, str) and await run_in_threadpool(access.right, password, client)
+    except (ValueError, KeyError, TypeError):
+        ok = False
+    except access.Refused as exc:
+        return JSONResponse({"ok": False, "error": str(exc)}, 429)
+    if not ok:
+        log("access", f"wrong password from {client}")
+        return JSONResponse({"ok": False, "error": "That password is not right"}, 401)
+    answer = JSONResponse({"ok": True})
+    https = "https" in (request.url.scheme, request.headers.get("x-forwarded-proto"))
+    answer.set_cookie(access.COOKIE, await run_in_threadpool(access.new_login), max_age=access.DAYS * 86400,
+                      httponly=True, samesite="strict", secure=https)
+    log("access", f"login from {client}")
+    return answer
+
+
+@app.post("/logout")
+def logout(request: Request):
+    access.log_out(request.scope.get("login", ""))
+    answer = JSONResponse({"ok": True})
+    answer.delete_cookie(access.COOKIE)
+    return answer
+
+
+def _saved_address() -> str:
+    try:
+        return (Path(__file__).parent / "listen-address").read_text().strip() or "127.0.0.1"
+    except OSError:
+        return "127.0.0.1"
+
+
+@app.get("/access")
+def access_state(request: Request):
+    return {"ok": True, "password": access.needed(), "open": HOST not in LOCAL_NAMES,
+            "open_next": (os.environ.get("HOST") or _saved_address()) not in LOCAL_NAMES,
+            "at_computer": request.scope["at_computer"], "port": request.scope["server"][1],
+            "addresses": [f"http://{a}:{request.scope['server'][1]}" for a in _addresses()]}
+
+
+def _addresses() -> list[str]:
+    """This computer's addresses on its networks."""
+    try:
+        rows = json.loads(_run(["ip", "-j", "-4", "addr", "show", "up", "scope", "global"]) or "[]")
+        return [a["local"] for r in rows for a in r.get("addr_info", []) if not r["ifname"].startswith(("docker", "podman", "veth", "br-", "virbr"))]
+    except (ValueError, KeyError, TypeError):
+        return []
+
+
+class Access(BaseModel):
+    password: str | None = None
+    remove: StrictBool = False
+    open: StrictBool | None = None
+
+
+@app.post("/access")
+def change_access(change: Access, request: Request):
+    """Set or remove the password, or choose whether other devices can connect after the next restart."""
+    if not request.scope["at_computer"]:
+        raise HTTPException(status_code=403, detail="This can only be changed on the computer itself")
+    try:
+        if change.password is not None:
+            access.set_password(change.password)
+            log("access", "a new password was set")
+        elif change.remove:
+            if HOST not in LOCAL_NAMES or _saved_address() not in LOCAL_NAMES:
+                raise access.Refused("Close Studio to other devices and restart it first")
+            access.remove()
+            log("access", "the password was removed")
+        elif change.open is not None:
+            if change.open and not access.needed():
+                raise access.Refused("Set a password first")
+            (Path(__file__).parent / "listen-address").write_text("0.0.0.0\n" if change.open else "127.0.0.1\n")
+            log("access", f"after a restart, other devices {'can' if change.open else 'cannot'} connect")
+    except access.Refused as exc:
+        return {"ok": False, "error": str(exc)}
+    return access_state(request)
+
+
 # ---------- saved chats and attached files ----------
 async def _body(request: Request, largest: int) -> bytes:
     data = bytearray()
@@ -574,8 +700,9 @@ async def _body(request: Request, largest: int) -> bytes:
 
 
 def _chat_owner(request: Request) -> None:
-    client = request.client.host if request.client else ""
-    if not chats.allowed(client, request.url.hostname or "", request.headers.get("x-chat-code", "")):
+    if request.scope.get("login_ok") or request.scope.get("at_computer"):
+        return
+    if not chats.allowed("", request.url.hostname or "", request.headers.get("x-chat-code", "")):
         raise HTTPException(status_code=403, detail="The chat code is needed on this device")
 
 
@@ -583,7 +710,7 @@ def _chat_owner(request: Request) -> None:
 def chat_list(request: Request):
     _chat_owner(request)
     # The code is only of use when other devices can reach this server.
-    return {"ok": True, "chats": chats.listing(), "code": None if HOST in LOCAL_NAMES else chats.code()}
+    return {"ok": True, "chats": chats.listing(), "code": None if HOST in LOCAL_NAMES or access.needed() else chats.code()}
 
 
 @app.post("/chats/search")          # POST, so that the words do not end up in the server's log

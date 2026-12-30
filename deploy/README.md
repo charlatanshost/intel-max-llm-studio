@@ -10,8 +10,8 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now local-llm-xpu
 ```
 
-The server only accepts connections from the same computer. To open it to your whole network, put `0.0.0.0` in
-`server/listen-address` and restart it. It has no login, so only do this on a network you trust.
+The server only accepts connections from the same computer. To open it to other devices, set a password on the
+Developer page and choose "Let other devices connect" there, then restart it.
 
 ## Card temperatures (optional)
 
