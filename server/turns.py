@@ -12,28 +12,30 @@ from contextlib import contextmanager
 class Turns:
     def __init__(self):
         self._changed = threading.Condition()
-        self._active = 0            # chats being answered
+        self._active = {}           # model -> chats being answered
         self._waiting = 0           # chats waiting for their turn
         self._alone = False         # a task has the model to itself
         self._alone_waiting = 0
 
     @contextmanager
-    def chat(self, limit: int = 1):
-        """One chat, next to at most `limit` - 1 others. May be left from another thread."""
+    def chat(self, limit: int = 1, model=None):
+        """One chat, next to at most `limit` - 1 others with the same model. May be left from another thread."""
         with self._changed:
             self._waiting += 1
             try:
                 # Tasks that need the model alone go first, or new chats could keep them waiting forever.
                 self._changed.wait_for(
-                    lambda: not self._alone and not self._alone_waiting and self._active < max(1, limit))
-                self._active += 1
+                    lambda: not self._alone and not self._alone_waiting and self._active.get(model, 0) < max(1, limit))
+                self._active[model] = self._active.get(model, 0) + 1
             finally:
                 self._waiting -= 1
         try:
             yield
         finally:
             with self._changed:
-                self._active -= 1
+                self._active[model] -= 1
+                if not self._active[model]:
+                    del self._active[model]
                 self._changed.notify_all()
 
     @contextmanager
@@ -54,4 +56,4 @@ class Turns:
 
     def counts(self) -> dict:
         with self._changed:
-            return {"active": self._active, "waiting": self._waiting}
+            return {"active": sum(self._active.values()), "waiting": self._waiting}

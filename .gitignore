@@ -18,4 +18,5 @@ __pycache__/
 # Written while the app runs.
 /server/speed-checks.json
 /server/memory-settings.json
-/server/llama-server.control*
+/server/llama-server*.control*
+/server/swarm-teams.json

@@ -138,6 +138,8 @@
   .agent .st { font-size: 12px; color: var(--muted); } .agent .st.bad { color: var(--bad); }
   .agent .body { max-height: 260px; overflow: auto; margin-top: 8px; font-size: 13px; } .live { white-space: pre-wrap; }
   .agent details { font-size: 12.5px; color: var(--muted); } .agent details div { white-space: pre-wrap; } .agent summary { cursor: pointer; }
+  #s_roles { border: 1px solid var(--line); border-radius: 8px; padding: 14px; margin: 10px 0; } #s_roles h2 { margin-top: 18px; } #s_roles .part select { width: 240px; flex: none; }
+  .part b { flex: 1; align-self: center; font-weight: 600; }
   .part { display: grid; gap: 6px; margin-bottom: 12px; } .part > div { display: flex; gap: 8px; } .part textarea { resize: vertical; }
   .ctxpick { font-size: 12.5px; color: var(--muted); display: flex; align-items: center; gap: 8px; margin-top: 6px; } .ctxpick select { width: auto; }
   details.speed { font-size: 12.5px; color: var(--muted); margin-top: 4px; } details.speed summary { cursor: pointer; } details.speed p { margin: 8px 0; } details.speed table { font-variant-numeric: tabular-nums; }
@@ -186,16 +188,19 @@
 
   <section id="swarm" class="page" hidden><div>
     <h1>Swarm</h1>
-    <p class="muted">Several agents work on one job with the loaded model. A planner splits the job, workers do the parts at the same time, and a checker writes the final answer. A reviewer can look for wrong sums and contradictions first.</p>
+    <p class="muted">Several agents work on one job. A planner splits the job, workers do the parts, and a checker writes the final answer. A reviewer can look for wrong sums and contradictions first.</p>
     <textarea id="s_job" rows="5" placeholder="Describe the job, for example: Compare four ways to heat a small workshop, with costs, risks and a recommendation" aria-label="The job"></textarea>
     <div id="s_opts">
+      <label>Team <select id="s_team"></select></label> <button id="s_edit">Edit roles</button>
       <label>Up to <select id="s_n"></select> workers</label>
+      <label>working <select id="s_turn"><option value="">side by side</option><option value="1">one at a time</option></select></label>
       <label><input type="checkbox" id="s_check"> Show me the plan first</label>
       <label><input type="checkbox" id="s_review"> Look for mistakes first (slower)</label>
       <label id="s_thinkrow"><input type="checkbox" id="s_think"> Think before answering (slower)</label>
       <button class="pri" id="s_go">Run</button>
     </div>
     <p class="note" id="s_hint" hidden></p>
+    <div id="s_roles" hidden></div>
     <div id="s_out"></div>
   </div></section>
   <section id="card" class="page" hidden><div>
@@ -439,7 +444,7 @@ function show(t) {
   tab = t; location.hash = t;
   for (const s of document.querySelectorAll('main > section')) s.hidden = s.id !== t;
   for (const b of document.querySelectorAll('nav button')) b.dataset.tab === t ? b.setAttribute('aria-current', 'page') : b.removeAttribute('aria-current');
-  if (t === 'swarm') renderSwarm();
+  if (t === 'swarm') { renderSwarm(); getTeams(); }
   if (t === 'dev') { refreshDev(); refreshHw(); }
   if (t === 'card') refreshCard();
   if (t === 'discover' && !$('results').children.length) suggested();
@@ -456,14 +461,14 @@ async function tick() {
 }
 function renderStatus() {
   const s = stats, l = s.loading, up = s.loaded[0];
-  $('pdot').className = 'dot' + (l ? ' busy' : up && up === picked ? ' on' : '');
+  $('pdot').className = 'dot' + (l ? ' busy' : up && s.loaded.includes(picked) ? ' on' : '');
   const times = recall('studio.times', {});
   $('pname').textContent = l ? `${l.name}: ${l.phase === 'warmup' ? 'warming up' : 'loading weights'}, ${Math.round(l.elapsed)}s`
-    : picked ? picked + (up === picked ? '' : ' (not loaded)') : s.models.length ? 'Select a model to load' : 'No models installed';
+    : picked ? picked + (s.loaded.includes(picked) ? '' : ' (not loaded)') : s.models.length ? 'Select a model to load' : 'No models installed';
   $('pbar').style.width = l ? Math.min(96, 100 * l.elapsed / (times[l.name] || (loadsFast(l.name) ? 15 : 90))) + '%' : '0';
-  $('eject').hidden = !up || !!l; $('eject').title = up ? 'Unload ' + up : '';
+  $('eject').hidden = !up || !!l; $('eject').title = up ? 'Unload ' + s.loaded.join(' and ') : '';
   const c = s.checking;
-  $('f_state').textContent = l ? 'Loading' : up ? up + ' ready' + (c && c.name === up ? `, checking speed ${Math.round(100 * c.done / c.total)}% (you can chat)` : '') : 'No model loaded';
+  $('f_state').textContent = l ? 'Loading' : up ? s.loaded.join(' and ') + ' ready' + (c && c.name === up ? `, checking speed ${Math.round(100 * c.done / c.total)}% (you can chat)` : '') : 'No model loaded';
   const many = s.chats && s.chats.active > 1 ? `${s.chats.active} chats at once` + (s.chats.waiting ? `, ${s.chats.waiting} waiting` : '') + '. ' : '';
   $('f_speed').textContent = many + (s.throughput.last?.tok_s ? `Last reply ${s.throughput.last.tok_s} tok/s` : '');
   $('f_disk').textContent = gb(s.disk_free) + ' disk free';
@@ -472,11 +477,14 @@ function renderStatus() {
   if (tab === 'models') renderModels();
   swarmHint();
 }
+function sizeOk(name) {
+  const size = stats.models.find(m => m.name === name)?.size || 0;
+  return !(stats.mglru && size > .4 * stats.ram && !confirm(`${name} is large, and a Linux memory setting called MGLRU is on. On our test machine that combination crashed the whole computer while loading.\n\nTo turn it off until the next restart, press Cancel and run this in a terminal:\necho 0 | sudo tee /sys/kernel/mm/lru_gen/enabled\n\nLoad it anyway?`));
+}
 async function load(name) {
   if (stats.loading) return toast(`${stats.loading.name} is still loading.`);
   if (runs.size || sw.ctl) return toast('Stop the running replies before switching models.');
-  const size = stats.models.find(m => m.name === name)?.size || 0;
-  if (stats.mglru && size > .4 * stats.ram && !confirm(`${name} is large, and a Linux memory setting called MGLRU is on. On our test machine that combination crashed the whole computer while loading.\n\nTo turn it off until the next restart, press Cancel and run this in a terminal:\necho 0 | sudo tee /sys/kernel/mm/lru_gen/enabled\n\nLoad it anyway?`)) return;
+  if (!sizeOk(name)) return;
   picked = name; store('studio.model', name); $('pickdlg').close();
   stats.loading = {name, phase: 'weights', elapsed: 0}; renderStatus();
   try {
@@ -491,7 +499,7 @@ async function eject(name) {
   try { const d = await post('/admin/unload', {name}); if (!d.ok) toast(d.error); } catch (e) { toast(e.message); }
   await tick();
 }
-$('eject').onclick = () => eject(stats.loaded[0]);
+$('eject').onclick = async () => { for (const n of [...stats.loaded]) await eject(n); };
 function openPicker() { if (!stats) return; $('pickq').value = ''; renderPick(); if (!$('pickdlg').open) $('pickdlg').showModal(); $('pickq').focus(); }
 function renderPick() {
   const q = $('pickq').value.toLowerCase();
@@ -857,7 +865,7 @@ function chatsPicker(m) {
   if (m.engine !== 'llama.cpp') return null;
   const s = h('select', {onchange: async () => {
     const d = await post('/admin/memory', {name: m.name, chats: s.value});
-    toast(!d.ok ? d.error : m.loaded ? 'Saved. Eject and load the model again to use it.' : 'Saved. Used when the model loads.'); tick(); }},
+    toast(!d.ok ? d.error : m.loaded || stats.loading?.name === m.name ? 'Saved. Eject and load the model again to use it.' : 'Saved. Used when the model loads.'); tick(); }},
     ...[1, 2, 4, 8].map(n => h('option', {value: n, textContent: n === 1 ? '1, fastest for a single chat' : `${n}, each gets 1/${n} of the context`})));
   s.value = m.chats_choice || 1;
   return h('label', {className: 'ctxpick', title: 'How many chats or programs the model answers at the same time. With more than one, draft models are not used.'}, 'Chats at once', s);
@@ -1029,23 +1037,94 @@ $('savedef').onclick = async () => {
 const sw = {ctl: null, job: '', tasks: [], agents: {}, asking: false, note: '', error: '', end: null, ...recall('studio.swarm', {})};
 const opts = recall('studio.swarmopts', {});
 $('s_n').append(...[2, 3, 4, 6, 8].map(n => h('option', {value: n, textContent: n})));
-$('s_n').value = opts.n || 4; $('s_check').checked = !!opts.check; $('s_review').checked = opts.review !== false; $('s_think').checked = !!opts.think; $('s_job').value = sw.job;
-for (const k of ['s_n', 's_check', 's_review', 's_think']) $(k).onchange = () => { store('studio.swarmopts', {n: +$('s_n').value, check: $('s_check').checked, review: $('s_review').checked, think: $('s_think').checked}); swarmHint(); };
+$('s_n').value = opts.n || 4; $('s_check').checked = !!opts.check; $('s_review').checked = opts.review !== false; $('s_think').checked = !!opts.think; $('s_job').value = sw.job; $('s_turn').value = opts.turn || '';
+const keep = () => { store('studio.swarmopts', {n: +$('s_n').value, check: $('s_check').checked, review: $('s_review').checked, think: $('s_think').checked, turn: $('s_turn').value, team: opts.team || ''}); swarmHint(); };
+for (const k of ['s_n', 's_check', 's_review', 's_think', 's_turn']) $(k).onchange = keep;
+
+/* Teams are saved on the computer. `team` is the one in use, with changes that are not saved yet. */
+let teams = null, team = null;
+const noRole = () => ({name: '', instructions: '', model: ''});
+const blankTeam = () => ({name: '', roles: [], planner: noRole(), worker: noRole(), reviewer: noRole(), checker: noRole()});
+const example = () => ({...blankTeam(), name: 'My team', roles: [
+  {name: 'Researcher', instructions: 'Give facts, numbers and options. Say how sure you are of each.', model: ''},
+  {name: 'Practical expert', instructions: 'Explain what to do, step by step, with materials, time and cost.', model: ''},
+  {name: 'Critic', instructions: 'Look for risks, weak points and what people usually forget.', model: ''}]});
+async function getTeams() {
+  if (teams) return;
+  try { teams = (await get('/swarm/teams')).teams; } catch { return; }
+  pickTeam(opts.team || '');
+}
+function pickTeam(name) {
+  team = structuredClone(teams.find(t => t.name === name)) || blankTeam();
+  opts.team = team.name; keep(); listTeams(); renderRoles();
+}
+function listTeams() {
+  $('s_team').replaceChildren(h('option', {value: '', textContent: 'Automatic, no roles'}), ...teams.map(t => h('option', {value: t.name, textContent: t.name})), h('option', {value: '\n', textContent: 'New team…'}));
+  $('s_team').value = opts.team || '';
+}
+$('s_team').onchange = () => {
+  if ($('s_team').value !== '\n') return pickTeam($('s_team').value);
+  team = example(); for (let n = 2; teams.some(t => t.name === team.name); n++) team.name = 'My team ' + n;
+  $('s_roles').hidden = false; renderRoles();
+};
+$('s_edit').onclick = () => { if (!team) return; $('s_roles').hidden = !$('s_roles').hidden; renderRoles(); };
+function renderRoles() {
+  $('s_edit').textContent = $('s_roles').hidden ? 'Edit roles' : 'Hide roles';
+  if ($('s_roles').hidden || !stats) return;
+  const names = stats.models.filter(m => m.engine === 'llama.cpp').map(m => m.name);
+  const modelOf = r => { const s = h('select', {ariaLabel: 'Model for ' + (r.name || 'this role'), onchange: () => { r.model = s.value; swarmHint(); }},
+      h('option', {value: '', textContent: 'Model chosen at the top'}), ...[...new Set([...names, r.model])].filter(Boolean).map(n => h('option', {value: n, textContent: n + (names.includes(n) ? '' : ' (not installed)')}))); s.value = r.model; return s; };
+  const what = (r, hint) => h('textarea', {value: r.instructions, rows: 2, maxLength: 4000, placeholder: hint, ariaLabel: 'Instructions for ' + (r.name || 'this role'), oninput: e => r.instructions = e.target.value});
+  const worker = r => h('div', {className: 'part'}, h('div', {}, h('input', {value: r.name, maxLength: 60, placeholder: 'Role, for example Programmer', ariaLabel: 'Role', oninput: e => r.name = e.target.value}), modelOf(r),
+    h('button', {textContent: 'Remove', onclick: () => { team.roles.splice(team.roles.indexOf(r), 1); renderRoles(); swarmHint(); }})), what(r, 'What this role does and how'));
+  const fixed = (key, title, hint) => h('div', {className: 'part'}, h('div', {}, h('b', {textContent: title}), modelOf(team[key])), what(team[key], hint));
+  const saved = team.name;
+  const name = h('input', {value: team.name, maxLength: 60, placeholder: 'Name, to save this team', ariaLabel: 'Team name', oninput: e => team.name = e.target.value});
+  $('s_roles').replaceChildren(
+    h('p', {className: 'muted', textContent: 'The planner gives each part of the job to the role that suits it best. Without roles it decides everything itself. Roles can use different models if these fit on the card together.'}),
+    h('h2', {textContent: 'Workers'}), ...team.roles.map(worker), ...(team.roles.length ? [] : [fixed('worker', 'All workers', 'Extra instructions for every worker (optional)')]),
+    h('button', {textContent: 'Add a role', disabled: team.roles.length >= 8, onclick: () => { team.roles.push(noRole()); renderRoles(); }}),
+    h('h2', {textContent: 'The others'}), fixed('planner', 'Planner', 'Extra instructions (optional)'), fixed('reviewer', 'Reviewer', 'Extra instructions (optional)'), fixed('checker', 'Checker, writes the final answer', 'Extra instructions, for example the style or language (optional)'),
+    h('div', {className: 'inline'}, name, h('button', {className: 'pri', textContent: 'Save team', onclick: saveTeam}),
+      teams.some(t => t.name === saved) && h('button', {textContent: 'Delete team', onclick: async () => {
+        if (!confirm(`Delete the team "${saved}"?`)) return;
+        const d = await post('/swarm/teams/delete', {name: saved}); if (d.teams) { teams = d.teams; pickTeam(''); } else toast(d.error); }})));
+}
+async function saveTeam() {
+  if (!team.name.trim()) return toast('Give the team a name first.');
+  if (team.roles.some(r => !r.name.trim())) return toast('Give every role a name, or remove it.');
+  if (new Set(team.roles.map(r => r.name.trim())).size < team.roles.length) return toast('Two roles have the same name.');
+  const r = await fetch('/swarm/teams', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(team)}), d = await r.json();
+  if (!r.ok) return toast(d.detail || 'The team was not saved.');
+  teams = d.teams; pickTeam(team.name.trim().replace(/\s+/g, ' ')); toast('Team saved');
+}
+// The models this swarm needs: {name: agents that may ask it at the same time}
+function swarmModels() {
+  const top = picked, n = $('s_turn').value ? 1 : +$('s_n').value, out = {};
+  if (!team) return top ? {[top]: n} : {};
+  for (const r of [team.planner, team.checker, ...($('s_review').checked ? [team.reviewer] : [])]) out[r.model || top] ??= 1;
+  for (const r of team.roles.length ? team.roles : [team.worker]) out[r.model || top] = n;
+  return out;
+}
 const fresh = () => ({state: 'wait', text: ''});
 function swarmHint() {
   if (!stats) return;
-  const m = model(), n = +$('s_n').value, p = $('s_hint');
-  $('s_thinkrow').hidden = !m?.can_toggle_thinking;
-  const at = m ? (m.loaded ? m.chats : m.chats_choice) || 1 : 0, want = n > 4 ? 8 : n > 2 ? 4 : 2;
-  const text = sw.ctl ? '' : !m ? 'Choose a model at the top first.' : m.engine !== 'llama.cpp' ? 'A swarm needs a compressed (GGUF) model. This one is full size.'
-    : at < Math.min(n, want) ? `${m.name} answers ${at === 1 ? 'one chat' : at + ' chats'} at a time, so ${at === 1 ? 'the workers take turns' : 'some workers have to wait'}.` : '';
+  const need = swarmModels(), names = Object.keys(need), many = names.length > 1, p = $('s_hint');
+  const list = names.map(n => stats.models.find(m => m.name === n)), m = list[0];
+  $('s_thinkrow').hidden = !list.some(m => m?.can_toggle_thinking);
+  const n = many ? 1 : need[names[0]], at = m && !many ? (m.loaded ? m.chats : m.chats_choice) || 1 : 0, want = n > 4 ? 8 : n > 2 ? 4 : n;
+  const gone = names.find((n, i) => !list[i]), full = list.find(m => m && m.engine !== 'llama.cpp');
+  const slow = !!at && at < Math.min(n, want);
+  const text = sw.ctl ? '' : names.includes('null') || !names.length ? 'Choose a model at the top first.' : gone ? `${gone} is not installed.` : full ? `A swarm needs compressed (GGUF) models. ${full.name} is full size.`
+    : slow ? `${m.name} answers ${at === 1 ? 'one chat' : at + ' chats'} at a time, so ${at === 1 ? 'the workers take turns' : 'some workers have to wait'}.`
+    : many && !list.every(m => m.loaded) ? `Loads ${names.join(' and ')} together, ${gb(list.reduce((t, m) => t + m.size, 0))} without their contexts.` : '';
   if (p.dataset.text === text + want) return;
   p.dataset.text = text + want; p.hidden = !text;
-  p.replaceChildren(text, text && at && m.engine === 'llama.cpp' ? h('button', {textContent: `Set to ${want} at once`, onclick: async () => {
+  p.replaceChildren(text, slow ? h('button', {textContent: `Set to ${want} at once`, onclick: async () => {
     if (runs.size || sw.ctl) return toast('Stop the running replies first.');
     const again = m.loaded, d = await post('/admin/memory', {name: m.name, chats: want});
     if (!d.ok) return toast(d.error);
-    if (again) { await eject(m.name); await load(m.name); } else { toast('Saved. Used when the model loads.'); tick(); }
+    if (again) { await eject(m.name); await load(m.name); } else { toast(stats.loading?.name === m.name ? 'Saved. Eject and load the model again to use it.' : 'Saved. Used when the model loads.'); tick(); }
   }}) : '');
 }
 function agentState(a) {
@@ -1066,10 +1145,14 @@ function agentCard(id, title, task) {
   a.paint();
   return box;
 }
+function roleOf(t) {
+  const s = h('select', {ariaLabel: 'Role', onchange: () => t.role = s.value}, ...sw.team.roles.map(r => h('option', {value: r.name, textContent: r.name})));
+  s.value = t.role ||= sw.team.roles[0].name; return s;
+}
 function planEditor() {
   const list = h('div', {}), row = t => h('div', {className: 'part'},
     h('div', {}, h('input', {value: t.title, ariaLabel: 'Title', oninput: e => t.title = e.target.value}), h('button', {textContent: 'Remove', onclick: () => { sw.tasks.splice(sw.tasks.indexOf(t), 1); renderSwarm(); }})),
-    h('textarea', {value: t.task, rows: 3, ariaLabel: 'Instructions', oninput: e => t.task = e.target.value}));
+    sw.team?.roles.length && roleOf(t), h('textarea', {value: t.task, rows: 3, ariaLabel: 'Instructions', oninput: e => t.task = e.target.value}));
   list.append(...sw.tasks.map(row));
   return h('div', {}, h('h2', {textContent: 'The plan'}), h('p', {className: 'muted', textContent: 'Change anything you like, then start the workers. They cannot see each other\'s work.'}), list,
     h('button', {textContent: 'Add a part', disabled: sw.tasks.length >= 8, onclick: () => { sw.tasks.push({title: '', task: ''}); renderSwarm(); }}), ' ',
@@ -1092,8 +1175,8 @@ function renderSwarm() {
         ...(f.state === 'done' ? [h('button', {className: 'bare', textContent: 'Copy', onclick: () => copy(f.text)}), h('button', {className: 'bare', textContent: 'Continue as a chat', onclick: swarmChat})] : []), st));
     }
     if (sw.agents.review) out.push(h('h2', {textContent: 'Review'}), h('div', {className: 'agents'}, agentCard('review', 'What the reviewer found')));
-    if (sw.tasks.length) out.push(h('h2', {textContent: 'Workers'}), h('div', {className: 'agents'}, ...sw.tasks.map((t, i) => agentCard(i, t.title, t.task))));
-    else if (sw.agents.plan && sw.ctl) out.push(h('h2', {textContent: 'Planner'}), h('p', {className: 'muted', textContent: stats?.loaded.includes(picked) ? 'Splitting the job into parts…' : 'Loading the model first…'}));
+    if (sw.tasks.length) out.push(h('h2', {textContent: 'Workers'}), h('div', {className: 'agents'}, ...sw.tasks.map((t, i) => agentCard(i, (t.role ? t.role + ': ' : '') + t.title, t.task))));
+    else if (sw.agents.plan && sw.ctl) out.push(h('h2', {textContent: 'Planner'}), h('p', {className: 'muted', textContent: stats && Object.keys(swarmModels()).every(n => stats.loaded.includes(n)) ? 'Splitting the job into parts…' : 'Loading the model first…'}));
   }
   $('s_out').replaceChildren(...out);
 }
@@ -1121,18 +1204,26 @@ function swarmEvent(e) {
   }
 }
 async function runSwarm(tasks = null) {
-  const job = $('s_job').value.trim(), m = model();
+  const job = $('s_job').value.trim(), names = Object.keys(swarmModels());
   if (!job) { $('s_job').focus(); return toast('Describe the job first.'); }
-  if (!m) return openPicker();
-  if (m.engine !== 'llama.cpp') return toast('A swarm needs a compressed (GGUF) model.');
-  if (!m.loaded) { await load(m.name); if (!model()?.loaded) return; }
+  if (!names.length || names.includes('null')) return openPicker();
+  const list = names.map(n => stats.models.find(m => m.name === n));
+  if (list.some(m => !m)) return toast('A model of this team is not installed.');
+  if (list.some(m => m.engine !== 'llama.cpp')) return toast('A swarm needs compressed (GGUF) models.');
+  if (team?.roles.some(r => !r.name.trim())) return toast('Give every role a name, or remove it.');
+  if (!list.every(m => m.loaded)) {
+    if (stats.loading) return toast(`${stats.loading.name} is still loading.`);
+    if (runs.size) return toast('Stop the running replies before switching models.');
+    if (names.length === 1) { const top = picked; await load(names[0]); if (!stats.loaded.includes(names[0])) return; picked = top; }
+    else if (!names.every(sizeOk)) return;
+  }
   const only = !tasks && $('s_check').checked, ctl = new AbortController();
-  Object.assign(sw, {ctl, job, model: m.name, tasks: tasks || [], agents: tasks ? {} : {plan: fresh()}, asking: false, note: '', error: '', end: null});
+  Object.assign(sw, {ctl, job, model: names.length === 1 ? names[0] : team.checker.model || picked, team: structuredClone(team), tasks: tasks || [], agents: tasks ? {} : {plan: fresh()}, asking: false, note: '', error: '', end: null});
   renderSwarm();
   let last = '';
   try {
     const r = await fetch('/swarm', {method: 'POST', signal: ctl.signal, headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({model: m.name, job, workers: tasks ? 8 : +$('s_n').value, tasks, plan_only: only, thinking: $('s_think').checked, review: $('s_review').checked})});
+      body: JSON.stringify({model: picked || names[0], team, in_turn: !!$('s_turn').value, job, workers: tasks ? 8 : +$('s_n').value, tasks, plan_only: only, thinking: $('s_think').checked, review: $('s_review').checked})});
     if (!r.ok) throw new Error((await r.json().catch(() => ({}))).detail || r.statusText);
     const rd = r.body.getReader(), dec = new TextDecoder(); let buf = '';
     for (;;) {
@@ -1146,7 +1237,7 @@ async function runSwarm(tasks = null) {
   for (const a of Object.values(sw.agents)) { clearTimeout(a.timer); a.timer = 0; if (a.state === 'run' || a.state === 'wait') a.state = 'stopped'; }
   sw.ctl = null; sw.asking = only && last === 'plan' && !sw.error;
   renderSwarm(); tick();
-  store('studio.swarm', {job, model: sw.model, tasks: sw.tasks, asking: sw.asking, note: sw.note, error: sw.error, end: sw.end,
+  store('studio.swarm', {job, model: sw.model, team: sw.team, tasks: sw.tasks, asking: sw.asking, note: sw.note, error: sw.error, end: sw.end,
     agents: Object.fromEntries(Object.entries(sw.agents).map(([k, {paint, timer, ...a}]) => [k, a]))});
 }
 $('s_go').onclick = () => sw.ctl ? sw.ctl.abort() : runSwarm();

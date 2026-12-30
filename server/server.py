@@ -288,7 +288,7 @@ def _chat_turn(engine=None):
     """Holds a place at the model for one chat. The speed check stays out of the way meanwhile."""
     global _last_chat
     try:
-        with _turns.chat(getattr(engine, "chats", 1)):
+        with _turns.chat(getattr(engine, "chats", 1), engine):
             yield
     finally:
         _last_chat = time.time()
@@ -352,8 +352,59 @@ def _unload_locked(name: str) -> None:
         log("model", f"unloaded {name}")
 
 
+def _load_locked(name: str, path: Path, **choice):
+    """Load a model next to those that are loaded already. Caller holds _load_lock."""
+    t_load = time.time()
+    _loading.update(name=name, phase="weights", started=t_load)
+    try:
+        _loaded[name] = _load(name, str(path), **choice)
+    except Exception as exc:
+        torch.xpu.empty_cache()
+        log("error", f"loading {name} failed: {exc}")
+        raise HTTPException(status_code=500, detail=f"could not load {name}: {exc}") from exc
+    finally:
+        _loading.clear()
+    log("model", f"loaded {name} in {time.time() - t_load:.0f}s")
+    return _loaded[name]
+
+
+def get_models(wanted: dict[str, int]) -> dict:
+    """Load several GGUF models side by side. `wanted` has how many chats each has to answer at once;
+    a context or a smaller number chosen on the Models page is used instead."""
+    if len(wanted) == 1:
+        name = next(iter(wanted))
+        return {name: get_model(name)}
+
+    def ready():
+        got = {n: _loaded.get(n) for n in wanted}
+        return got if all(isinstance(e, gguf_engine.Engine) and e.alive() for e in got.values()) else None
+
+    if got := ready():
+        return got
+    with _turns.alone(), _load_lock:
+        if got := ready():
+            return got
+        models, memory = discover(), memory_plan.settings()
+        # A model loaded alone may have taken all of the card for its context, so start again.
+        for other in list(_loaded):
+            _unload_locked(other)
+        try:
+            for i, name in enumerate(sorted(wanted, key=lambda n: -dir_size(models[n]))):
+                need = next(c for c in memory_plan.CHATS if c >= min(wanted[name], 8))
+                chats = min(memory["chats"].get(name, need), need)      # places nobody uses would cost memory
+                _load_locked(name, models[name], chats=chats, log_name=f"llama-server{f'-{i + 1}' if i else ''}.log",
+                             context=memory["context"].get(name) or (8192 * chats if chats > 1 else 16384))
+        except HTTPException as exc:
+            for name in wanted:
+                _unload_locked(name)
+            raise HTTPException(status_code=500, detail=f"{exc.detail.rstrip('.')}. The swarm needs {' and '.join(sorted(wanted))} on "
+                                "the card together. Choose a smaller model for some roles, or set a shorter context or fewer "
+                                "chats at once under Models.") from exc
+        return {n: _loaded[n] for n in wanted}
+
+
 def get_model(name: str):
-    """Load `name`, keeping exactly one model resident (switching evicts)."""
+    """Load `name` alone (this unloads others), or use it if it is loaded."""
     def current():
         entry = _loaded.get(name)
         # A llama-server that died is started again rather than reused.
@@ -371,20 +422,9 @@ def get_model(name: str):
         models = discover()
         if name not in models:
             raise HTTPException(status_code=404, detail=f"unknown model {name!r}")
-        path = str(models[name])
-        t_load = time.time()
-        _loading.update(name=name, phase="weights", started=t_load)
-        try:
-            _loaded[name] = _load(name, path)
-        except Exception as exc:
-            torch.xpu.empty_cache()
-            log("error", f"loading {name} failed: {exc}")
-            raise HTTPException(status_code=500,
-                                detail=f"could not load {name}: {exc}") from exc
-        finally:
-            _loading.clear()
-        log("model", f"loaded {name} in {time.time() - t_load:.0f}s")
-        entry = _loaded[name]
+        for other in list(_loaded):
+            _unload_locked(other)
+        entry = _load_locked(name, models[name])
         # Not with part of the model in system memory: the CPU's share would hide the differences.
         if isinstance(entry, gguf_engine.Engine) and os.environ.get("SPEED_CHECK") != "0" \
                 and not entry.system_bytes \
@@ -393,11 +433,9 @@ def get_model(name: str):
         return entry
 
 
-def _load(name: str, path: str):
+def _load(name: str, path: str, chats: int | None = None, context: int | None = None,
+          log_name: str = "llama-server.log"):
     """Read, place and warm one model. Caller holds _load_lock."""
-    for other in list(_loaded):
-        _unload_locked(other)
-
     if path.endswith(".gguf"):
         found = speedcheck.saved(Path(path), gguf_engine.SYCL_BIN) or {}
         memory = memory_plan.settings()
@@ -406,8 +444,8 @@ def _load(name: str, path: str):
         system_gb = 0 if _mglru() else memory["system_gb"]
         try:
             engine = gguf_engine.Engine(
-                Path(path), Path(__file__).parent / "llama-server.log", found.get("switches"),
-                memory["context"].get(name), system_gb, memory["chats"].get(name, 1))
+                Path(path), Path(__file__).parent / log_name, found.get("switches"),
+                context or memory["context"].get(name), system_gb, chats or memory["chats"].get(name, 1))
         except memory_plan.DoesNotFit as exc:
             if memory["system_gb"] and not system_gb:
                 raise RuntimeError(f"{exc} System memory is not used while the Linux setting MGLRU is on: "
@@ -1533,26 +1571,80 @@ class SwarmRequest(BaseModel):
     plan_only: bool = False
     thinking: bool = False
     review: bool = False                # look for mistakes before the final answer
+    team: dict | None = None            # roles, see swarm.clean_team
+    in_turn: bool = False               # one worker after the other
+
+
+TEAMS = Path(__file__).with_name("swarm-teams.json")
+_teams_lock = threading.Lock()
+
+
+def _teams() -> list[dict]:
+    try:
+        return [t for x in json.loads(TEAMS.read_text()) if (t := swarm.clean_team(x))["name"]]
+    except (OSError, ValueError, TypeError):
+        return []
+
+
+def _save_teams(teams: list[dict]) -> list[dict]:
+    tmp = TEAMS.with_suffix(".tmp")
+    tmp.write_text(json.dumps(teams, indent=1))
+    os.replace(tmp, TEAMS)
+    return teams
+
+
+@app.get("/swarm/teams")
+def swarm_teams():
+    return {"teams": _teams()}
+
+
+@app.post("/swarm/teams")
+def save_team(team: dict):
+    """Save a team, in place of one with the same name."""
+    team = swarm.clean_team(team)
+    if not team["name"]:
+        raise HTTPException(status_code=400, detail="Give the team a name")
+    with _teams_lock:
+        teams = _teams()
+        at = next((i for i, t in enumerate(teams) if t["name"] == team["name"]), len(teams))
+        if at >= 100:
+            raise HTTPException(status_code=400, detail="There are 100 teams already. Delete one first.")
+        teams[at:at + 1] = [team]
+        return {"teams": _save_teams(teams)}
+
+
+@app.post("/swarm/teams/delete")
+def delete_team(name: str):
+    with _teams_lock:
+        return {"teams": _save_teams([t for t in _teams() if t["name"] != name])}
 
 
 @app.post("/swarm")
 def run_swarm(req: SwarmRequest):
     """Several agents on one job (swarm.py). The events of all of them share one connection."""
-    found = discover()
-    if req.model not in found:
-        raise HTTPException(status_code=404, detail=f"unknown model {req.model!r}")
-    facts = describe(found[req.model])
-    if facts["engine"] != "llama.cpp":
-        raise HTTPException(status_code=400, detail=f"{req.model}: a swarm needs a compressed (GGUF) model")
-    name, engine = req.model, get_model(req.model)
+    found, team = discover(), swarm.clean_team(req.team)
+    wanted = swarm.models_of(team, req.model, 1 if req.in_turn else max(1, min(swarm.MOST, req.workers)), req.review)
+    facts = {}
+    for name in wanted:
+        if name not in found:
+            raise HTTPException(status_code=404, detail=f"unknown model {name!r}")
+        facts[name] = describe(found[name])
+        if facts[name]["engine"] != "llama.cpp":
+            raise HTTPException(status_code=400, detail=f"{name}: a swarm needs a compressed (GGUF) model")
+    engines = get_models(wanted)
 
-    def ask(messages, stop, max_tokens, schema):
+    def can_choose(name):
+        return bool(facts[name].get("can_toggle_thinking"))
+
+    def ask(messages, stop, max_tokens, schema, model):
+        name = model or req.model
+        engine = engines[name]
         with _chat_turn(engine):
             if stop.is_set():
                 return
             body = {"messages": messages, "max_tokens": max_tokens, "temperature": DEFAULTS["temperature"],
                     "top_p": DEFAULTS["top_p"], "reasoning_format": "auto", "return_progress": True}
-            if facts.get("can_toggle_thinking"):
+            if can_choose(name):
                 body["chat_template_kwargs"] = {"enable_thinking": req.thinking}
             if schema:
                 body["response_format"] = {"type": "json_schema", "json_schema": {"name": "plan", "schema": schema}}
@@ -1577,12 +1669,14 @@ def run_swarm(req: SwarmRequest):
                 reply.close()
 
     async def stream():
-        it = swarm.run(req.job, req.workers, engine.context, ask, engine.count, req.tasks, req.plan_only,
-                       req.thinking or not facts.get("can_toggle_thinking"), req.review)
+        contexts = {n: e.context for n, e in engines.items()}
+        it = swarm.run(req.job, req.workers, contexts.get(req.model) or min(contexts.values()), ask,
+                       lambda text: max(e.count(text) for e in engines.values()), req.tasks, req.plan_only,
+                       req.thinking or not all(map(can_choose, engines)), req.review, team, contexts, req.in_turn)
         try:
             async for event in iterate_in_threadpool(it):
                 if event["type"] in ("failed", "error"):
-                    log("error", f"swarm with {name}: {event['error']}")
+                    log("error", f"swarm with {' and '.join(engines)}: {event['error']}")
                 yield f"data: {json.dumps(event)}\n\n"
         finally:
             it.close()

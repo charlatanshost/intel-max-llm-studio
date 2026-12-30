@@ -194,8 +194,8 @@ class Engine:
         self.path = path
         # Speed settings found by speedcheck.py. The engine reads this file while it runs.
         self.switches = dict(switches or {})
-        self.control = log_path.with_name("llama-server.control")
-        self.steps_file = log_path.with_name("llama-server.control.steps")
+        self.control = log_path.with_suffix(".control")
+        self.steps_file = log_path.with_suffix(".control.steps")
         self.set_switches(self.switches)
         self.log_path = log_path
         self.chats = max(1, chats)              # answered at once

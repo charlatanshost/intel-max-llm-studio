@@ -27,7 +27,7 @@ engine = gguf_engine.Engine(path, Path("/tmp") / "swarm-card.log", found.get("sw
 places, now, most, lock = threading.Semaphore(chats), 0, 0, threading.Lock()
 
 
-def ask(messages, stop, max_tokens, schema):
+def ask(messages, stop, max_tokens, schema, model):
     global now, most
     with places:
         body = {"messages": messages, "max_tokens": max_tokens, "temperature": 0.7, "top_p": 0.9, "reasoning_format": "auto",

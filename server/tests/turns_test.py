@@ -41,6 +41,9 @@ for limit in (1, 2, 4, 8):
     most = 0
     run([chat(limit)] * 24)
     assert most == limit, (limit, most)
+# Each model has its own places.
+with turns.chat(1, "a"), turns.chat(1, "b"):
+    assert turns.counts() == {"active": 2, "waiting": 0}
 run([chat(4), alone] * 30)
 assert len(order) == 30 and turns.counts() == {"active": 0, "waiting": 0}
 

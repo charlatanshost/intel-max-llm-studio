@@ -351,6 +351,27 @@ wait for a place. The length of each result is limited so that the checker can r
 planner makes fewer parts when that context is short. A worker that fails does not stop the others: the checker is told what is missing.
 The workers only write text. They cannot use tools, files or the internet.
 
+A team gives the workers roles with their own instructions, and the planner gives each part to the role that suits it. The planner,
+reviewer and checker can have extra instructions too. Workers go side by side or one at a time. One at a time also works with a model
+that is loaded for a single chat, which then has the whole context and can use its draft model.
+
+Each role can use its own model. Studio then unloads what is loaded and loads the largest model first. Unless you chose a context
+under Models, a model with one agent gets 16,384 tokens, and one with several workers gets 8,192 for each. If they do not fit together,
+the swarm stops with a message before it starts. Two models at once have run
+once on the Max: Qwen4-35B-A3B planned, reviewed and wrote the final answer of the heater job, and Qwen3-8B did the work of three roles.
+
+| Step | Model | Time | Tokens |
+|---|---|---|---|
+| Loading both | | 89 s | |
+| Planner | Qwen4 | 13.7 s | 743 |
+| Four workers together | Qwen3-8B | 33.8 s | 5,161, about 150 tok/s in total |
+| Reviewer | Qwen4 | 30.4 s | 1,453 |
+| Checker | Qwen4 | 38.6 s | 1,880 |
+
+Together they used about 33 GB of the card, and at least 18 GB stayed free. The review found hourly costs that were ten times too low, a
+claim that electric heaters give off carbon monoxide, and two parts that recommended different heaters; the final answer had all of
+them right. It also said that the heat pump always costs less to run, which its own table contradicts.
+
 Two jobs on the Max with 4 workers (`server/tests/swarm_card.py`, one run each):
 
 | Model | Job | Planner | Four workers together | Checker | Total |

@@ -19,11 +19,11 @@ class Model:
     def __init__(self, parts=3, bad=(), plan=None, slow=0.02, answer="Result of {}"):
         self.parts, self.bad, self.plan, self.slow, self.answer = parts, bad, plan, slow, answer
         self.now = self.most = 0
-        self.lock, self.asked, self.stopped = threading.Lock(), [], 0
+        self.lock, self.asked, self.used, self.stopped = threading.Lock(), [], [], 0
 
-    def __call__(self, messages, stop, max_tokens, schema):
+    def __call__(self, messages, stop, max_tokens, schema, model=""):
         with self.lock:
-            self.now += 1; self.most = max(self.most, self.now); self.asked.append((messages, max_tokens, schema))
+            self.now += 1; self.most = max(self.most, self.now); self.asked.append((messages, max_tokens, schema)); self.used.append(model)
         try:
             text = messages[-1]["content"]
             if schema:
@@ -98,6 +98,40 @@ class NoReview(Model):
 
 m = NoReview(); ev, bad = go(m, review=True)
 assert not bad and ev[-1]["type"] == "end" and "reviewer" not in m.asked[-1][0][-1]["content"], "a failed review is left out"
+
+# Roles: the planner may only use these, and each asks its own model.
+TEAM = {"name": " My  team ", "roles": [{"name": "Cook", "instructions": "Use metric units.", "model": "small"}, {"name": "Critic"}, {"name": "Cook"},
+                                   {"name": " "}, 3], "planner": {"model": "large"}, "checker": {"model": "large", "instructions": "Write in Dutch."},
+        "worker": {"model": "third"}}
+team = swarm.clean_team(TEAM)
+assert team["name"] == "My team" and [r["name"] for r in team["roles"]] == ["Cook", "Critic"] and team["worker"]["model"] == "small"
+assert swarm.clean_team(team) == team and swarm.clean_team(None)["roles"] == [] and swarm.clean_team({"roles": 5, "planner": 5})["roles"] == []
+assert swarm.models_of(team, "main", 4, False) == {"large": 1, "small": 4, "main": 4}
+assert swarm.models_of(team, "main", 4, True) == {"large": 1, "main": 4, "small": 4}
+assert swarm.models_of(swarm.clean_team(None), "main", 4, True) == {"main": 4}
+plan = json.dumps({"tasks": [{"role": "Cook", "title": "P0", "task": "a"}, {"role": "Critic", "title": "P1", "task": "b"}, {"role": "Nobody", "title": "P2", "task": "c"}]})
+m = Model(plan=plan); ev, bad = go(m, team=TEAM, review=True, contexts={"small": 8192, "large": 16384})
+assert not bad and m.used[0] == "large" and sorted(m.used[1:4]) == ["", "small", "small"] and m.used[4:] == ["", "large"], (bad, m.used)
+assert m.asked[0][2]["properties"]["tasks"]["items"]["properties"]["role"]["enum"] == ["Cook", "Critic"] and "- Cook: Use metric" in m.asked[0][0][0]["content"]
+cook = next(a[0] for a in m.asked if "Your part: P0" in a[0][-1]["content"])
+assert "Your role: Cook." in cook[0]["content"] and "metric" in cook[0]["content"] and "Dutch" in m.asked[-1][0][0]["content"]
+assert [t.get("role") for t in next(e for e in ev if e["type"] == "plan")["tasks"]] == ["Cook", "Critic", ""]
+ev, bad = go(Model(plan="junk"), team=TEAM, contexts={"small": 8192, "large": 16384}); assert not bad
+m = Model(); ev, bad = go(m, in_turn=True); assert not bad and m.most == 1 and len(m.asked) == 5, "one after the other"
+assert [e["id"] for e in ev if e["type"] == "start"] == ["plan", 0, 1, 2, "final"]
+m = Model(bad=("P0",)); ev, bad = go(m, in_turn=True); assert not bad and len(m.asked) == 5, "one that fails does not stop the next"
+# Every agent stays within the chat of its own model.
+sizes = {"small": 4096, "large": 16384}
+m = Model(plan=plan, answer="{} " + "long text " * 9000, slow=0); ev, bad = go(m, team=TEAM, contexts=sizes, review=True, thinks=True)
+assert not bad
+for (messages, most, _), model in zip(m.asked, m.used):
+    assert sum(count(x["content"]) for x in messages) + most <= sizes.get(model, 16384), (model, most)
+m = Model(answer="{}" + "x" * 40000); r = swarm.run("job", 3, 16384, m, count, in_turn=True)
+for e in r:
+    if e["type"] == "text" and e["id"] == 0:
+        break
+r.close(); time.sleep(0.3)
+assert m.now == 0 and len(m.asked) == 2, "stopping also cancels the workers that have not started"
 
 # Whatever the sizes, all results and the final answer fit in the checker's chat.
 for context in (4096, 8192, 40960):
