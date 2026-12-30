@@ -4,6 +4,9 @@ Downloads from Hugging Face that can be paused, cancelled and continued, also af
 Each file is fetched in pieces over several connections. A piece is written to the disk before it is
 noted as done, in a small file next to the model. At the end every file is compared with the checksum
 that Hugging Face lists for it. (The huggingface_hub library starts an interrupted file from zero.)
+
+One download runs at a time. The others wait, and the next one starts when it ends for any reason. The
+note of a waiting download has its "turn", so the list is still there after a restart.
 """
 
 import hashlib
@@ -65,10 +68,11 @@ def _address(repo: str, name: str, revision: str) -> tuple[str, dict]:
 
 
 class Download:
-    def __init__(self, folder: Path, note: dict, finish, log=lambda kind, text: None):
-        """finish(download) puts the complete files where they belong."""
+    def __init__(self, folder: Path, note: dict, finish, log=lambda kind, text: None, ended=lambda: None):
+        """finish(download) puts the complete files where they belong. ended() is called when it stops."""
+        self.ended = ended
         self.folder, self.note, self.finish, self.log = Path(folder), note, finish, log
-        self.status, self.error, self.started = "paused", "", time.time()
+        self.status, self.error, self.started = "waiting" if "turn" in note else "paused", "", time.time()
         self._lock, self._stop, self._thread = threading.Lock(), threading.Event(), None
         self._flying, self._seen = 0, deque(maxlen=12)      # bytes of unfinished pieces; (time, bytes) for the speed
 
@@ -100,7 +104,7 @@ class Download:
     def facts(self) -> dict:
         total, have = self.total(), min(self.total(), self.have() + (self._flying if self.status == "downloading" else 0))
         out = {"repo": self.key, "status": self.status, "total": total, "downloaded": have, "started": self.started,
-               "dest": str(self.folder), "can_continue": self.status in ("paused", "error")}
+               "dest": str(self.folder), "can_continue": self.status in ("paused", "error", "waiting")}
         if self.error:
             out["error"] = self.error
         if total:
@@ -117,14 +121,28 @@ class Download:
 
     # ---------- what the user can do ----------
     def start(self) -> None:
+        if self._thread and self.status not in RUNNING:
+            self._thread.join(5)            # it has ended, all but the last lines
         with self._lock:
             if self._thread and self._thread.is_alive():
                 raise Failed("This download is still stopping. Try again in a moment.")
+            if self.note.pop("turn", None) is not None:
+                self._save()
             self.status, self.error, self._stop = "starting", "", threading.Event()
             self._flying = 0
             self._seen.clear()
             self._thread = threading.Thread(target=self._run, daemon=True)
             self._thread.start()
+
+    def queue(self, turn: float) -> None:
+        self.note["turn"] = turn
+        self._save()
+        self.status, self.error = "waiting", ""
+
+    def leave_queue(self) -> None:
+        self.status = "paused"
+        self.note.pop("turn", None)
+        self._save()
 
     def pause(self, wait: float = 20) -> bool:
         """False if it could not be stopped in time, or was already moving its files into place."""
@@ -171,6 +189,8 @@ class Download:
             self.error = str(exc)[:300] or type(exc).__name__
             self.status = "error"
             self.log("error", f"download of {self.key} failed: {self.error}")
+        finally:
+            self.ended()
 
     def _file(self, f: dict) -> None:
         final = self.folder / f["name"]
@@ -296,7 +316,7 @@ class Download:
 
 
 class Downloads:
-    """All downloads that the page shows, the newest last. One runs at a time."""
+    """All downloads that the page shows. One runs at a time, and the others wait for their turn."""
 
     def __init__(self, log):
         self.all: dict[str, Download] = {}
@@ -305,39 +325,99 @@ class Downloads:
     def running(self) -> str:
         return next((k for k, d in self.all.items() if d.status in RUNNING), "")
 
-    def add(self, folder: Path, note: dict, finish) -> Download:
-        """Start it. What an earlier try of the same files left in the folder is used."""
+    def waiting(self) -> list[Download]:
+        return sorted((d for d in list(self.all.values()) if d.status == "waiting"), key=lambda d: d.note.get("turn", 0))
+
+    def listing(self) -> list[dict]:
+        """The running one, then the waiting ones in order, then the rest."""
+        line = {d.key: i for i, d in enumerate(self.waiting(), 1)}
+        facts = [d.facts() | ({"place": line[k]} if k in line else {}) for k, d in list(self.all.items())]
+        return sorted(facts, key=lambda f: 0 if f["status"] in RUNNING else f.get("place", 10 ** 6))
+
+    def _start_or_wait(self, d: Download) -> None:
+        if not self.running():
+            return d.start()
+        line = self.waiting()
+        d.queue(max(time.time(), line[-1].note["turn"] + 1 if line else 0))
+
+    def _ended(self) -> None:
+        # In its own thread: the one that ended must be gone before anyone waits for it.
+        threading.Thread(target=self._next, daemon=True).start()
+
+    def _next(self) -> None:
         with self.lock:
-            if busy := self.running():
-                raise Failed(f"{busy} is downloading. Pause it first, or wait.")
+            for d in self.waiting():
+                if self.running():
+                    return
+                try:
+                    d.start()
+                    self.log("download", f"starting {d.key}, it was next")
+                except (Failed, OSError) as exc:
+                    d.status, d.error = "error", str(exc)[:300]
+
+    def add(self, folder: Path, note: dict, finish) -> Download:
+        """Start it, or let it wait. What an earlier try of the same files left in the folder is used."""
+        with self.lock:
+            there = self.all.get(note["key"])
+            if there and there.status in (*RUNNING, "waiting"):
+                raise Failed(f"{note['key']} is already {'waiting' if there.status == 'waiting' else 'downloading'}")
+            for d in self.all.values():
+                if d.folder == Path(folder) and d is not there and d.status != "done":
+                    raise Failed(f"{d.key} is in the list and has the same file name. Finish or cancel it first.")
+            if self.running():
+                ahead = [d for d in self.all.values() if d.status in (*RUNNING, "waiting")]
+                need = note.get("size", 0) + sum(max(0, d.total() - d.have()) for d in ahead)
+                if note.get("size") and need + SPARE > (free := shutil.disk_usage(self.folder_that_exists(folder)).free):
+                    raise Failed(f"Not enough free disk space for this and the downloads before it: {need / 1e9:.1f} GB together, "
+                                 f"and {free / 1e9:.1f} GB free")
             before = _read_note(folder)
             if before and before["key"] == note["key"]:
                 note = before
+                note.pop("turn", None)
             old = self.all.pop(note["key"], None)
-            if old and not old.pause():
+            if old and old.status != "done" and not old.pause():
                 raise Failed("This download is still stopping. Try again in a moment.")
-            d = self.all[note["key"]] = Download(folder, note, finish, self.log)
+            d = self.all[note["key"]] = Download(folder, note, finish, self.log, self._ended)
             d._save()
-            d.start()
+            self._start_or_wait(d)
             return d
 
+    @staticmethod
+    def folder_that_exists(folder: Path) -> Path:
+        folder = Path(folder)
+        while not folder.exists():
+            folder = folder.parent
+        return folder
+
     def find(self, folder: Path, finish) -> None:
-        """Downloads that a restart interrupted: they wait until the user continues them."""
+        """Downloads that a restart interrupted: they stay paused until the user continues them.
+        The ones that waited keep their place, and go on once another download has ended."""
         for n in sorted(folder.glob(f"*/{NOTE}")) if folder.is_dir() else []:
             if not n.parent.is_symlink() and (note := _read_note(n.parent)) and note["key"] not in self.all:
-                self.all[note["key"]] = Download(n.parent, note, finish, self.log)
+                self.all[note["key"]] = Download(n.parent, note, finish, self.log, self._ended)
 
     def act(self, key: str, what: str) -> None:
         d = self.all.get(key)
-        if not d or what not in ("pause", "continue", "cancel"):
+        if not d or what not in ("pause", "continue", "cancel", "first"):
             raise Failed("There is no such download")
-        if what == "continue":
+        if what in ("pause", "cancel"):
             with self.lock:
-                if busy := self.running():
-                    raise Failed(f"{busy} is downloading. Pause it first, or wait.")
-                if d.status not in ("paused", "error"):
+                if waited := d.status == "waiting":
+                    d.leave_queue()
+        if what == "first":
+            with self.lock:
+                if d.status != "waiting":
+                    raise Failed("This download is not waiting")
+                d.queue(self.waiting()[0].note["turn"] - 1)
+        elif what == "continue":
+            with self.lock:
+                if d.status == "waiting" and self.running():
+                    raise Failed("This download is already waiting for its turn")
+                if d.status not in ("paused", "error", "waiting"):
                     raise Failed("This download cannot be continued")
-                d.start()
+                self._start_or_wait(d)
+        elif what == "pause" and waited:
+            pass
         elif d.status == "done":
             raise Failed("This download has already finished")
         elif what == "pause":
@@ -347,7 +427,8 @@ class Downloads:
             if not d.cancel():
                 raise Failed("It has just finished" if d.status == "done" else "It is still stopping. Try again in a moment.")
             self.all.pop(key, None)
-        self.log("download", f"{dict(pause='paused', cancel='cancelled')[what] if what != 'continue' else 'continuing'} {key}")
+        done = {"pause": "paused", "cancel": "cancelled", "first": "next in line:", "continue": "waiting:" if d.status == "waiting" else "continuing"}
+        self.log("download", f"{done[what]} {key}")
 
 
 def _read_note(folder: Path) -> dict | None:
@@ -356,6 +437,7 @@ def _read_note(folder: Path) -> dict | None:
         note = json.loads((folder / NOTE).read_text())
         good = isinstance(note["key"], str) and isinstance(note["repo"], str) and all(
             _safe(f["name"]) and f["size"] >= 0 and ("sha256" in f or "git" in f) for f in note.get("files", []))
+        good = good and isinstance(note.get("turn", 0), (int, float))
         return note if good and (not note.get("files") or note.get("revision")) else None
     except (OSError, ValueError, KeyError, TypeError):
         return None

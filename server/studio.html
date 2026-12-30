@@ -1055,14 +1055,17 @@ async function install(r, v) {
   if (r.custom_code && !confirm(`${r.repo} includes its own Python code, which will run on this machine when you load it. Only continue if you trust the publisher.`)) return;
   const d = await post('/admin/install', v ? {repo: r.repo, version: v.files[0]} : {repo: r.repo});
   if (!d.ok) return toast(d.error);
+  if (d.waiting) toast(d.repo + ' is on the waiting list');
   pollDl();
 }
-let dlT, watching = '';
+let dlT, watching = '', unfinished = new Set();
 const RUNS = ['starting', 'downloading', 'checking'];
 const left = s => s < 90 ? `${s} seconds` : s < 5400 ? `${Math.round(s / 60)} minutes` : `${(s / 3600).toFixed(1)} hours`;
-function dlEl(d) {
+function dlEl(d, i, all) {
+  const waits = d.status === 'waiting', idle = !all.some(x => RUNS.includes(x.status));
   const on = RUNS.includes(d.status), size = d.total ? `${gb(d.downloaded)} of ${gb(d.total)}` : '';
   const text = d.status === 'starting' ? 'Starting…' : d.status === 'checking' ? `${size} · Checking the file…` : d.status === 'paused' ? `Paused · ${size}`
+    : waits ? ['Waiting, ' + (d.place === 1 ? 'next in line' : `number ${d.place} in line`), d.downloaded ? size : d.total ? gb(d.total) : ''].filter(Boolean).join(' · ')
     : d.status === 'error' ? `Stopped · ${size}` : [size, d.speed && `${(d.speed / 1e6).toFixed(d.speed < 1e7 ? 1 : 0)} MB/s`, d.seconds_left != null && `${left(d.seconds_left)} left`].filter(Boolean).join(' · ');
   const act = (what, label, ask) => h('button', {textContent: label, ariaLabel: `${label}: ${d.repo}`, onclick: async e => {
     if (ask && !confirm(ask)) return;
@@ -1073,19 +1076,21 @@ function dlEl(d) {
   }});
   return h('div', {className: 'item'}, h('div', {}, h('b', {textContent: (on ? 'Downloading ' : '') + d.repo}), h('div', {className: 'sub num', textContent: text}),
     d.error && h('div', {className: 'note bad', textContent: d.error}), h('div', {className: 'bar', style: 'margin-top:6px'}, h('i', {style: `width:${Math.min(100, d.percent || 0)}%`}))),
-    on ? act('pause', 'Pause') : act('continue', 'Continue'), act('cancel', 'Cancel', `Cancel ${d.repo}? The ${gb(d.downloaded)} downloaded so far will be deleted.`));
+    waits && !idle && d.place > 1 && act('first', 'Do next'), on || waits && !idle ? act('pause', 'Pause') : act('continue', waits ? 'Start' : 'Continue'),
+    act('cancel', 'Cancel', d.downloaded || !waits ? `Cancel ${d.repo}? The ${gb(d.downloaded)} downloaded so far will be deleted.` : ''));
 }
 async function pollDl() {
   clearTimeout(dlT);
   let d; try { d = (await get('/admin/downloads')).downloads; } catch { dlT = setTimeout(pollDl, 4000); return; }
-  const active = d.find(x => RUNS.includes(x.status)), done = watching && d.find(x => x.repo === watching && x.status === 'done');
+  const active = d.find(x => RUNS.includes(x.status)), done = d.filter(x => x.status === 'done' && unfinished.has(x.repo)), names = done.map(x => x.repo);
   // Not while a button in it is being used: its focus would be lost.
   const open = d.filter(x => x.status !== 'done'), look = JSON.stringify(open);
   if ($('dl').dataset.look !== look) { const at = document.activeElement?.closest?.('#dl') && document.activeElement.ariaLabel; $('dl').dataset.look = look; $('dl').replaceChildren(...open.map(dlEl)); if (at) [...$('dl').querySelectorAll('button')].find(b => b.ariaLabel === at)?.focus(); }
-  if (done) { toast(done.repo + ' is installed'); for (const r of found) { if (r.repo === done.repo) r.installed = true; for (const v of r.versions) if (`${r.repo} ${v.label}` === done.repo) v.installed = true; } renderResults(); }
-  if (watching && watching !== active?.repo) tick();
+  if (done.length) { toast(names.join(' and ') + (done.length > 1 ? ' are installed' : ' is installed')); for (const r of found) { if (names.includes(r.repo)) r.installed = true; for (const v of r.versions) if (names.includes(`${r.repo} ${v.label}`)) v.installed = true; } renderResults(); }
+  unfinished = new Set(open.map(x => x.repo));
+  if (done.length || watching && watching !== active?.repo) tick();
   watching = active?.repo || '';
-  if (active) dlT = setTimeout(pollDl, 1500);
+  if (active || open.some(x => x.status === 'waiting')) dlT = setTimeout(pollDl, 1500);
 }
 
 /* ---------- developer ---------- */

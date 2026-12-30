@@ -21,7 +21,7 @@ The aim stays the same: run models as their authors designed them, as fast as a 
 ## Studio
 
 - [x] Pause, cancel and continue downloads, also after a restart
-- [ ] A waiting list, so that several downloads run one after the other
+- [x] A waiting list, so that several downloads run one after the other
 - [x] Search in chats, and save a chat as a file
 - [ ] Pictures as input, for models that can see
 - [ ] An optional password, for use on a network

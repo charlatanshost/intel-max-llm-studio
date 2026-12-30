@@ -1194,8 +1194,6 @@ def admin_install(repo: str, version: str = ""):
     # download removes that directory. "Qwen/" would name MODELS_DIR itself.
     if not REPO_RE.fullmatch(repo):
         return {"ok": False, "error": "expected a repo id like Qwen/Qwen3-8B"}
-    if active := _downloads.running():
-        return {"ok": False, "error": f"{active} is downloading. Pause it first, or wait."}
 
     if version:
         # Only files that Hugging Face lists for this repo are ever asked for.
@@ -1223,21 +1221,22 @@ def admin_install(repo: str, version: str = ""):
 
 def _start_download(dest: Path, note: dict, finish) -> dict:
     try:
-        _downloads.add(dest, note, finish)
+        d = _downloads.add(dest, note, finish)
     except (downloads.Failed, OSError) as exc:
         return {"ok": False, "error": str(exc)}
-    log("download", f"starting {note['key']}")
-    return {"ok": True, "repo": note["key"]}
+    waits = d.status == "waiting"
+    log("download", f"{'waiting:' if waits else 'starting'} {note['key']}")
+    return {"ok": True, "repo": note["key"], "waiting": waits}
 
 
 @app.get("/admin/downloads")
 def admin_downloads():
-    return {"downloads": [d.facts() for d in list(_downloads.all.values())]}
+    return {"downloads": _downloads.listing()}
 
 
 @app.post("/admin/downloads/{what}")
 def change_download(what: str, repo: str):
-    """pause, continue or cancel. Cancelling removes what was downloaded so far."""
+    """pause, continue, cancel, or first to be the next one that starts. Cancelling removes what was downloaded so far."""
     try:
         _downloads.act(repo, what)
     except (downloads.Failed, OSError) as exc:

@@ -411,7 +411,7 @@ async function pollDownloads() {
   const last = d.downloads[d.downloads.length - 1];
   if (last) {
     $('msg').textContent = last.status === 'done'
-      ? `${last.repo} installed.` : last.status === 'paused' ? `${last.repo} is paused.` : `Download failed: ${last.error || last.status}`;
+      ? `${last.repo} installed.` : ['paused', 'waiting'].includes(last.status) ? `${last.repo} is ${last.status}.` : `Download failed: ${last.error || last.status}`;
   }
   tick(); loadSuggested();
 }
