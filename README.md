@@ -21,7 +21,7 @@ driver step has not been done on a new machine.
   not read. The page shows how many tokens a file takes and how much of it the model has read
 - Chats saved on the computer, so they are the same in every browser
 - An OpenAI-compatible API, with tool calls and structured answers (JSON or your own schema) for GGUF models. Tested with Qwen3-8B,
-  Qwen4 and Inkling 2 Mini. Ouro has no tool support, but does structured answers. Studio passes tool calls to your program and never
+  Qwen4 and Inkling 2 Mini. The OpenCode coding assistant works with Qwen4. Ouro has no tool support, but does structured answers. Studio passes tool calls to your program and never
   runs them itself. Coding assistants need long contexts, which you can set for each model under Models
 - Optional use of system memory, up to a limit you set, for longer contexts and models that do not fit on the card (slower)
 
@@ -29,7 +29,7 @@ driver step has not been done on a new machine.
 |---|---|---|---|
 | Qwen3-8B | 4-bit / 8-bit | about 125 / 91 tok/s with a draft model, 74 / 58 without; about 94 / 72 with it in a 9,400-token chat | about 2,820 / 3,310 tok/s |
 | Inkling 2 Mini (26B, mixture-of-experts) | 8-bit | 40-74 tok/s with a draft model, about 37 without; 36-45 with it in 4,850- to 9,700-token chats | about 1,330-1,400 tok/s |
-| Qwen4-35B-A3B (mixture-of-experts) | 4-bit | about 57 tok/s | about 910 tok/s |
+| Qwen4-35B-A3B (mixture-of-experts) | 4-bit | about 57 tok/s | about 1,340 tok/s |
 | Ouro 2.6B Thinking | 8-bit | 28 tok/s, 16 in an 8,000-token chat | about 1,490 tok/s |
 
 ## Documentation

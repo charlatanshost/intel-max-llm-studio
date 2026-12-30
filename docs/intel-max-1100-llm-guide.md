@@ -344,6 +344,27 @@ Q8_0 rows of 4,096 values or more now use 16 threads instead of 8. In a separate
 but Qwen4, which has that size, was no faster (16.5 ms per token both ways). Qwen3-8B Q8_0 gained about 2% per token without its draft
 model, and Ouro nothing. The largest multiplies already read 640-740 GB/s, close to the limit measured below for plain reads.
 
+### Weights with short rows were read one token at a time
+
+Qwen4 read prompts at 1,480-1,730 tok/s in a test program but at 940-1,040 through the server. The difference was one written
+token. When a model first writes, the backend rearranges its quantized weights into a layout that is faster for writing, and the server
+writes during its warm-up. From then on, prompts use the kernel for that layout. For rows under 1,024 values it took at most 8 tokens,
+and wider passes went back to **one launch per token**: 118 launches for every prompt token, half of the card's time in VTune. Qwen4 has
+120 such weights (256 and 512 values per row).
+
+The kernel could already run many chunks of tokens in one launch. Short rows now use that, in chunks of 8:
+
+| Qwen4-35B-A3B Q4_K_M, reading | Before | After |
+|---|---|---|
+| About 13,000 tokens of source code | 876-955 tok/s | 1,506-1,514 tok/s |
+| The speed check's text | 919 tok/s | 1,336 tok/s |
+
+Reply speed did not change. The loss over 8,192 tokens of text was 1.4416 before and 1.4410 after. Qwen3-8B, Inkling 2 Mini and Ouro
+have no such weights here, and gave the same words at the same speed. In very long chats the gain should be smaller: at 80,000 tokens two
+attention steps take about half of the time. The long-chat figures above were measured before this change.
+
+If your own timing tool never writes a token before it reads a prompt, it will not show this kind of problem.
+
 ### 64-bit division is very slow
 
 The Max has no hardware for 64-bit integer division, so it is emulated. In a SYCL kernel it is easy to write by accident, because

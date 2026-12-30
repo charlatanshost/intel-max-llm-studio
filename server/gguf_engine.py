@@ -38,7 +38,8 @@ GGUF_DIR = Path(os.environ.get("GGUF_DIR", ROOT / "gguf"))
 # mixing), build-next (small-multiply kernel only), build-sycl (none of them)
 # build-experts: gate, up and activation of the chosen experts in one job, and no 64-bit divisions in hot kernels
 # build-q8: the same, 16 threads for long 8-bit rows, and the memory planner (llama-fit-params)
-SYCL_BIN = ROOT / "llama.cpp/build-q8/bin/llama-server"
+# build-narrow: the same, and prompts read many tokens at a time through weights with short rows
+SYCL_BIN = ROOT / "llama.cpp/build-narrow/bin/llama-server"
 SETVARS = "/opt/intel/oneapi/setvars.sh"
 # Ouro caches every loop separately, about 1.6 MB per token of context, so its
 # full 65536 would need over 100 GB. This cap takes about 26 GB.
