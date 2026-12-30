@@ -1853,6 +1853,7 @@ class SwarmRequest(BaseModel):
     build: bool = False                 # and each sees the results before its own
     folder: str = ""                    # the workers may use the files in it, see swarm_files.py
     programs: bool = False              # and run programs on a copy of it, see sandbox.py
+    web: StrictBool = False             # the workers and the reviewer may use the web, see web.py
 
 
 _approvals = swarm_files.Approvals()
@@ -1866,7 +1867,7 @@ class Answer(BaseModel):
 
 @app.get("/swarm/folders")
 def swarm_folders():
-    return {"base": str(swarm_files.BASE), "folders": swarm_files.folders(), "no_programs": sandbox.problem()}
+    return {"base": str(swarm_files.BASE), "folders": swarm_files.folders(), "no_programs": sandbox.problem(), "web": True}
 
 
 @app.post("/swarm/folders")
@@ -1952,6 +1953,14 @@ def run_swarm(req: SwarmRequest):
         why = sandbox.problem() if files else "Choose a folder first."
         if why:
             raise HTTPException(status_code=400, detail=f"The workers cannot run programs. {why}")
+    if req.web:
+        if files:
+            raise HTTPException(status_code=400, detail="Choose either files or the web. Text on a web page could talk a worker into changing your files")
+        for name in {r["model"] or req.model for r in [*team["roles"], team["worker"], *([team["reviewer"]] if req.review else [])]}:
+            if not facts[name].get("can_use_tools"):
+                raise HTTPException(status_code=400, detail=f"{name} was not made to use tools, so it cannot use the web")
+        if web.settings()["service"] == "off":
+            raise HTTPException(status_code=400, detail="Choose a search service under Settings first")
     engines = get_models(wanted)
 
     def can_choose(name):
@@ -1999,12 +2008,15 @@ def run_swarm(req: SwarmRequest):
             finally:
                 reply.close()
 
+    def count(text):
+        return max(e.count(text) for e in engines.values())
+
     async def stream():
         contexts = {n: e.context for n, e in engines.items()}
         it = swarm.run(req.job, req.workers, contexts.get(req.model) or min(contexts.values()), ask,
-                       lambda text: max(e.count(text) for e in engines.values()), req.tasks, req.plan_only,
+                       count, req.tasks, req.plan_only,
                        req.thinking or not all(map(can_choose, engines)), req.review, team, contexts, req.in_turn, files, _approvals, req.build,
-                       sandbox.run if req.programs else None)
+                       sandbox.run if req.programs else None, web.Browser(count) if req.web else None)
         try:
             async for event in iterate_in_threadpool(it):
                 if event["type"] in ("failed", "error"):

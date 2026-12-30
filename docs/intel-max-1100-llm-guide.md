@@ -394,10 +394,28 @@ Without a folder the workers only write text. With one, they get tools for the f
 - They create or change text files only after you approve each change on the page, which shows exactly what would be written. If the
   file changed in the meantime, nothing is written. The version before each change is kept in `swarm-files/.history`.
 - If you decline without a reason, that file is not asked for again in the same run. With a reason, the worker may try once more.
-- They cannot delete files or use the internet, and can only run programs if you allow it, see below. Folders are in `swarm-files/` (or `SWARM_FILES`). Paths that lead out
+- With a folder they cannot delete files or use the internet, and can only run programs if you allow it, see below. Folders are in `swarm-files/` (or `SWARM_FILES`). Paths that lead out
   of the folder, links and hidden files are refused; `server/tests/swarm_files_test.py` tries to get around this.
 
 They also get a calculator, which only does arithmetic.
+
+**Using the web.** Without a folder, you can tick "Look things up on the web". Workers and the reviewer then search and read pages
+(`server/web.py`), and the program records what each one looked up. It lists parts that come only from memory, and links that no search or page
+gave. It is one or the other, files or web, because text on a page could talk a worker into changing files.
+
+Qwen4-35B-A3B Q4_K_M, three workers and a reviewer, four chats of 16,384 tokens, one job: compare the current releases of Python, Node.js
+LTS and Go, with dates and support (`server/tests/swarm_web_card.py`, one run):
+
+| Step | Time |
+|---|---|
+| Plan | 9 s |
+| Three workers at once, 16 searches and pages | 84 s |
+| Review, 5 searches and pages | 58 s |
+| Final answer with 16 links | 29 s |
+| All | 180 s |
+
+The versions, and the dates that were checked, agreed with release data fetched separately. Three searches were refused because they came too quickly, so Studio
+now waits a moment and tries once more.
 
 **Running programs.** With a folder chosen, you can tick "Let them run programs in a sealed container". Workers then run commands to test
 what they write, with Python 3.12 and a shell, without asking you each time (`server/sandbox.py`). `./setup.sh` adds what it needs: Podman,

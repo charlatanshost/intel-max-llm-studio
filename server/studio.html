@@ -226,6 +226,7 @@
       <label>working <select id="s_turn"><option value="">side by side</option><option value="1">one at a time</option><option value="build">building on each other</option></select></label>
       <label>Files <select id="s_folder"></select></label>
       <label id="s_progrow" hidden><input type="checkbox" id="s_prog"> Let them run programs in a sealed container</label>
+      <label id="s_webrow" hidden><input type="checkbox" id="s_web"> Look things up on the web</label>
       <label><input type="checkbox" id="s_check"> Show me the plan first</label>
       <label><input type="checkbox" id="s_review"> Look for mistakes first (slower)</label>
       <label id="s_thinkrow"><input type="checkbox" id="s_think"> Think before answering (slower)</label>
@@ -797,8 +798,11 @@ const webLink = f => /^https?:\/\//.test(f.url) ? h('a', {href: f.url, target: '
 const sameLink = u => u.replace(/^https?:\/\/(www\.)?/i, '').replace(/#.*$/, '').replace(/\/$/, '').toLowerCase();
 function markLinks(kids, m) {
   const c = runs.get(cur)?.msg === m || cur.messages.includes(m) ? cur : {messages: [m]};
-  const real = new Set(c.messages.flatMap(x => (x.web || []).flatMap(w => (w.found || []).map(f => sameLink(f.url))))), asked = c.messages.filter(x => x.role === 'user').map(x => x.content).join('\n').toLowerCase();
-  for (const a of kids.filter(k => !k.matches('.web')).flatMap(k => [...k.querySelectorAll('a')])) {
+  markMadeUp(kids, c.messages.flatMap(x => (x.web || []).flatMap(w => (w.found || []).map(f => f.url))), c.messages.filter(x => x.role === 'user').map(x => x.content).join('\n'));
+}
+function markMadeUp(kids, found, asked) {
+  const real = new Set(found.map(sameLink)); asked = asked.toLowerCase();
+  for (const a of kids.filter(k => k.matches && !k.matches('.web')).flatMap(k => [...k.querySelectorAll('a')])) {
     const u = sameLink(a.href);
     if (!real.has(u) && !asked.includes(u)) a.after(h('span', {className: 'tag warn', textContent: 'not looked up', title: 'This address did not come from a search or a page. The model may have made it up.'}));
   }
@@ -1247,10 +1251,10 @@ async function renderWebChoice(w) {
     const r = await plainFetch('/web', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({service, address: service === 'searxng' ? at.value : ''})}), d = await r.json();
     if (r.status === 401) return location.reload();
     if (!d.ok) { say.textContent = (d.error || d.detail) + '. Nothing was changed.'; say.hidden = false; return; }
-    toast(service === 'off' ? 'Web access is off.' : 'Saved. Turn on Web in a chat to use it.'); renderWebChoice(d);
+    toast(service === 'off' ? 'Web access is off.' : 'Saved. Turn on Web in a chat, or tick it for a swarm.'); renderWebChoice(d);
   };
   const way = (id, label, tip) => h('label', {className: 'choice'}, h('input', {type: 'radio', name: 'webway', checked: w.service === id, disabled: no, onchange: () => { own.hidden = id !== 'searxng'; id === 'searxng' && !at.value ? at.focus() : pick(id); }}), h('span', {}, label, h('span', {className: 'muted', textContent: tip})));
-  $('webbox').replaceChildren(line('Models that can use tools can search the web and read pages, in chats where you turn on Web. Choose who does the searching.'),
+  $('webbox').replaceChildren(line('Models that can use tools can search the web and read pages, in chats where you turn on Web and in swarms. Choose who does the searching.'),
     way('off', 'Nobody', 'Models cannot use the web.'),
     way('parallel', 'Parallel', 'Ready to use, without an account. The search words go to this company (parallel.ai), which limits free use and may keep them.'),
     way('searxng', 'My own SearXNG server', 'Search software that you run yourself. It asks other search engines, but not in your name.'), own, say,
@@ -1348,13 +1352,23 @@ $('savedef').onclick = async () => {
 const sw = {ctl: null, job: '', tasks: [], agents: {}, asking: false, note: '', error: '', end: null, ...recall('studio.swarm', {})};
 const opts = recall('studio.swarmopts', {});
 $('s_n').append(...[2, 3, 4, 6, 8].map(n => h('option', {value: n, textContent: n})));
-$('s_n').value = opts.n || 4; $('s_check').checked = !!opts.check; $('s_review').checked = opts.review !== false; $('s_think').checked = !!opts.think; $('s_job').value = sw.job; $('s_turn').value = opts.turn || ''; $('s_prog').checked = !!opts.prog;
-const keep = () => { store('studio.swarmopts', {n: +$('s_n').value, check: $('s_check').checked, review: $('s_review').checked, think: $('s_think').checked, turn: $('s_turn').value, team: opts.team || '', folder: opts.folder || '', prog: $('s_prog').checked}); swarmHint(); };
+$('s_n').value = opts.n || 4; $('s_check').checked = !!opts.check; $('s_review').checked = opts.review !== false; $('s_think').checked = !!opts.think; $('s_job').value = sw.job; $('s_turn').value = opts.turn || ''; $('s_prog').checked = !!opts.prog; $('s_web').checked = !!opts.web;
+const keep = () => { store('studio.swarmopts', {n: +$('s_n').value, check: $('s_check').checked, review: $('s_review').checked, think: $('s_think').checked, turn: $('s_turn').value, team: opts.team || '', folder: opts.folder || '', prog: $('s_prog').checked, web: $('s_web').checked}); swarmHint(); };
 for (const k of ['s_n', 's_check', 's_review', 's_think', 's_turn', 's_prog']) $(k).onchange = () => { keep(); if (k === 's_prog') showFolder(); };
 $('s_turn').addEventListener('change', () => { if (sw.asking) renderSwarm(); });
 
 /* The workers may read and, with approval, change the files of one folder on the computer. */
 let folders = null;
+// Text on a web page could talk a worker into changing files, so a swarm gets one or the other.
+const onWeb = () => !!folders?.web && $('s_web').checked && !opts.folder;
+$('s_web').onchange = async () => {
+  if ($('s_web').checked) {
+    let w; try { w = await get('/web'); } catch {}
+    if (w?.service === 'off') { $('s_web').checked = false; show('settings'); return toast('Choose a search service first.'); }
+    if (opts.folder) { opts.folder = ''; toast('No folder is used now. A swarm can use files or the web, not both.'); return showFolder(); }
+  }
+  showFolder();
+};
 const programs = () => !!opts.folder && $('s_prog').checked && folders?.no_programs === '';
 async function getFolders() {
   try { folders = await get('/swarm/folders'); } catch { return; }
@@ -1363,15 +1377,15 @@ async function getFolders() {
   showFolder();
 }
 function showFolder() {
-  $('s_folder').value = opts.folder || ''; $('s_where').hidden = !opts.folder;
+  $('s_webrow').hidden = !folders?.web; $('s_folder').value = opts.folder || ''; $('s_where').hidden = !opts.folder;
   $('s_where').textContent = opts.folder ? `Put files in ${folders.base}/${opts.folder}. The workers can read them by themselves. You approve every change they want to make, and they cannot reach anything else.` + (folders.no_programs ? ` They cannot run programs: ${folders.no_programs}` : programs() ? ' Programs run on a copy of the folder, without internet, without asking you each time.' : '') : '';
   $('s_progrow').hidden = !opts.folder || !!folders.no_programs;
   keep();
 }
 $('s_folder').onchange = async () => {
-  if ($('s_folder').value !== '\n') { opts.folder = $('s_folder').value; return showFolder(); }
+  if ($('s_folder').value !== '\n') { opts.folder = $('s_folder').value; if (opts.folder && $('s_web').checked) { $('s_web').checked = false; toast('The web is off now. A swarm can use files or the web, not both.'); } return showFolder(); }
   const name = prompt('Name of the new folder');
-  if (name) { const d = await post('/swarm/folders', {name}); if (d.name) opts.folder = d.name; else toast(d.error); }
+  if (name) { const d = await post('/swarm/folders', {name}); if (d.name) { opts.folder = d.name; $('s_web').checked = false; } else toast(d.error); }
   getFolders();
 };
 // One card for each change that waits. Everything the worker wrote is only ever shown as text.
@@ -1397,10 +1411,10 @@ const runApi = (path, opt) => api(path, opt, '/swarm/runs');
 const HOW = {'': 'side by side', 1: 'one at a time', build: 'building on each other'};
 const when = t => new Date(t * 1000).toLocaleString([], {dateStyle: 'medium', timeStyle: 'short'});
 const took = a => a.seconds == null ? '' : `${a.seconds} s` + (a.planned ? ' without planning' : '');
-const summary = a => [a.models?.join(' and '), `${a.workers} worker${a.workers === 1 ? '' : 's'}, ${HOW[a.turn] || ''}`, a.review ? 'with review' : 'no review', took(a), a.state !== 'Done' && a.state].filter(Boolean).join(' · ');
+const summary = a => [a.models?.join(' and '), `${a.workers} worker${a.workers === 1 ? '' : 's'}, ${HOW[a.turn] || ''}`, a.review ? 'with review' : 'no review', a.web && 'with web', took(a), a.state !== 'Done' && a.state].filter(Boolean).join(' · ');
 async function saveRun(started, planned, models) {
   if (!Object.entries(sw.agents).some(([k, a]) => k !== 'plan' && a.text)) return;
-  const about = {models, workers: sw.tasks.length, turn: sw.set.turn, review: sw.set.review, think: sw.set.think, folder: sw.set.folder, programs: sw.set.programs, planned, started,
+  const about = {models, workers: sw.tasks.length, turn: sw.set.turn, review: sw.set.review, think: sw.set.think, folder: sw.set.folder, programs: sw.set.programs, web: sw.set.web, planned, started,
     seconds: sw.end?.seconds ?? null, tokens: sw.end?.tokens ?? null, state: sw.end ? 'Done' : sw.error === 'Stopped.' ? 'Stopped' : 'Failed'};
   const body = {title: sw.job.replace(/\s+/g, ' ').slice(0, 120), about, set: sw.set, job: sw.job, model: sw.model, team: sw.team, tasks: sw.tasks, note: sw.note, error: sw.error, end: sw.end, agents: plainAgents()};
   try { await runApi('/' + newId(), {method: 'PUT', body: JSON.stringify(body)}); } catch (e) { return toast('This run is not saved: ' + e.message); }
@@ -1444,7 +1458,7 @@ async function reuseRun(r) {
   if (sw.ctl) return;
   await getTeams(); await getFolders();
   const s = r.set, t = teams?.find(t => t.name === r.team?.name);
-  $('s_job').value = r.job; $('s_n').value = s.n; $('s_turn').value = s.turn; $('s_review').checked = s.review; $('s_think').checked = s.think; $('s_prog').checked = !!s.programs;
+  $('s_job').value = r.job; $('s_n').value = s.n; $('s_turn').value = s.turn; $('s_review').checked = s.review; $('s_think').checked = s.think; $('s_prog').checked = !!s.programs; $('s_web').checked = !!s.web;
   if (stats.models.some(m => m.name === s.model)) { picked = s.model; store('studio.model', picked); } else toast(`${s.model} is not installed any more. Choose another model.`);
   if (s.folder && !folders?.folders?.includes(s.folder)) toast(`The folder ${s.folder} is gone. No folder is chosen.`);
   opts.folder = folders?.folders?.includes(s.folder) ? s.folder : '';
@@ -1458,7 +1472,7 @@ async function reuseRun(r) {
 }
 function versus() {
   const facts = r => { const a = r.about; return [['Saved', when(r.updated)], ['Models', a.models.join(' and ')], ['Workers', `${a.workers}, ${HOW[a.turn]}`], ['Team', r.team?.roles?.length ? r.team.name || r.team.roles.map(x => x.name).join(', ') : 'Automatic'],
-    ['Review', a.review ? 'yes' : 'no'], ['Thinking', a.think ? 'yes' : 'no'], ['Open points', r.end?.open?.length ? r.end.open.map(o => o.text).join(' ') : r.end ? 'nothing found' : 'not known'], ['Files', a.folder ? a.folder + (a.programs ? ', could run programs' : '') : 'none'], ['Time', took(a) || a.state], ['Tokens', a.tokens == null ? 'not counted' : a.tokens.toLocaleString()]]; };
+    ['Review', a.review ? 'yes' : 'no'], ['Thinking', a.think ? 'yes' : 'no'], ['Open points', r.end?.open?.length ? r.end.open.map(o => o.text).join(' ') : r.end ? 'nothing found' : 'not known'], ['Web', a.web ? 'yes' : 'no'], ['Files', a.folder ? a.folder + (a.programs ? ', could run programs' : '') : 'none'], ['Time', took(a) || a.state], ['Tokens', a.tokens == null ? 'not counted' : a.tokens.toLocaleString()]]; };
   const md = (text, none) => text ? h('div', {className: 'body'}, ...[markdown(text)].flat()) : h('p', {className: 'muted', textContent: none});
   return [h('h2', {}, 'Comparison ', h('button', {textContent: 'Close', onclick: () => { sw.compare = null; renderSwarm(); }})),
     h('div', {className: 'versus', style: `grid-template-columns:repeat(${sw.compare.length},minmax(240px,1fr))`}, ...sw.compare.map(r => h('div', {}, h('p', {}, h('b', {textContent: r.title})),
@@ -1555,7 +1569,7 @@ function swarmHint() {
 }
 function agentState(a) {
   return a.state === 'failed' ? 'Failed: ' + a.error : a.state === 'stopped' ? 'Stopped' : a.state === 'done' ? `Done, ${a.tokens} tokens` + (a.speed ? `, ${a.speed} tok/s` : '') + (a.reason === 'length' ? '. Cut off at its length limit' : '')
-    : a.state === 'wait' ? 'Waiting' : a.asking ? 'Waiting for your approval above' : a.calling ? (/^(write|edit)_file$/.test(a.calling) ? 'Preparing a change…' : a.calling === 'run_command' ? 'Running a program…' : 'Using a tool…') : a.text ? 'Writing…' : a.thinking ? 'Thinking…' : a.read != null && a.read < 100 ? `Reading, ${a.read}%` : 'Starting…';
+    : a.state === 'wait' ? 'Waiting' : a.asking ? 'Waiting for your approval above' : a.calling ? (/^(write|edit)_file$/.test(a.calling) ? 'Preparing a change…' : a.calling === 'run_command' ? 'Running a program…' : a.calling === 'web_search' ? 'Searching the web…' : a.calling === 'read_page' ? 'Reading a page…' : 'Using a tool…') : a.text ? 'Writing…' : a.thinking ? 'Thinking…' : a.read != null && a.read < 100 ? `Reading, ${a.read}%` : 'Starting…';
 }
 // Built once for each stage; while agents write, only their text changes.
 function agentCard(id, title, task) {
@@ -1601,11 +1615,12 @@ function renderSwarm() {
     if (f) {
       const body = h('div', {className: 'body'}), st = h('span', {className: 'st'});
       f.paint = () => { st.textContent = f.state === 'done' && sw.end ? `All agents: ${sw.end.tokens.toLocaleString()} tokens in ${sw.end.seconds} s` : 'Checker: ' + agentState(f);
-        if (f.state === 'done') { body.className = 'body'; body.replaceChildren(...[markdown(f.text)].flat()); } else { body.className = 'body live'; body.textContent = f.text; } };
+        if (f.state === 'done') { body.className = 'body'; const kids = [markdown(f.text)].flat(); body.replaceChildren(...kids); if (sw.end?.sources) markMadeUp(kids, sw.end.sources.map(x => x.url), sw.job); } else { body.className = 'body live'; body.textContent = f.text; } };
       f.paint();
       out.push(h('h2', {textContent: 'Final answer'}), body, h('div', {className: 'acts'},
         ...(f.state === 'done' ? [h('button', {className: 'bare', textContent: 'Copy', onclick: () => copy(f.text)}), h('button', {className: 'bare', textContent: 'Continue as a chat', onclick: swarmChat})] : []), st));
     }
+    if (sw.end?.sources?.length) out.push(h('details', {className: 'think'}, h('summary', {textContent: `Found on the web: ${sw.end.sources.length} addresses`}), h('ul', {className: 'weblist'}, ...sw.end.sources.map(x => h('li', {}, webLink(x))))));
     if (sw.agents.review) out.push(h('h2', {textContent: 'Review'}), h('div', {className: 'agents'}, agentCard('review', 'What the reviewer found')));
     if (sw.tasks.length) out.push(h('h2', {textContent: 'Workers'}), h('div', {className: 'agents'}, ...sw.tasks.map((t, i) => agentCard(i, (t.role ? t.role + ': ' : '') + t.title, t.task))));
     else if (sw.agents.plan && sw.ctl) out.push(h('h2', {textContent: 'Planner'}), h('p', {className: 'muted', textContent: stats && Object.keys(swarmModels()).every(n => stats.loaded.includes(n)) ? 'Splitting the job into parts…' : 'Loading the model first…'}));
@@ -1650,6 +1665,7 @@ async function runSwarm(tasks = null) {
   if (list.some(m => m.engine !== 'llama.cpp')) return toast('A swarm needs compressed (GGUF) models.');
   if (team?.roles.some(r => !r.name.trim())) return toast('Give every role a name, or remove it.');
   if (opts.folder) { const w = (team?.roles.length ? team.roles : [team?.worker || noRole()]).map(r => r.model || picked), no = list.find(m => w.includes(m.name) && !m.can_use_tools); if (no) return toast(`${no.name} was not made to use tools, so it cannot work with files.`); }
+  if (onWeb()) { const w = [...(team?.roles.length ? team.roles : [team?.worker || noRole()]), ...($('s_review').checked && team ? [team.reviewer] : [])].map(r => r.model || picked), no = list.find(m => w.includes(m.name) && !canWeb(m)); if (no) return toast(`${no.name} was not made to use tools, so it cannot use the web.`); }
   if (!list.every(m => m.loaded)) {
     if (stats.loading) return toast(`${stats.loading.name} is still loading.`);
     if (runs.size) return toast('Stop the running replies before switching models.');
@@ -1658,13 +1674,13 @@ async function runSwarm(tasks = null) {
   }
   const only = !tasks && $('s_check').checked, ctl = new AbortController();
   Object.assign(sw, {ctl, job, model: names.length === 1 ? names[0] : team.checker.model || picked, team: structuredClone(team), tasks: tasks || [], agents: tasks ? {} : {plan: fresh()}, asking: false, note: '', error: '', end: null, opened: null, compare: null,
-    set: {model: picked || names[0], n: +$('s_n').value, turn: $('s_turn').value, review: $('s_review').checked, think: $('s_think').checked, folder: opts.folder || '', programs: programs()}});
+    set: {model: picked || names[0], n: +$('s_n').value, turn: $('s_turn').value, review: $('s_review').checked, think: $('s_think').checked, folder: opts.folder || '', programs: programs(), web: onWeb()}});
   const started = Date.now() / 1000;
   renderSwarm();
   let last = '';
   try {
     const r = await fetch('/swarm', {method: 'POST', signal: ctl.signal, headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({model: picked || names[0], team, folder: opts.folder || '', programs: programs(), in_turn: !!$('s_turn').value, build: $('s_turn').value === 'build', job, workers: tasks ? 8 : +$('s_n').value, tasks, plan_only: only, thinking: $('s_think').checked, review: $('s_review').checked})});
+      body: JSON.stringify({model: picked || names[0], team, folder: opts.folder || '', programs: programs(), web: onWeb(), in_turn: !!$('s_turn').value, build: $('s_turn').value === 'build', job, workers: tasks ? 8 : +$('s_n').value, tasks, plan_only: only, thinking: $('s_think').checked, review: $('s_review').checked})});
     if (!r.ok) throw new Error((await r.json().catch(() => ({}))).detail || r.statusText);
     const rd = r.body.getReader(), dec = new TextDecoder(); let buf = '';
     for (;;) {

@@ -54,7 +54,7 @@ assert web.page_text("<body style='display:none'><p>Shown later by a program</p>
 
 
 class Site(http.server.BaseHTTPRequestHandler):
-    seen = []
+    seen, busy = [], 0
 
     def log_message(self, *a):
         pass
@@ -90,6 +90,8 @@ class Site(http.server.BaseHTTPRequestHandler):
             except OSError:
                 pass
             return
+        elif self.path.startswith("/search") and Site.busy:
+            Site.busy, code = Site.busy - 1, 429
         elif self.path.startswith("/search"):
             kind = "application/json"
             body = json.dumps({"results": [{"title": "T", "url": "https://none.test/x", "content": "c"}, {"title": "bad", "url": "http://a.org:22/", "content": ""}]}).encode()
@@ -138,6 +140,10 @@ fails(web.choose, "searxng", "http://127.0.0.1:1", say="your SearXNG server cann
 web.choose("searxng", f"127.0.0.1:{port}/")
 assert web.settings() == {"service": "searxng", "address": f"http://127.0.0.1:{port}"}
 assert [r["url"] for r in web.search(" some  words ")] == ["https://none.test/x"]
+web.PAUSE, Site.busy = .1, 1
+assert web.search("again")
+Site.busy = 2
+fails(web.search, "again", say="too many searches")
 
 
 # The conversation, with a made-up model

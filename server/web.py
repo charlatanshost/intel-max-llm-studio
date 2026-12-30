@@ -30,6 +30,7 @@ PARALLEL = "https://mcp.parallel.ai/mcp"
 AGENT = "Mozilla/5.0 (compatible; page reader)"
 MOST_BYTES = 4 * 1024 ** 2
 SECONDS = 20
+PAUSE = 6               # seconds before the one new try when a search service says there were too many
 RESULTS = 6
 ROUNDS = 6              # of tool calls before it has to answer
 PART = 12_000           # characters of a page given at once
@@ -38,6 +39,10 @@ LONGEST_RESULT = 5000   # tokens
 
 class Failed(RuntimeError):
     """Said to the model, or to the user in Settings."""
+
+
+class TooMany(Failed):
+    pass
 
 
 # ---------- settings ----------
@@ -82,7 +87,7 @@ def _ask(method: str, url: str, **more) -> tuple[bytes, requests.Response]:
             s.trust_env = False
             with s.request(method, url, timeout=10, stream=True, allow_redirects=False, **more) as r:
                 if r.status_code == 429:
-                    raise Failed("the search service has had too many searches for now. Wait a minute")
+                    raise TooMany("the search service has had too many searches for now. Wait a minute")
                 for piece in r.iter_content(65536):
                     got += piece
                     if len(got) > MOST_BYTES or time.monotonic() > end:
@@ -131,7 +136,7 @@ def _searxng(query: str, address: str) -> list[dict]:
     try:
         got, r = _ask("GET", address + "/search", params={"q": query, "format": "json"}, headers={"User-Agent": AGENT})
     except Failed as exc:
-        raise Failed(str(exc).replace("the search service", "your SearXNG server")) from exc
+        raise type(exc)(str(exc).replace("the search service", "your SearXNG server")) from exc
     if r.status_code == 403:
         raise Failed("your SearXNG server does not give answers to programs. Add json under search: formats: in its settings.yml")
     try:
@@ -150,7 +155,14 @@ def search(query: str) -> list[dict]:
     chosen = settings()
     if chosen["service"] == "off":
         raise Failed("no search service is chosen in Settings")
-    found = _parallel(query) if chosen["service"] == "parallel" else _searxng(query, chosen["address"])
+    for last in (False, True):
+        try:
+            found = _parallel(query) if chosen["service"] == "parallel" else _searxng(query, chosen["address"])
+            break
+        except TooMany:                 # several workers often search at the same moment
+            if last:
+                raise
+            time.sleep(PAUSE)
     out = []
     for r in found:
         if key(r["url"]) and len(out) < RESULTS:
@@ -485,54 +497,71 @@ def _shorten(text: str, tokens: int, count) -> str:
     return text if n <= tokens else text[:int(len(text) * tokens / n * 0.93)].rstrip() + "\n(The rest was cut off here.)"
 
 
+class Browser:
+    """The two tools, and the addresses they may open. The agents of a swarm share one."""
+
+    def __init__(self, count, links=()):
+        self.count, self.allowed, self.pages, self.searches = count, {}, {}, {}
+        self.allow(links)
+
+    def allow(self, urls) -> None:
+        for u in urls:
+            if k := key(u):
+                self.allowed.setdefault(k, u)
+
+    def unknown(self, text: str) -> list[str]:
+        """Addresses in a text that nobody gave and nothing led to. A model may have made them up."""
+        text = re.sub(r"(?<![\w@./-])(?!https?://)(?:[a-z0-9-]+\.)+[a-z]{2,}", " ", text, flags=re.I)      # names of sites are no links
+        return list(dict.fromkeys(u for u in given(text) if key(u) not in self.allowed))
+
+    def use(self, name: str, args: dict, room: int) -> tuple[str, list[dict]]:
+        """Run one tool: the text for the model, at most about `room` tokens, and [{title, url}] it came from."""
+        if name == "web_search":
+            query = " ".join(str(args.get("query") or "").split())
+            if (found := self.searches.get(query.lower())) is None:
+                found = self.searches[query.lower()] = search(query)
+            self.allow(r["url"] for r in found)
+            each = max(60, room // max(1, len(found)) - 60)
+            text = "\n\n".join(f"{i}. {r['title']}\n{r['url']}" + (f"\nDate: {r['date']}" if r["date"] else "") + "\n" + _shorten(r["text"], each, self.count)
+                               for i, r in enumerate(found, 1))
+            return text or "Nothing was found. Try other words.", [{"title": r["title"], "url": r["url"]} for r in found]
+        if name != "read_page":
+            raise Failed("there is no such tool")
+        k = key(str(args.get("url") or "").strip())
+        if k not in self.allowed:
+            raise Failed("you can only open addresses that the user gave, that a search found, or that a page you read links to. Search first")
+        if k not in self.pages:
+            page = read(self.allowed[k])
+            self.allow([page["url"], *(u for _, u in page["links"])])
+            self.pages[k] = page
+        page = self.pages[k]
+        n = -(-len(page["text"]) // PART)
+        part = args.get("part") if isinstance(args.get("part"), int) and args.get("part") > 0 else 1
+        if part > n:
+            raise Failed(f"this page has only {n} part{'s' * (n > 1)}")
+        body = _shorten(page["text"][(part - 1) * PART:part * PART], room - min(700, room // 4), self.count)
+        said = f"{page['title']}\n{page['url']}\n" + (f"(Part {part} of {n})\n" if n > 1 else "") + f"\n{body}"
+        near = [f"- {t}: {u}" for t, u in page["links"] if len(t) > 3 and len(u) < 300 and t in page["text"]][:25]
+        if part == 1 and near and room > 1000:
+            said += _shorten("\n\nLinks on this page:\n" + "\n".join(near), min(600, room // 5), self.count)
+        return said, [{"title": page["title"] or page["url"], "url": page["url"]}]
+
+
 def converse(body: dict, ask, count, context: int, links=()):
     """Let the model answer body["messages"], with searches and pages in between. ask(body) is one round of the
     engine. Yields what the engine does, plus ("web", {...}) for each step; {"fresh": True} means that what was
     said so far was not the answer yet."""
     messages = [dict(m) for m in body["messages"]]
-    allowed, pages, steps = {}, {}, 0
-
-    def allow(urls):
-        for u in urls:
-            if k := key(u):
-                allowed.setdefault(k, u)
-    allow(links)
+    steps, look = 0, Browser(count, links)
     for m in messages:
         if m["role"] == "user":
             parts = m["content"] if isinstance(m["content"], list) else [{"text": m["content"]}]
-            allow(u for p in parts for u in given(p.get("text") or ""))
+            look.allow(u for p in parts for u in given(p.get("text") or ""))
     if messages and messages[0]["role"] == "system":
         messages[0]["content"] = f"{messages[0]['content']}\n\n{rules()}"
     else:
         messages.insert(0, {"role": "system", "content": rules()})
     answer_room = min(max(1024, body.get("max_tokens") or 0), context // 3)
-
-    def use(name, args, room):
-        """Run one tool: (text for the model, what to show)."""
-        if name == "web_search":
-            found = search(str(args.get("query") or ""))
-            allow(r["url"] for r in found)
-            each = max(60, room // max(1, len(found)) - 60)
-            text = "\n\n".join(f"{i}. {r['title']}\n{r['url']}" + (f"\nDate: {r['date']}" if r["date"] else "") + "\n" + _shorten(r["text"], each, count)
-                               for i, r in enumerate(found, 1))
-            return text or "Nothing was found. Try other words.", {"found": [{"title": r["title"], "url": r["url"]} for r in found]}
-        k = key(str(args.get("url") or "").strip())
-        if k not in allowed:
-            raise Failed("you can only open addresses that the user gave, that a search found, or that a page you read links to. Search first")
-        if k not in pages:
-            pages[k] = read(allowed[k])
-            allow([pages[k]["url"], *(u for _, u in pages[k]["links"])])
-        page = pages[k]
-        n = -(-len(page["text"]) // PART)
-        part = args.get("part") if isinstance(args.get("part"), int) and args.get("part") > 0 else 1
-        if part > n:
-            raise Failed(f"this page has only {n} part{'s' * (n > 1)}")
-        body_ = _shorten(page["text"][(part - 1) * PART:part * PART], room - min(700, room // 4), count)
-        said = f"{page['title']}\n{page['url']}\n" + (f"(Part {part} of {n})\n" if n > 1 else "") + f"\n{body_}"
-        near = [f"- {t}: {u}" for t, u in page["links"] if len(t) > 3 and len(u) < 300 and t in page["text"]][:25]
-        if part == 1 and near and room > 1000:
-            said += _shorten("\n\nLinks on this page:\n" + "\n".join(near), min(600, room // 5), count)
-        return said, {"found": [{"title": page["title"] or page["url"], "url": page["url"]}]}
 
     last = False
     for turn in range(ROUNDS + 1):
@@ -603,8 +632,8 @@ def converse(body: dict, ask, count, context: int, links=()):
                     raise Failed("there is no room left in this chat for more")
                 if name not in ("web_search", "read_page"):
                     raise Failed("there is no such tool")
-                result, more = use(name, args, room)
-                more["state"] = "done"
+                result, found = look.use(name, args, room)
+                more = {"found": found, "state": "done"}
             except Failed as exc:
                 result, more = f"Error: {exc}.", {"state": "failed", "error": str(exc)}
             if shown:
