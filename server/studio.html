@@ -143,6 +143,9 @@
   .change pre { margin: 10px 0; max-height: 380px; overflow: auto; background: var(--side); border: 1px solid var(--line); border-radius: 6px; padding: 8px 0; font: 12.5px/1.5 var(--mono); }
   .change pre div { padding: 0 12px; white-space: pre-wrap; overflow-wrap: anywhere; min-height: 1.5em; } .change .add { background: color-mix(in srgb, var(--ok) 16%, transparent); } .change .del { background: color-mix(in srgb, var(--bad) 16%, transparent); } .change .at { color: var(--muted); }
   .change > div:last-child { display: flex; gap: 8px; } .change button { flex: none; } .did { font-size: 12px; color: var(--muted); margin-top: 6px; } .did div { overflow-wrap: anywhere; }
+  #swarm h1 button { float: right; font-size: 13px; font-weight: 400; } #s_runs { border: 1px solid var(--line); border-radius: 8px; padding: 12px 14px; margin: 10px 0 16px; }
+  .run { display: flex; gap: 10px; align-items: center; padding: 6px 0; } .run > div { flex: 1; min-width: 0; } .run b { display: block; font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; } .run button { flex: none; } #runlist { max-height: 340px; overflow: auto; margin-bottom: 10px; }
+  .versus { display: grid; gap: 14px; overflow-x: auto; } .versus > div { min-width: 0; overflow-wrap: anywhere; } .versus dt { font-size: 12px; color: var(--muted); } .versus dd { margin: 0 0 6px; } .versus .body { font-size: 13.5px; }
   .part b { flex: 1; align-self: center; font-weight: 600; }
   .part { display: grid; gap: 6px; margin-bottom: 12px; } .part > div { display: flex; gap: 8px; } .part textarea { resize: vertical; }
   .ctxpick { font-size: 12.5px; color: var(--muted); display: flex; align-items: center; gap: 8px; margin-top: 6px; } .ctxpick select { width: auto; }
@@ -191,7 +194,8 @@
   </section>
 
   <section id="swarm" class="page" hidden><div>
-    <h1>Swarm</h1>
+    <h1>Swarm <button id="s_saved">Saved runs</button></h1>
+    <div id="s_runs" hidden></div>
     <p class="muted">Several agents work on one job. A planner splits the job, workers do the parts, and a checker writes the final answer. A reviewer can look for wrong sums and contradictions first.</p>
     <textarea id="s_job" rows="5" placeholder="Describe the job, for example: Compare four ways to heat a small workshop, with costs, risks and a recommendation" aria-label="The job"></textarea>
     <div id="s_opts">
@@ -314,8 +318,8 @@ const syncs = new WeakMap(), gone = new Set();
 const sync = c => syncs.get(c) || (syncs.set(c, {}), syncs.get(c));
 const newId = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 6).padEnd(4, '0');
 const bodyOf = c => JSON.stringify({title: c.title, messages: c.messages, system: c.system || '', params: c.params || {}, think: c.think !== false});
-async function api(path, opt = {}) {
-  const r = await fetch('/chats' + path, {...opt, headers: {'Content-Type': 'application/json', 'X-Chat-Code': recall('studio.code', '')}});
+async function api(path, opt = {}, base = '/chats') {
+  const r = await fetch(base + path, {...opt, headers: {'Content-Type': 'application/json', 'X-Chat-Code': recall('studio.code', '')}});
   const d = await r.json().catch(() => ({}));
   if (!r.ok) throw Object.assign(new Error(d.detail || d.error || r.statusText), {status: r.status});
   return d;
@@ -1085,6 +1089,82 @@ function askChange(e) {
   box.dataset.key = e.key; $('s_ask').append(box);
 }
 
+/* Every run that got as far as its workers is saved on the computer when it ends. */
+let saved = null; const ticked = new Set();
+const runApi = (path, opt) => api(path, opt, '/swarm/runs');
+const HOW = {'': 'side by side', 1: 'one at a time', build: 'building on each other'};
+const when = t => new Date(t * 1000).toLocaleString([], {dateStyle: 'medium', timeStyle: 'short'});
+const took = a => a.seconds == null ? '' : `${a.seconds} s` + (a.planned ? ' without planning' : '');
+const summary = a => [a.models?.join(' and '), `${a.workers} worker${a.workers === 1 ? '' : 's'}, ${HOW[a.turn] || ''}`, a.review ? 'with review' : 'no review', took(a), a.state !== 'Done' && a.state].filter(Boolean).join(' · ');
+async function saveRun(started, planned, models) {
+  if (!Object.entries(sw.agents).some(([k, a]) => k !== 'plan' && a.text)) return;
+  const about = {models, workers: sw.tasks.length, turn: sw.set.turn, review: sw.set.review, think: sw.set.think, folder: sw.set.folder, planned, started,
+    seconds: sw.end?.seconds ?? null, tokens: sw.end?.tokens ?? null, state: sw.end ? 'Done' : sw.error === 'Stopped.' ? 'Stopped' : 'Failed'};
+  const body = {title: sw.job.replace(/\s+/g, ' ').slice(0, 120), about, set: sw.set, job: sw.job, model: sw.model, team: sw.team, tasks: sw.tasks, note: sw.note, error: sw.error, end: sw.end, agents: plainAgents()};
+  try { await runApi('/' + newId(), {method: 'PUT', body: JSON.stringify(body)}); } catch (e) { return toast('This run is not saved: ' + e.message); }
+  if (!$('s_runs').hidden) listRuns();
+}
+const plainAgents = () => Object.fromEntries(Object.entries(sw.agents).map(([k, {paint, timer, ...a}]) => [k, a]));
+async function listRuns() {
+  try { saved = (await runApi('')).runs; } catch (e) { saved = null; return $('s_runs').replaceChildren(h('p', {className: 'muted', textContent: 'The saved runs cannot be shown: ' + e.message})); }
+  for (const id of ticked) if (!saved.some(r => r.id === id)) ticked.delete(id);
+  renderRuns();
+}
+function renderRuns() {
+  const compare = h('button', {textContent: 'Compare', onclick: compareRuns}), mark = () => compare.disabled = ticked.size < 2; mark();
+  $('s_runs').replaceChildren(...(saved.length ? [h('div', {id: 'runlist'}, ...saved.map(r => {
+    const box = h('input', {type: 'checkbox', checked: ticked.has(r.id), ariaLabel: 'Compare: ' + r.title, onchange: () => {
+      if (box.checked && ticked.size >= 3) { box.checked = false; return toast('Compare up to three runs.'); }
+      box.checked ? ticked.add(r.id) : ticked.delete(r.id); mark(); }});
+    return h('div', {className: 'run'}, box, h('div', {}, h('b', {textContent: r.title, title: r.title}), h('span', {className: 'muted num', textContent: [when(r.updated), summary(r.about || {})].join(' · ')})),
+      h('button', {textContent: 'Open', onclick: () => openRun(r.id)}), h('button', {textContent: 'Delete', onclick: async () => {
+        if (!confirm(`Delete the run "${r.title}" from ${when(r.updated)}?`)) return;
+        try { await runApi('/' + r.id, {method: 'DELETE'}); } catch (e) { toast(e.message); } listRuns(); }}));
+  })), compare, h('span', {className: 'muted', textContent: '  Tick two or three runs to see them next to each other.'})] : [h('p', {className: 'muted', textContent: 'No saved runs yet. Each run is saved here when it ends.'})]));
+}
+$('s_saved').onclick = () => { $('s_runs').hidden = !$('s_runs').hidden; if (!$('s_runs').hidden) listRuns(); };
+const mayLeave = () => sw.ctl ? (toast('Wait for the running swarm or stop it first.'), false) : !sw.asking || confirm('Drop the plan you are editing?');
+async function openRun(id) {
+  if (!mayLeave()) return;
+  let r; try { r = await runApi('/' + id); } catch (e) { return toast(e.message); }
+  if (sw.ctl) return;
+  Object.assign(sw, {job: r.job, model: r.model, team: r.team, tasks: r.tasks, agents: r.agents, note: r.note, error: r.error, end: r.end, set: r.set, asking: false, compare: null, opened: r});
+  renderSwarm(); $('s_out').scrollIntoView({block: 'nearest'});
+}
+async function compareRuns() {
+  if (!mayLeave()) return;
+  let list; try { list = await Promise.all([...ticked].map(id => runApi('/' + id))); } catch (e) { return toast(e.message); }
+  if (sw.ctl) return;
+  sw.asking = false; sw.compare = list.sort((a, b) => a.updated - b.updated); renderSwarm();
+}
+// Puts the job, plan and settings of a saved run back, to change one thing and run it again.
+async function reuseRun(r) {
+  if (sw.ctl) return;
+  await getTeams(); await getFolders();
+  const s = r.set, t = teams?.find(t => t.name === r.team?.name);
+  $('s_job').value = r.job; $('s_n').value = s.n; $('s_turn').value = s.turn; $('s_review').checked = s.review; $('s_think').checked = s.think;
+  if (stats.models.some(m => m.name === s.model)) { picked = s.model; store('studio.model', picked); } else toast(`${s.model} is not installed any more. Choose another model.`);
+  if (s.folder && !folders?.folders?.includes(s.folder)) toast(`The folder ${s.folder} is gone. No folder is ticked.`);
+  opts.folder = folders?.folders?.includes(s.folder) ? s.folder : '';
+  if (teams && r.team) {
+    const same = t && JSON.stringify(t) === JSON.stringify(r.team), plain = JSON.stringify(r.team) === JSON.stringify(blankTeam());
+    pickTeam(same ? t.name : '');
+    if (!same && !plain) { team = structuredClone(r.team); $('s_team').value = '\n'; $('s_roles').hidden = false; renderRoles(); }
+  }
+  Object.assign(sw, {team: structuredClone(team), tasks: r.tasks.map(({title, task, role}) => ({title, task, ...(role && {role})})), agents: {}, note: '', error: '', end: null, opened: null, compare: null, asking: true});
+  showFolder(); renderSwarm(); tick();
+}
+function versus() {
+  const facts = r => { const a = r.about; return [['Saved', when(r.updated)], ['Models', a.models.join(' and ')], ['Workers', `${a.workers}, ${HOW[a.turn]}`], ['Team', r.team?.roles?.length ? r.team.name || r.team.roles.map(x => x.name).join(', ') : 'Automatic'],
+    ['Review', a.review ? 'yes' : 'no'], ['Thinking', a.think ? 'yes' : 'no'], ['Time', took(a) || a.state], ['Tokens', a.tokens == null ? 'not counted' : a.tokens.toLocaleString()]]; };
+  const md = (text, none) => text ? h('div', {className: 'body'}, ...[markdown(text)].flat()) : h('p', {className: 'muted', textContent: none});
+  return [h('h2', {}, 'Comparison ', h('button', {textContent: 'Close', onclick: () => { sw.compare = null; renderSwarm(); }})),
+    h('div', {className: 'versus', style: `grid-template-columns:repeat(${sw.compare.length},minmax(240px,1fr))`}, ...sw.compare.map(r => h('div', {}, h('p', {}, h('b', {textContent: r.title})),
+      h('dl', {}, ...facts(r).flatMap(([k, v]) => [h('dt', {textContent: k}), h('dd', {className: 'num', textContent: v})])),
+      h('h3', {textContent: 'Final answer'}), md(r.agents.final?.text, 'None. ' + (r.error || '')),
+      ...r.tasks.map((t, i) => h('details', {}, h('summary', {textContent: (t.role ? t.role + ': ' : '') + t.title}), md(r.agents[i]?.text, 'No result'))))))];
+}
+
 /* Teams are saved on the computer. `team` is the one in use, with changes that are not saved yet. */
 let teams = null, team = null;
 const noRole = () => ({name: '', instructions: '', model: ''});
@@ -1206,7 +1286,10 @@ function planEditor() {
 function renderSwarm() {
   $('s_go').textContent = sw.ctl ? 'Stop' : 'Run'; $('s_go').className = sw.ctl ? '' : 'pri'; $('s_job').disabled = !!sw.ctl;
   swarmHint();
+  if (sw.compare) return $('s_out').replaceChildren(...versus());
   const out = [], f = sw.agents.final;
+  if (sw.opened) out.push(h('h2', {}, 'Saved run '), h('p', {className: 'muted num', textContent: [when(sw.opened.updated), summary(sw.opened.about)].join(' · ')}), h('p', {style: 'white-space:pre-wrap', textContent: sw.job}),
+    h('button', {textContent: 'Use this plan again', onclick: () => reuseRun(sw.opened)}));
   if (sw.error) out.push(h('p', {className: 'note bad', textContent: sw.error}));
   if (sw.note) out.push(h('p', {className: 'note', textContent: sw.note}));
   if (sw.asking) out.push(planEditor());
@@ -1271,7 +1354,9 @@ async function runSwarm(tasks = null) {
     else if (!names.every(sizeOk)) return;
   }
   const only = !tasks && $('s_check').checked, ctl = new AbortController();
-  Object.assign(sw, {ctl, job, model: names.length === 1 ? names[0] : team.checker.model || picked, team: structuredClone(team), tasks: tasks || [], agents: tasks ? {} : {plan: fresh()}, asking: false, note: '', error: '', end: null});
+  Object.assign(sw, {ctl, job, model: names.length === 1 ? names[0] : team.checker.model || picked, team: structuredClone(team), tasks: tasks || [], agents: tasks ? {} : {plan: fresh()}, asking: false, note: '', error: '', end: null, opened: null, compare: null,
+    set: {model: picked || names[0], n: +$('s_n').value, turn: $('s_turn').value, review: $('s_review').checked, think: $('s_think').checked, folder: opts.folder || ''}});
+  const started = Date.now() / 1000;
   renderSwarm();
   let last = '';
   try {
@@ -1292,7 +1377,8 @@ async function runSwarm(tasks = null) {
   sw.ctl = null; sw.asking = only && last === 'plan' && !sw.error;
   renderSwarm(); tick();
   store('studio.swarm', {job, model: sw.model, team: sw.team, tasks: sw.tasks, asking: sw.asking, note: sw.note, error: sw.error, end: sw.end,
-    agents: Object.fromEntries(Object.entries(sw.agents).map(([k, {paint, timer, ...a}]) => [k, a]))});
+    agents: plainAgents()});
+  if (!only) await saveRun(started, !!tasks, names);
 }
 $('s_go').onclick = () => sw.ctl ? sw.ctl.abort() : runSwarm();
 

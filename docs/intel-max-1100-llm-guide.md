@@ -381,6 +381,12 @@ puts the parts in a fitting order, and you can change them under "Show me the pl
 kept for the earlier results, and longer ones are cut. A mistake can be passed on, so the workers are told to correct what they find.
 This was tried with Qwen3-8B on the processor, not yet on the Max.
 
+"Saved runs" on the Swarm page lists earlier runs. A run is saved when it ends, also when you stopped it or it failed, once an agent has
+written something. If you close the page before that, it is not saved. You can open a run, put two or three next to each other, or use its
+plan again with the same settings and change one thing, such as the model. The time of a plan you checked first does not include
+making the plan. Runs are files in `chats/swarm/`, protected like chats. They hold everything the agents wrote, which can include
+text from the files in a folder you gave them. Deleting a run does not change those files.
+
 Each role can use its own model. Studio then unloads what is loaded and loads the largest model first. Unless you chose a context
 under Models, a model with one agent gets 16,384 tokens, and one with several workers gets 8,192 for each. If they do not fit together,
 the swarm stops with a message before it starts. Two models at once have run

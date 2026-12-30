@@ -608,6 +608,52 @@ def chat_delete(chat: str, request: Request):
     return {"ok": True}
 
 
+# ---------- saved swarm runs ----------
+@app.get("/swarm/runs")
+def run_list(request: Request):
+    _chat_owner(request)
+    return {"ok": True, "runs": chats.listing(chats.RUNS)}
+
+
+@app.get("/swarm/runs/{run}")
+def run_load(run: str, request: Request):
+    _chat_owner(request)
+    try:
+        found = chats.load(run, chats.RUNS)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="This run could not be read") from exc
+    if found is None:
+        raise HTTPException(status_code=404, detail="This run was deleted")
+    return found
+
+
+@app.put("/swarm/runs/{run}")
+async def run_save(run: str, request: Request):
+    """A run is saved once, when it ends, and does not change after that."""
+    _chat_owner(request)
+    data = await _body(request, chats.LARGEST)
+    try:
+        body = json.loads(data)
+        if not isinstance(body, dict) or not isinstance(body.get("tasks"), list) or not isinstance(body.get("agents"), dict):
+            raise ValueError("not a run")
+        await run_in_threadpool(chats.save, run, body, 0, chats.RUNS)
+    except chats.Conflict:
+        raise HTTPException(status_code=409, detail="This run is saved already") from None
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="This is not a swarm run") from exc
+    return {"ok": True}
+
+
+@app.delete("/swarm/runs/{run}")
+def run_delete(run: str, request: Request):
+    _chat_owner(request)
+    try:
+        chats.delete(run, chats.RUNS)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="This is not a swarm run") from exc
+    return {"ok": True}
+
+
 _reading = threading.Semaphore(2)
 
 

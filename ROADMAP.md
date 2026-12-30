@@ -12,7 +12,7 @@ The aim stays the same: run models as their authors designed them, as fast as a 
 - [x] Workers can use the files in one folder, with your approval for each change
 - [x] Workers can build on each other: each one sees the results before its own. Tried with a small model on the processor, not yet
       on a Max card
-- [ ] Saved runs: keep each run on the computer, to open it again and compare it with others
+- [x] Saved runs: each run is kept on the computer, to open it again, compare it with others or run its plan again
 - [ ] Running programs: let workers test the code they write, in a sealed container without internet access
 - [ ] A calculator for the reviewer. Only workers with a folder have one now
 

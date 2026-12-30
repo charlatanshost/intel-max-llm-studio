@@ -32,6 +32,14 @@ with tempfile.TemporaryDirectory() as tmp:
     assert len(chats.listing()) == 1
     chats.delete("abcdef1"); chats.delete("abcdef1")
     assert chats.listing() == []
+    # Swarm runs are kept apart from chats, with the same protection.
+    run = {"title": "Job", "about": {"workers": 3}, "tasks": [], "agents": {}}
+    assert chats.save("abcdef1", run, 0, chats.RUNS) == 1 and chats.listing() == [] and chats.load("abcdef1") is None
+    (r,) = chats.listing(chats.RUNS); assert r["about"] == {"workers": 3} and "tasks" not in r
+    chats.save("abcdef1", body, 0); chats.delete("abcdef1"); assert len(chats.listing(chats.RUNS)) == 1 and chats.load("abcdef1", chats.RUNS)["agents"] == {}
+    fails(chats.Conflict, chats.save, "abcdef1", run, 0, chats.RUNS); fails(ValueError, chats.load, "../abcdef1", chats.RUNS)
+    assert mode(chats.FOLDER / "swarm") == 0o700 and mode(chats.FOLDER / "swarm/abcdef1.json") == 0o600
+    chats.delete("abcdef1", chats.RUNS); assert chats.listing(chats.RUNS) == []
     code = chats.code()
     assert code == chats.code() and len(code) == 14 and mode(chats.FOLDER / "code") == 0o600
     assert chats.allowed("127.0.0.1", "localhost", "") and chats.allowed("192.168.1.5", "box", f" {code.upper()} ")
