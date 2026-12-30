@@ -318,7 +318,19 @@ loads. It keeps 4 GB of the card and 8 GB of system memory free, and refuses a p
 | Qwen3-8B Q8_0, with its draft model | 40,960 | none | 76 tok/s | 3,217 tok/s |
 | Qwen3-8B Q8_0, forced to overflow | 40,960 | 4.9 GB | 16 tok/s | 701 tok/s |
 
-Single runs, with short chats in a large context. A chat that fills a million tokens and a model larger than the card are not tested yet.
+Single runs, with short chats in a large context. A model larger than the card is not tested yet.
+
+Qwen4 with the 1,000,192-token context and 3.1 GB in system memory, on a long made-up log with a few numbers hidden in it:
+
+| Chat length | Reading new text | Replies | Hidden numbers found |
+|---|---|---|---|
+| 26,000 tokens | 819 tok/s | 47 tok/s | 1 of 1 |
+| 108,000 | 609 tok/s | 41 tok/s | 2 of 2 |
+| 271,000 | 382 tok/s | 35 tok/s | 3 of 3 |
+| 553,000, read in one go (30 minutes) | 304 tok/s | 28 tok/s | 1 of 1 |
+
+Memory use did not grow with the chat, because the whole context is reserved at load. Later messages only read the new text. Chats
+beyond 553,000 tokens are not tested yet.
 
 - Mixture-of-experts models suit this best. Only expert weights move, and few of them are used per token.
 - An ordinary model loses whole layers to the CPU. The draft model is also turned off when a model overflows.
