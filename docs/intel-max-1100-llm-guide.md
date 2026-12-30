@@ -304,6 +304,25 @@ short, so there is no figure to compare it with. Qwen3-8B and Ouro gave identica
 way, so it does not remove the 8-bit rounding described above. F16 was not tried: the llama.cpp documentation warns that
 large activations can overflow.
 
+### Several chats at once
+
+On the Models page a compressed model can be set to answer 1, 2, 4 or 8 chats at the same time (1 is the default). The chats share one
+cache, which the fast attention steps need, and each may use an equal share of the context. Without that limit a full cache would end
+every chat. Draft models are only used with 1. Full-size models answer one chat at a time.
+
+| Model | Chats | One chat alone | All together, in total | Each, while together |
+|---|---|---|---|---|
+| Qwen3-8B Q4_K_M | 2 | 72 tok/s | 123 tok/s | 66 tok/s |
+| Qwen4-35B-A3B Q4_K_M | 2 | 54 tok/s | 48 tok/s | 28 tok/s |
+| Qwen4-35B-A3B Q4_K_M | 4 | 55 tok/s | 69 tok/s | 23 tok/s |
+| Qwen4-35B-A3B Q4_K_M | 8 | 55 tok/s | 70 tok/s | 16 tok/s |
+
+Single runs of `server/tests/chats_together.py`: different prompts of up to about 2,000 tokens, 128 tokens of reply, no draft model. The
+totals include the time to read all prompts, the speeds of one chat do not. Qwen4 gains little so far: its steps are tuned for one chat.
+
+Every chat had its own code word, and none showed up in another chat. Replies are often worded differently together than alone, even at
+temperature 0. Qwen4 does the same on the CPU, and for one chat alone when only the size of the pieces its prompt is read in changes.
+
 ### Using system memory for what does not fit
 
 Studio can put part of a model in system memory. On the Models page, set how many GB models may use (0, the default, is off) and pick a

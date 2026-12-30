@@ -53,13 +53,36 @@ assert "loops" in refused(small, arch="ouro", context=600_000, system_gb=30)
 always = engine(8 * GB, 100, always=11 * GB)
 assert plan(always, context=600_000, system_gb=30)["system"] == p["system"], "what is always there does not count"
 
+# Several chats: each keeps 50 MiB of its own, and one shared cache needs more working memory than separate ones.
+asked = []
+def several(args):
+    np = int(args[args.index("-np") + 1]) if "-np" in args else 1
+    ctx = int(args[args.index("-c") + 1]); asked.append((np, ctx))
+    return f"SYCL0 {8 * GB} {ctx * 100 // 1000 + 50 * np} {1000 + (ctx // 500 if np == 1 else 0)} \nHost 500 0 0 \n"
+for n in (2, 4, 8):
+    p = plan(several, chats=n, draft_mb=100)
+    c = int(p["args"][1])
+    need = 8 * GB + c * 100 // 1000 + 50 * n + 1000 + c // 500
+    room = 48 * GB - mp.CARD_RESERVE
+    assert room * 0.9 < need <= room and not p["draft"] and p["args"][2:] == ["-ngl", "999"], (n, c, need, room)
+assert plan(several, chats=4, trained=8192)["args"][1] == "32768", "each chat can use what the model was trained for"
+assert plan(several, chats=4, context=100_000)["args"][1] == "100000", "the owner's choice is the total"
+assert plan(several, chats=8, context=4096)["args"][1] == "16384", "at least 2,048 for each"
+assert {np for np, _ in asked} == {1, 2, 4, 8}
+assert "fewer chats" in refused(small, arch="ouro", context=600_000, chats=4)
+assert "fewer chats" in refused(big, chats=4)
+
 mp.SETTINGS = Path("/tmp") / "memory-settings-test.json"
 mp.SETTINGS.unlink(missing_ok=True)
-assert mp.settings() == {"system_gb": 0, "context": {}}
+assert mp.settings() == {"system_gb": 0, "context": {}, "chats": {}}
 mp.save(system_gb=10 ** 6)
 assert mp.settings()["system_gb"] == mp.largest_limit()
 mp.save(model="a", context=50_000), mp.save(model="b", context=60_000), mp.save(model="a", context=0)
 assert mp.settings()["context"] == {"b": 60_000}
+mp.save(model="b", chats=4), mp.save(model="a", chats=2), mp.save(model="a", chats=1), mp.save(model="c", chats=3)
+assert mp.settings()["chats"] == {"b": 4} and mp.settings()["context"] == {"b": 60_000}, "one choice keeps the other"
+mp.save(model="b", context=0)
+assert mp.settings()["chats"] == {"b": 4} and mp.settings()["context"] == {}
 mp.SETTINGS.write_text("broken")
 assert mp.settings()["system_gb"] == 0
 mp.SETTINGS.unlink()

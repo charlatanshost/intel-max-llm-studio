@@ -267,7 +267,8 @@ function recall(k, d) { try { return JSON.parse(localStorage.getItem(k)) ?? d; }
 /* ---------- state ---------- */
 let stats = null, defaults = {temperature: .7, top_p: .9, max_tokens: 1024};
 let chats = [], cur = null, picked = recall('studio.model', null);
-let running = null;            // {chat, msg, ctl} while a reply streams
+const runs = new Map();        // chat -> {msg, ctl, body, read} while its reply streams
+const MOST = 4;                // replies at once from one page: browsers allow 6 connections, and the status needs some
 let tab = 'chat';
 
 /* ---------- saving chats ----------
@@ -328,12 +329,12 @@ async function conflict(c, body, before) {
   renderList();
 }
 // Fills in what an older version did not store.
-const tidy = c => { c.system ??= ''; c.params ??= {}; c.think ??= true; for (const m of c.messages) if (m.role === 'assistant' && !m.finish && !m.error && running?.msg !== m) m.error = 'This reply was interrupted.'; };
+const tidy = c => { c.system ??= ''; c.params ??= {}; c.think ??= true; for (const m of c.messages) if (m.role === 'assistant' && !m.finish && !m.error && runs.get(c)?.msg !== m) m.error = 'This reply was interrupted.'; };
 async function pull() {                     // take over what changed elsewhere
   const t0 = Date.now(), d = await api('');
   if (d.code) { $('chatcode').textContent = d.code; $('codebox').hidden = false; }
   const mine = new Map(chats.map(c => [c.id, c])), out = [];
-  const held = c => { const s = sync(c); return s.dirty || s.busy || running?.chat === c; };
+  const held = c => { const s = sync(c); return s.dirty || s.busy || runs.has(c); };
   for (const x of d.chats) {
     if (gone.has(x.id)) continue;
     const c = mine.get(x.id); mine.delete(x.id);
@@ -439,7 +440,8 @@ function renderStatus() {
   $('eject').hidden = !up || !!l; $('eject').title = up ? 'Unload ' + up : '';
   const c = s.checking;
   $('f_state').textContent = l ? 'Loading' : up ? up + ' ready' + (c && c.name === up ? `, checking speed ${Math.round(100 * c.done / c.total)}% (you can chat)` : '') : 'No model loaded';
-  $('f_speed').textContent = s.throughput.last?.tok_s ? `Last reply ${s.throughput.last.tok_s} tok/s` : '';
+  const many = s.chats && s.chats.active > 1 ? `${s.chats.active} chats at once` + (s.chats.waiting ? `, ${s.chats.waiting} waiting` : '') + '. ' : '';
+  $('f_speed').textContent = many + (s.throughput.last?.tok_s ? `Last reply ${s.throughput.last.tok_s} tok/s` : '');
   $('f_disk').textContent = gb(s.disk_free) + ' disk free';
   $('thinkrow').hidden = !(model() && model().can_toggle_thinking);
   renderCtx();
@@ -447,7 +449,7 @@ function renderStatus() {
 }
 async function load(name) {
   if (stats.loading) return toast(`${stats.loading.name} is still loading.`);
-  if (running) return toast('Stop the current reply before switching models.');
+  if (runs.size) return toast('Stop the running replies before switching models.');
   const size = stats.models.find(m => m.name === name)?.size || 0;
   if (stats.mglru && size > .4 * stats.ram && !confirm(`${name} is large, and a Linux memory setting called MGLRU is on. On our test machine that combination crashed the whole computer while loading.\n\nTo turn it off until the next restart, press Cancel and run this in a terminal:\necho 0 | sudo tee /sys/kernel/mm/lru_gen/enabled\n\nLoad it anyway?`)) return;
   picked = name; store('studio.model', name); $('pickdlg').close();
@@ -460,7 +462,7 @@ async function load(name) {
   tick();
 }
 async function eject(name) {
-  if (running) return toast('Stop the current reply before ejecting.');
+  if (runs.size) return toast('Stop the running replies before ejecting.');
   try { const d = await post('/admin/unload', {name}); if (!d.ok) toast(d.error); } catch (e) { toast(e.message); }
   tick();
 }
@@ -557,13 +559,13 @@ function newChat() {
 }
 function renderList() {
   $('chatlist').replaceChildren(...chats.map(c => h('div', {className: 'chatrow' + (c === cur ? ' sel' : '')},
-    h('button', {textContent: c.title, title: 'Double-click to rename', onclick: () => { if (c !== cur) open(c); },
+    h('button', {textContent: (runs.has(c) ? '● ' : '') + c.title, title: (runs.has(c) ? 'Answering. ' : '') + 'Double-click to rename', onclick: () => { if (c !== cur) open(c); },
       ondblclick: async () => { const t = prompt('Rename chat', c.title); if (t && t.trim() && await open(c)) { c.title = t.trim(); save(c); renderList(); } }}),
     h('button', {className: 'bare', textContent: 'Delete', ariaLabel: 'Delete ' + c.title, onclick: () => removeChat(c)}))));
 }
 async function removeChat(c) {
   if (!(c.messages && !c.messages.length) && !confirm(`Delete "${c.title}"?`)) return;
-  if (running && running.chat === c) running.ctl.abort();
+  runs.get(c)?.ctl.abort();
   chats = chats.filter(x => x !== c);
   if (c === cur) openFirst(); else renderList();
   if (home === 'browser') return save();
@@ -572,33 +574,35 @@ async function removeChat(c) {
   try { await api('/' + c.id, {method: 'DELETE'}); }
   catch (e) { gone.delete(c.id); s.dead = false; toast('The chat was not deleted: ' + e.message); refresh(); }
 }
+// The model answers a set number of chats at once. This one waits if older ones here take every place.
+const queued = () => !!stats.chats && [...runs.keys()].indexOf(cur) >= stats.chats.limit;
 function fillBody(el, m, live) {
   const s = split(m.content), wasOpen = el.querySelector('details')?.open;
   const kids = [];
   if (s.think) kids.push(h('details', {className: 'think', open: wasOpen ?? false}, h('summary', {textContent: s.done ? 'Thoughts' : live ? 'Thinking…' : 'Thoughts (cut off)'}), h('div', {textContent: s.think})));
   if (s.answer) kids.push(...markdown(s.answer));
-  if (live && !s.think && !s.answer) kids.push(h('span', {className: 'muted num', textContent: running?.read != null ? `Reading the prompt, ${running.read}%` : stats.loaded.includes(m.model) ? 'Reading the prompt…' : loadsFast(m.model) ? 'Loading the model first…' : 'Loading the model first. This can take about 90 seconds…'}));
+  if (live && !s.think && !s.answer) kids.push(h('span', {className: 'muted num', textContent: runs.get(cur)?.read != null ? `Reading the prompt, ${runs.get(cur).read}%` : queued() ? 'Waiting for another reply to finish…' : stats.loaded.includes(m.model) ? 'Reading the prompt…' : loadsFast(m.model) ? 'Loading the model first…' : 'Loading the model first. This can take about 90 seconds…'}));
   el.replaceChildren(...kids);
 }
 function messageEl(m, i) {
-  const live = running && running.msg === m, body = h('div', {className: 'body'});
+  const run = runs.get(cur), live = run && run.msg === m, body = h('div', {className: 'body'});
   const el = h('div', {className: 'msg ' + m.role}, h('div', {className: 'who', textContent: m.role === 'user' ? 'You' : m.model || 'Assistant'}), body);
   if (m.role === 'user') { body.textContent = m.content; body.hidden = !m.content; } else fillBody(body, m, live);
   if (m.files) body.before(h('div', {className: 'sent'}, ...m.files.map(fileEl)));
-  if (live) { running.body = body; return el; }
+  if (live) { run.body = body; return el; }
   if (m.finish === 'length') el.append(h('div', {className: 'note', textContent: 'Stopped at the max tokens limit. Raise it in Settings and regenerate for a longer reply.'}));
   if (m.finish === 'stopped') el.append(h('div', {className: 'note', textContent: 'You stopped this reply.'}));
   if (m.error) el.append(h('div', {className: 'note bad', textContent: m.error}));
   const b = (t, f) => h('button', {className: 'bare', textContent: t, onclick: f});
   const acts = h('div', {className: 'acts'}, b('Copy', () => copy(m.role === 'user' ? m.content : split(m.content).answer || m.content)));
   acts.append(b('Edit', () => edit(m, body)));
-  if (m.role === 'assistant' && i === cur.messages.length - 1) acts.append(b('Regenerate', () => { if (busy()) return; cur.messages.pop(); reply(); }));
+  if (m.role === 'assistant' && i === cur.messages.length - 1) acts.append(b('Regenerate', () => { if (busy() || crowded()) return; cur.messages.pop(); reply(); }));
   acts.append(b('Delete', () => { if (busy()) return; cur.messages.splice(cur.messages.indexOf(m), 1); save(); renderChat(true); }));
   if (m.stats) acts.append(h('span', {className: 'st num', textContent: `${m.stats.tokens_per_second ?? '?'} tok/s, ${m.usage.completion_tokens} tokens, ${m.stats.time_to_first_token ?? '?'}s to first token`}));
   el.append(acts);
   return el;
 }
-const busy = () => running ? (toast('Wait for the current reply, or stop it.'), true) : false;
+const busy = () => runs.has(cur) ? (toast('Wait for the current reply, or stop it.'), true) : false;
 // The text goes into the page only when opened, since a file can be millions of characters.
 function fileEl(f) {
   const text = h('div', {tabIndex: 0}), most = 200000;
@@ -610,7 +614,7 @@ function edit(m, body) {
   if (busy()) return;
   body.hidden = false;
   const ta = h('textarea', {value: m.content, rows: Math.min(14, m.content.split('\n').length + 2)});
-  const done = resend => { m.content = ta.value; if (resend) cur.messages.length = cur.messages.indexOf(m) + 1; save(); resend ? reply() : renderChat(true); };
+  const done = resend => { if (resend && crowded()) return; m.content = ta.value; if (resend) cur.messages.length = cur.messages.indexOf(m) + 1; save(); resend ? reply() : renderChat(true); };
   const row = h('div', {className: 'acts', style: 'margin:6px 0 0;gap:6px'}, h('button', {textContent: 'Save', onclick: () => done(false)}), m.role === 'user' && h('button', {textContent: 'Save and resend', onclick: () => done(true)}), h('button', {className: 'bare', textContent: 'Cancel', onclick: () => renderChat(true)}));
   body.replaceWith(h('div', {}, ta, row)); ta.focus();
 }
@@ -623,7 +627,7 @@ function renderChat(keep) {
   $('p_system').value = cur.system; $('p_think').checked = cur.think !== false;
   renderParams(); renderSend(); renderCtx();
 }
-function renderSend() { $('send').textContent = running ? 'Stop' : 'Send'; }
+function renderSend() { $('send').textContent = runs.has(cur) ? 'Stop' : 'Send'; }
 function renderCtx() {
   if (!cur) return;
   const last = [...cur.messages].reverse().find(m => m.usage), m = model();
@@ -668,25 +672,36 @@ document.addEventListener('dragleave', e => { if (!e.relatedTarget) $('chat').cl
 document.addEventListener('drop', e => { if (!carriesFiles(e)) return; e.preventDefault(); $('chat').classList.remove('drop'); show('chat'); addFiles(e.dataTransfer.files); });
 
 function send() {
-  if (running) return running.ctl.abort();
+  if (runs.has(cur)) return runs.get(cur).ctl.abort();
   const text = $('input').value.trim(), ready = files.filter(f => f.text != null);
   if (files.some(f => f.text == null && !f.error)) return toast('Still reading the attached files.');
   if (!text && !ready.length) return;
   if (!picked) return openPicker();
+  if (crowded()) return;
   if (!cur.messages.length && cur.title === 'New chat') cur.title = (text || ready[0].name).slice(0, 48);
   cur.messages.push({role: 'user', content: text, ...(ready.length && {files: ready.map(({name, text, tokens, exact}) => ({name, text, tokens, exact}))})});
   files = []; renderFiles();
   $('input').value = ''; grow(); reply();
 }
+// Another model would replace the one that is still answering.
+function crowded() {
+  const other = [...runs.values()].find(r => r.msg.model !== picked);
+  if (other) toast(`${other.msg.model} is still answering another chat. Stop it or wait before using ${picked}.`);
+  else if (runs.size >= MOST) toast(`${MOST} chats are being answered already. Wait for one, or stop it.`);
+  else return false;
+  return true;
+}
 async function reply() {
   if (!picked) { renderChat(); return openPicker(); }
+  if (crowded()) return renderChat();
   const chat = cur, m = {role: 'assistant', content: '', model: picked};
   const history = chat.messages.filter(x => x.content || x.files).map(x => ({role: x.role, content: x.role === 'assistant' ? split(x.content).answer : withFiles(x)}));
   if (chat.system.trim()) history.unshift({role: 'system', content: chat.system.trim()});
   const req = {model: picked, messages: history, stream: true, progress: true, ...chat.params};
   if (model() && model().can_toggle_thinking) req.enable_thinking = chat.think !== false;
   chat.messages.push(m);
-  const run = running = {chat, msg: m, ctl: new AbortController(), body: null};
+  const run = {msg: m, ctl: new AbortController(), body: null};
+  runs.set(chat, run);
   save(chat); renderChat();
   let dirty = false;
   const keep = setInterval(() => { if (m.content) save(chat, 0); }, bodyOf(chat).length > 1e6 ? 30000 : 5000);
@@ -721,14 +736,14 @@ async function reply() {
   } catch (e) {
     if (e.name === 'AbortError') m.finish = 'stopped'; else m.error = 'Reply failed: ' + e.message;
   }
-  clearInterval(paint); clearInterval(keep); running = null; save(chat, 0);
-  if (cur === chat) { const log = $('log'); renderChat(log.scrollHeight - log.scrollTop - log.clientHeight > 80); } else renderSend();
+  clearInterval(paint); clearInterval(keep); runs.delete(chat); save(chat, 0);
+  if (cur === chat) { const log = $('log'); renderChat(log.scrollHeight - log.scrollTop - log.clientHeight > 80); } else renderList();
   tick();
 }
 $('send').onclick = send; $('new').onclick = newChat;
 function grow() { const t = $('input'); t.style.height = 'auto'; t.style.height = Math.min(240, t.scrollHeight) + 'px'; }
 $('input').oninput = grow;
-$('input').onkeydown = e => { if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); if (!running) send(); } };
+$('input').onkeydown = e => { if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); if (!runs.has(cur)) send(); } };
 for (const [btn, cls] of [['tchats', 'nochats'], ['tparams', 'noparams']]) {
   if (recall('studio.' + cls, innerWidth < 900)) $('chat').classList.add(cls);
   $(btn).onclick = () => store('studio.' + cls, $('chat').classList.toggle(cls));
@@ -792,8 +807,8 @@ function renderModels() {
   modelsKey = key;
   $('msum').textContent = `${stats.models.length} installed, ${gb(stats.models.reduce((a, m) => a + m.size, 0))} on disk, ${gb(stats.disk_free)} free. One model is loaded at a time.`;
   $('mlist').replaceChildren(...stats.models.map(m => {
-    const facts = [m.engine === 'llama.cpp' ? 'Compressed (GGUF)' + (m.device ? ', on the ' + m.device : '') : m.engine === 'max' ? 'Full size, tuned for Intel Max cards' : 'Full size', m.arch, m.context && m.context.toLocaleString() + ' token context', m.layers && m.layers + ' layers', gb(m.size), m.system_bytes && mem(m.system_bytes) + ' in system memory'].filter(Boolean).join(', ');
-    return h('div', {className: 'item'}, h('div', {}, h('b', {textContent: m.name}), m.loaded && h('span', {className: 'tag ok', textContent: 'Loaded'}), m.can_use_tools && m.engine === 'llama.cpp' && h('span', {className: 'tag', textContent: 'Tools', title: 'Can call tools that a program offers it through the API'}), m.custom_code && h('span', {className: 'tag warn', textContent: 'Runs its own code', title: 'This model ships Python code that runs on this machine when loaded'}), h('div', {className: 'sub', textContent: facts}), h('div', {className: 'sub mono', textContent: m.path}), contextPicker(m), speedEl(m)),
+    const facts = [m.engine === 'llama.cpp' ? 'Compressed (GGUF)' + (m.device ? ', on the ' + m.device : '') : m.engine === 'max' ? 'Full size, tuned for Intel Max cards' : 'Full size', m.arch, m.context && m.context.toLocaleString() + ' token context' + (m.chats > 1 ? ` for each of ${m.chats} chats` : ''), m.layers && m.layers + ' layers', gb(m.size), m.system_bytes && mem(m.system_bytes) + ' in system memory'].filter(Boolean).join(', ');
+    return h('div', {className: 'item'}, h('div', {}, h('b', {textContent: m.name}), m.loaded && h('span', {className: 'tag ok', textContent: 'Loaded'}), m.can_use_tools && m.engine === 'llama.cpp' && h('span', {className: 'tag', textContent: 'Tools', title: 'Can call tools that a program offers it through the API'}), m.custom_code && h('span', {className: 'tag warn', textContent: 'Runs its own code', title: 'This model ships Python code that runs on this machine when loaded'}), h('div', {className: 'sub', textContent: facts}), h('div', {className: 'sub mono', textContent: m.path}), contextPicker(m), chatsPicker(m), speedEl(m)),
       h('div', {className: 'go'}, h('button', {className: m.loaded ? '' : 'pri', textContent: m.loaded ? 'Eject' : 'Load', disabled: !!stats.loading, onclick: () => m.loaded ? eject(m.name) : load(m.name)}),
         h('button', {textContent: 'Delete', disabled: m.loaded || !!stats.loading, onclick: async () => { if (!confirm(`Delete ${m.name} (${gb(m.size)}) from disk? To use it again you would have to download it again.`)) return; const d = await post('/admin/delete', {name: m.name}); toast(d.ok ? m.name + ' deleted' : d.error); tick(); }})));
   }));
@@ -811,6 +826,16 @@ function contextPicker(m) {
     h('option', {value: 0, textContent: 'Automatic, what fits on the card'}), ...sizes.map(n => h('option', {value: n, textContent: n.toLocaleString() + ' tokens'})));
   s.value = m.context_choice || 0;
   return h('label', {className: 'ctxpick'}, 'Context', s);
+}
+// More chats at once: more tokens per second in total, fewer for each, and they share the context.
+function chatsPicker(m) {
+  if (m.engine !== 'llama.cpp') return null;
+  const s = h('select', {onchange: async () => {
+    const d = await post('/admin/memory', {name: m.name, chats: s.value});
+    toast(!d.ok ? d.error : m.loaded ? 'Saved. Eject and load the model again to use it.' : 'Saved. Used when the model loads.'); tick(); }},
+    ...[1, 2, 4, 8].map(n => h('option', {value: n, textContent: n === 1 ? '1, fastest for a single chat' : `${n}, each gets 1/${n} of the context`})));
+  s.value = m.chats_choice || 1;
+  return h('label', {className: 'ctxpick', title: 'How many chats or programs the model answers at the same time. With more than one, draft models are not used.'}, 'Chats at once', s);
 }
 $('ramgb').oninput = () => $('ramgb').dataset.edited = '1';
 $('ramsave').onclick = async () => {

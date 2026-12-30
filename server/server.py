@@ -48,6 +48,7 @@ import chats
 import full_models
 import gguf_engine
 import memory_plan
+import turns
 import older_engine
 import max_card
 import max_engine
@@ -168,7 +169,7 @@ app.add_middleware(SameSiteOnly)
 
 _loaded: dict[str, tuple] = {}      # name -> (tokenizer, model)
 _load_lock = threading.Lock()
-_gen_lock = threading.Lock()
+_turns = turns.Turns()
 _recent = deque(maxlen=20)          # recent generation metrics
 _downloads: dict[str, dict] = {}    # repo -> progress record
 _started_at = time.time()
@@ -271,32 +272,30 @@ def _engine_memory() -> tuple[int, int]:
 
 # ---------- speed check ----------
 _checking: dict = {}                # {name, done, total} while a speed check runs
-_chats_waiting = 0                  # chats running or waiting for the model
 _last_chat = 0.0
-_chat_count_lock = threading.Lock()
+_check_lock = threading.Lock()
 QUIET = 5                           # seconds without a chat before the check goes on
 
 
-class _chat_turn:
-    """Holds the model for one chat. The speed check stays out of the way meanwhile."""
+def _chats_here() -> int:
+    """Chats running or waiting for the model."""
+    return sum(_turns.counts().values())
 
-    def __enter__(self):
-        global _chats_waiting
-        with _chat_count_lock:
-            _chats_waiting += 1
-        _gen_lock.acquire()
 
-    def __exit__(self, *_):
-        global _chats_waiting, _last_chat
-        _gen_lock.release()
-        with _chat_count_lock:
-            _chats_waiting -= 1
-            _last_chat = time.time()
+@contextmanager
+def _chat_turn(engine=None):
+    """Holds a place at the model for one chat. The speed check stays out of the way meanwhile."""
+    global _last_chat
+    try:
+        with _turns.chat(getattr(engine, "chats", 1)):
+            yield
+    finally:
+        _last_chat = time.time()
 
 
 def start_speed_check(name: str, engine, path: Path) -> bool:
     """Check this model in the background. False if one is running already."""
-    with _chat_count_lock:
+    with _check_lock:
         if _checking:
             return False
         _checking.update(name=name, done=0, total=1)
@@ -304,14 +303,14 @@ def start_speed_check(name: str, engine, path: Path) -> bool:
     @contextmanager
     def turn():
         while True:
-            while _chats_waiting or time.time() - _last_chat < QUIET:
+            while _chats_here() or time.time() - _last_chat < QUIET:
                 if _loaded.get(name) is not engine:
                     raise speedcheck.Interrupted("unloaded")
                 time.sleep(0.2)
-            with _gen_lock:
+            with _turns.alone():
                 if _loaded.get(name) is not engine:
                     raise speedcheck.Interrupted("unloaded")
-                if not _chats_waiting:
+                if not _chats_here():
                     yield
                     return
 
@@ -407,7 +406,7 @@ def _load(name: str, path: str):
         try:
             engine = gguf_engine.Engine(
                 Path(path), Path(__file__).parent / "llama-server.log", found.get("switches"),
-                memory["context"].get(name), system_gb)
+                memory["context"].get(name), system_gb, memory["chats"].get(name, 1))
         except memory_plan.DoesNotFit as exc:
             if memory["system_gb"] and not system_gb:
                 raise RuntimeError(f"{exc} System memory is not used while the Linux setting MGLRU is on: "
@@ -644,6 +643,8 @@ def stats():
                      "elapsed": round(time.time() - _loading.get("started", time.time()), 1)}
                     if _loading else None),
         "checking": dict(_checking) or None,
+        "chats": {**_turns.counts(),
+                  "limit": max((getattr(e, "chats", 1) for e in list(_loaded.values())), default=1)},
         "uptime_seconds": int(time.time() - _started_at),
         "throughput": {
             "last": _recent[-1] if _recent else None,
@@ -661,9 +662,10 @@ def stats():
                 **describe(p),
                 "speed": speedcheck.saved(p, gguf_engine.SYCL_BIN) if p.suffix == ".gguf" else None,
                 "context_choice": memory["context"].get(n),
+                "chats_choice": memory["chats"].get(n, 1),
                 "max_context": describe(p).get("context"),
                 # A loaded GGUF reports the context that actually fitted.
-                **({"context": e.context, "device": max_card.NAME, "system_bytes": e.system_bytes}
+                **({"context": e.context, "device": max_card.NAME, "system_bytes": e.system_bytes, "chats": e.chats}
                    if isinstance(e := _loaded.get(n), gguf_engine.Engine) else {}),
             }
             for n, p in models.items()
@@ -965,12 +967,16 @@ def set_defaults(temperature: float | None = None, top_p: float | None = None,
 
 
 @app.post("/admin/memory")
-def set_memory(system_gb: int | None = None, name: str | None = None, context: int | None = None):
-    """How much system memory models may use, and one model's context (0 is automatic).
+def set_memory(system_gb: int | None = None, name: str | None = None, context: int | None = None,
+               chats: int | None = None):
+    """How much system memory models may use, one model's context (0 is automatic) and how many
+    chats it answers at once.
     Used from the next load on."""
     if name is not None and name not in discover():
         return {"ok": False, "error": f"unknown model {name!r}"}
-    return {"ok": True, **memory_plan.save(system_gb, name, context)}
+    if chats is not None and (name is None or chats not in memory_plan.CHATS):
+        return {"ok": False, "error": f"name a model and choose one of {memory_plan.CHATS} chats"}
+    return {"ok": True, **memory_plan.save(system_gb, name, context, chats)}
 
 
 @app.post("/admin/load")
@@ -1002,7 +1008,7 @@ def admin_speedcheck(name: str):
 def admin_unload(name: str):
     if name not in _loaded:
         return {"ok": False, "error": f"{name!r} is not loaded"}
-    with _gen_lock, _load_lock:
+    with _turns.alone(), _load_lock:
         _unload_locked(name)
     return {"ok": True, "model": name, "loaded": sorted(_loaded)}
 
@@ -1341,7 +1347,7 @@ def chat(req: ChatRequest):
 
     if engine and not req.stream:
         parts, thoughts, calls, done = [], [], {}, {}
-        with _chat_turn():
+        with _chat_turn(engine):
             t0 = time.time()
             try:
                 for kind, item in engine.chat(_engine_body(req)):
@@ -1382,7 +1388,7 @@ def chat(req: ChatRequest):
             }) + "\n\n"
 
         def gen_engine():
-            with _chat_turn():
+            with _chat_turn(engine):
                 body = _engine_body(req)
                 if req.progress and isinstance(engine, gguf_engine.Engine):
                     body["return_progress"] = True
@@ -1432,7 +1438,7 @@ def chat(req: ChatRequest):
 
                 def work():
                     # Without end() a crash here would leave the reader waiting
-                    # forever while holding _gen_lock.
+                    # forever while holding its turn.
                     try:
                         model.generate(**kwargs)
                     except Exception as exc:                     # noqa: BLE001

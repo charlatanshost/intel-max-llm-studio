@@ -190,7 +190,7 @@ class Engine:
     """One running llama-server."""
 
     def __init__(self, path: Path, log_path: Path, switches: dict | None = None,
-                 context: int | None = None, system_gb: int = 0):
+                 context: int | None = None, system_gb: int = 0, chats: int = 1):
         self.path = path
         # Speed settings found by speedcheck.py. The engine reads this file while it runs.
         self.switches = dict(switches or {})
@@ -198,6 +198,7 @@ class Engine:
         self.steps_file = log_path.with_name("llama-server.control.steps")
         self.set_switches(self.switches)
         self.log_path = log_path
+        self.chats = max(1, chats)              # answered at once
         facts = describe(path)
         self.arch = facts["arch"]
         with socket.socket() as s:
@@ -210,12 +211,13 @@ class Engine:
         # the driver for minutes.
         # Without -c, llama-server shrinks the context to fit the card.
         args = ["-m", str(path), "--host", "127.0.0.1", "--port", str(self.port),
-                "-np", "1", "--reasoning-format", "none",
+                "-np", str(self.chats), "--reasoning-format", "none",
                 "--fit-target", str(memory_plan.CARD_RESERVE)]
         env = dict(os.environ)
         env["ZES_ENABLE_SYSMAN"] = "1"          # lets it read free GPU memory
         env.setdefault("ONEAPI_DEVICE_SELECTOR", "level_zero:gpu")   # server.py names one of several
-        self.draft = drafter(path)
+        # Several chats fill the passes by themselves, and draft models are only tested with one.
+        self.draft = drafter(path) if self.chats == 1 else None
         self.system_bytes = 0                   # model data in system memory because the card is full
         placed = None
         planner, free = SYCL_BIN.with_name("llama-fit-params"), memory_plan.card_free()
@@ -223,14 +225,20 @@ class Engine:
             found = memory_plan.plan(
                 memory_plan.runner(planner, path, SETVARS, env), self.arch, facts["context"] or 0,
                 self.draft[0].stat().st_size // 1024 ** 2 if self.draft else 0,
-                context, system_gb, free, memory_plan.ram_available())
+                context, system_gb, free, memory_plan.ram_available(), self.chats)
             placed, self.system_bytes = found["args"], found["system"]
             if not found["draft"]:
                 self.draft = None
-        elif context or system_gb:
-            raise RuntimeError("this engine build has no memory planner. Run setup.sh again, "
-                               "or set the context to Automatic and the system memory to 0")
+        elif context or system_gb or self.chats > 1:
+            raise RuntimeError("the memory planner is missing or the driver does not say how much of the card "
+                               "is free. Run setup.sh again, or set the context to Automatic, the system "
+                               "memory to 0 and the chats at once to 1")
         args += placed or ["-ngl", "999"]
+        if self.chats > 1:
+            # One cache for all chats, which the fast attention steps need. A full cache would end every
+            # chat, so each may use an equal share. Idle chats stay on the card.
+            share = int(placed[placed.index("-c") + 1]) // self.chats
+            args += ["--kv-unified", "--kv-unified-per-slot", str(share), "--no-cache-idle-slots"]
         if self.system_bytes:
             # Read into memory of its own: mapped files would be dropped and read from disk again.
             args += ["--load-mode", "none"]

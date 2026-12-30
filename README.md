@@ -24,6 +24,7 @@ driver step has not been done on a new machine.
 - An OpenAI-compatible API, with tool calls and structured answers (JSON or your own schema) for GGUF models. Tested with Qwen3-8B,
   Qwen4 and Inkling 2 Mini. The OpenCode coding assistant works with Qwen4. Ouro has no tool support, but does structured answers. Studio passes tool calls to your program and never
   runs them itself. Coding assistants need long contexts, which you can set for each model under Models
+- Up to 8 chats or programs answered at once by a compressed model
 - Optional use of system memory, up to a limit you set, for longer contexts and models that do not fit on the card (slower)
 
 | Model | Format | Reply speed on a Max 1100 | Reading a long prompt |
