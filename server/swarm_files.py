@@ -17,6 +17,7 @@ import secrets
 import stat
 import threading
 import time
+import warnings
 from pathlib import Path
 
 import attachments
@@ -93,6 +94,22 @@ def calculate(expression) -> str:
         raise Refused(f"{text[:100]!r} is not a sum that can be worked out") from None
     # 0.1 + 0.2 is meant to be 0.3
     return f"{text} = {out if isinstance(out, int) else format(out, '.12g')}"
+
+
+def broken(path: str, text: str) -> str:
+    """Why this Python file cannot run at all, or nothing. It is only read, never run."""
+    if not path.lower().endswith(".py"):
+        return ""
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            ast.parse(text)
+    except SyntaxError as exc:
+        line = (text.split("\n")[exc.lineno - 1:exc.lineno] or [""])[0] if exc.lineno else ""
+        return f"line {exc.lineno}: {HIDDEN.sub('?', f'{exc.msg}: {line.strip()[:200]}')}"
+    except (ValueError, RecursionError, MemoryError):
+        pass
+    return ""
 
 
 def lines_like(old: str, new: str) -> str:
@@ -295,6 +312,10 @@ class Folder:
             raise Refused("Only text can be written")
         if before is not None and new == old:
             raise Refused(f"{path} already has exactly this text")
+        wrong = broken(path, new)
+        if wrong and (before is None or not broken(path, old)):
+            raise Refused(f"{path} was NOT changed, because it would not run any more. {wrong}. Correct this and try again. "
+                          "If quotes or brackets get lost, replace whole lines or write the whole file.")
         diff = "\n".join(line.rstrip("\r\n") for line in difflib.unified_diff(
             old.splitlines(True), new.splitlines(True), "before", "after", n=3)) if before is not None else ""
         # Characters that hide or reorder text would show the user something else than what is written.
@@ -303,7 +324,8 @@ class Folder:
             after = new.encode("utf-8")
         except UnicodeEncodeError:
             raise Refused("The text has characters that cannot be written") from None
-        return {"path": path, "parts": parts, "before": before, "after": after, "new": before is None, "diff": shown}
+        return {"path": path, "parts": parts, "before": before, "after": after, "new": before is None, "diff": shown,
+                "broken": wrong}
 
     def apply(self, change: dict) -> None:
         """Write an approved change, unless the file is no longer the one it was made for."""

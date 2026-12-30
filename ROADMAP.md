@@ -10,11 +10,11 @@ The aim stays the same: run models as their authors designed them, as fast as a 
 - [x] Roles, and a model for each role
 - [x] A review for mistakes before the final answer
 - [x] Workers can use the files in one folder, with your approval for each change
-- [x] Workers can build on each other: each one sees the results before its own. Tried with a small model on the processor, not yet
-      on a Max card
+- [x] Workers can build on each other: each one sees the results before its own
 - [x] Saved runs: each run is kept on the computer, to open it again, compare it with others or run its plan again
-- [x] Running programs: workers can test the code they write, in a sealed container without internet access. Python only, and not
-      tried on a Max card yet
+- [x] Running programs: workers can test the code they write, in a sealed container without internet access. Python only
+- [x] A list of what is not finished, made by the program and not by a model
+- [ ] Repeat the file and program job on a Max card with these checks
 - [ ] More in the container, such as pytest, NumPy, a C compiler or Node.js
 - [ ] A calculator for the reviewer. Only workers with a folder have one now
 

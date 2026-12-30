@@ -41,7 +41,7 @@ TOOL = {"type": "function", "function": {
                    "fresh copy of the folder, with the files as they are saved now. No internet and no input. Files it "
                    f"makes are thrown away, so print what you need. It is stopped after {SECONDS} seconds.",
     "parameters": {"type": "object", "required": ["command"], "properties": {
-        "command": {"type": "string", "description": "For example: python3 test.py"}}}}}
+        "command": {"type": "string", "description": "For example: python3 test.py. Inside python3 -c \"...\" use only single quotes."}}}}}
 
 
 def _env() -> dict:
@@ -128,7 +128,8 @@ class _Output(threading.Thread):
 
 def _command(name: str, mark: str, command: str, rules: str) -> list[str]:
     limits = {"MemoryMax": f"{MEMORY}G", "MemorySwapMax": "0", "TasksMax": "128", "CPUQuota": "400%", "CPUWeight": "20",
-              "RuntimeMaxSec": str(SECONDS + 20), "TimeoutStopSec": "2", "OOMPolicy": "continue", "OOMScoreAdjust": "900"}
+              "RuntimeMaxSec": str(SECONDS + 20), "TimeoutStopSec": "2", "OOMPolicy": "continue",     # "kill" would also show a warning on the desktop
+              "OOMScoreAdjust": "900"}
     return ["systemd-run", "--user", "--pipe", "--wait", "--collect", "--quiet", f"--unit={name}",
             *[f"--property={k}={v}" for k, v in limits.items()],
             "podman", "run", "--rm", "--interactive", "--pull=never", f"--name={name}",

@@ -114,4 +114,46 @@ ev, s = go([R, R, W, R, "ok"], [(True, "")], programs=box_run) if not (box.root 
 assert "already ran" in s["results"][1] and "exit code 1" in s["results"][3], "only again after a change"
 ev, s = go(["Works"], programs=box_run); assert "No program was run or tested" in s["final"][-1]["content"]
 ev, s = go([R, "ok"]); assert "there is no tool run_command" in s["results"][0] and "cannot run anything" in s["plan"][0]["content"] and "run_command" not in s["worker"][0]["content"]
+# What the program can see for itself: files that cannot run, are missing or were not tested.
+task = lambda t: [{"title": "One", "task": t}]
+(box.root / "shop.py").write_text('def f():\n    """Text."""\n    return 1\n'); fine = (box.root / "shop.py").read_text()
+bad = [("edit_file", {"path": "shop.py", "old_text": 'Text."""', "new_text": 'Text."'})]
+ev, s = go([bad, "Done"]); assert "NOT changed" in s["results"][0] and "line " in s["results"][0] and (box.root / "shop.py").read_text() == fine and not [e for e in ev if e["type"] == "change"]
+ev, s = go([[("write_file", {"path": "worse.py", "content": "def f(:"})], "Done"]); assert "NOT changed" in s["results"][0] and not (box.root / "worse.py").exists()
+(box.root / "old.py").write_text("print 1\nprint 2\n")           # was broken before: every step may be saved, and is told
+ev, s = go([[("edit_file", {"path": "old.py", "old_text": "print 1", "new_text": "print(1)"})], "Done"], [(True, "")]); assert "still cannot run, line 2" in s["results"][0] and "old.py cannot run" in s["final"][-1]["content"]
+late = [("write_file", {"path": "invoice.md", "content": "530"})]
+ev, s = go(["# Invoice", "# Invoice", late, "Saved it"], [(True, "")], tasks=task("Save the sum in invoice.md, see www.example.com and shop.total.")); assert (box.root / "invoice.md").exists() and "does not exist" not in s["final"][-1]["content"], "reminded again"
+said = [m["content"] for m in s["worker"] if m["role"] == "user"]; assert len(said) == 3 and all("invoice.md is named in this part but does not exist" in x for x in said[1:])
+(box.root / "invoice.md").unlink(); ev, s = go(["# Invoice"], tasks=task("Save the sum in invoice.md")); assert s["rounds"] == 4 and "invoice.md is named in this part but does not exist" in s["final"][-1]["content"], "gives up, and the checker is told"
+assert ev[-1]["open"] == [{"part": "One", "text": "invoice.md is named in this part but does not exist."}]
+ev, s = go([late, "No"], [(False, "use another name")], tasks=task("Save the sum in invoice.md")); assert "does not exist" not in s["final"][-1]["content"], "declined is not missing"
+good = [("write_file", {"path": "shop.py", "content": "def f():\n    return 2"})]; passes = lambda *a: ("ended with exit code 0", "2")
+ev, s = go([good, "Fixed", "Fixed", R, "Tested"], [(True, "")], programs=passes); assert "No program was run after" not in s["final"][-1]["content"] and s["rounds"] == 5
+ev, s = go([R, "Fixed"], programs=box_run); assert "The last command that was run failed" in s["final"][-1]["content"] and len(ev[-1]["open"]) == 1
+for quoted, told in (('python3 -c "f({"a": 1})"', True), ("python3 -c \"f({'a': 1})\"", False), ('python3 -c "f()"; ls', False)):
+    ev, s = go([[("run_command", {"command": quoted})], "ok"], programs=box_run); assert ("double quotes inside" in s["results"][0]) is told, quoted
+# A failing test may not simply be changed to fit the program.
+(box.root / "test_shop.py").write_text("assert f() == 477\n")
+bend = [("edit_file", {"path": "test_shop.py", "old_text": "477", "new_text": "520"})]
+ev, s = go([R, bend, bend, "ok"], [(True, "")], programs=box_run); asks = [e for e in ev if e["type"] == "change"]
+assert "PROGRAM is wrong" in s["results"][1] and len(asks) == 1 and "expected values" in asks[0]["warn"] and any("test_shop.py was changed after" in o["text"] for o in ev[-1]["open"])
+assert "test_shop.py was changed after" in s["final"][-1]["content"]
+ev, s = go([R, bend, good, "ok"], [(True, "")], programs=box_run); assert not any("was changed after a" in o["text"] for o in ev[-1]["open"]), "it corrected the program instead"
+(box.root / "test_shop.py").write_text("assert f() == 477\n"); ev, s = go([bend, "ok"], [(True, "")], programs=passes); assert "warn" not in [e for e in ev if e["type"] == "change"][0]
+# Repeating a command for nothing takes the tool away until a file is saved.
+offered = []; seen = {"context": 16384}; base = model([R] * 7 + ["Done"], seen)
+def spy(*a, tools=None, **k):
+    offered.append(bool(tools) and any(t["function"]["name"] == "run_command" for t in tools[0])); return base(*a, tools=tools, **k)
+list(swarm.run("The job", 2, 16384, spy, count, tasks=task("x"), files=box, approvals=sf.Approvals(), programs=box_run)); assert offered[:5] == [True] * 4 + [False], offered
+# A file written without end: the next try is kept shorter.
+rooms = []
+def endless(messages, stop, most, schema, name, tools=None):
+    if tools and tools[1]:
+        rooms.append(most)
+        if len(rooms) < 3:
+            yield "calls", [{"id": "", "type": "function", "function": {"name": "write_file", "arguments": '{"path": "a.txt", "content": "'}}]
+            yield "done", {"tokens": 9, "reason": "length", "speed": 1}; return
+    yield "text", "Done"; yield "done", {"tokens": 5, "reason": "stop", "speed": 1}
+list(swarm.run("The job", 2, 16384, endless, count, tasks=task("x"), files=box, approvals=sf.Approvals())); assert rooms[0] == swarm.LONGEST and rooms[1] < 3000, rooms
 print("all passed")

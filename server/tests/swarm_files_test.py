@@ -58,7 +58,7 @@ assert len(box.read("long.txt", 1, 300)) < 400; refused(box.read, "long.txt", 50
 (root / "bin.dat").write_bytes(b"\x00\x01"); refused(box.read, "bin.dat", 1, 300); refused(box.prepare, "write_file", {"path": "bin.dat", "content": "x"})
 (root / "latin.txt").write_bytes(b"caf\xe9"); refused(box.prepare, "write_file", {"path": "latin.txt", "content": "x"})
 
-c = box.prepare("write_file", {"path": "bidi.py", "content": "a\u202eb\x1b[2Kc\td"}); assert c["diff"] == "a<U+202E>b<U+001B>[2Kc\td\n" and "\u202e".encode() in c["after"]
+c = box.prepare("write_file", {"path": "bidi.txt", "content": "a\u202eb\x1b[2Kc\td"}); assert c["diff"] == "a<U+202E>b<U+001B>[2Kc\td\n" and "\u202e".encode() in c["after"]
 refused(box.prepare, "write_file", {"path": "a\u202eb.py", "content": "x"}); refused(box.prepare, "write_file", {"path": "x.py", "content": "\ud800"})
 
 (root / "win.txt").write_bytes(b"one\r\ntwo\r\nthree\r\n"); c = box.prepare("edit_file", {"path": "win.txt", "old_text": "one\ntwo", "new_text": "1\n2"}); box.apply(c)

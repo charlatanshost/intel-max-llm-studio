@@ -1086,7 +1086,7 @@ function askChange(e) {
     } catch (x) { toast(x.message); for (const b of box.querySelectorAll('button')) b.disabled = false; }
   };
   const why = h('input', {placeholder: 'What to do instead. Without this it will not ask for this file again.', ariaLabel: 'Reason for declining', maxLength: 1000});
-  const box = h('div', {className: 'change'}, h('div', {}, title, h('b', {className: 'mono', textContent: e.path})),
+  const box = h('div', {className: 'change'}, h('div', {}, title, h('b', {className: 'mono', textContent: e.path})), e.warn && h('p', {className: 'note bad', textContent: e.warn}),
     h('pre', {}, ...lines.map(l => h('div', {className: e.new || l[0] === '+' ? 'add' : l[0] === '-' ? 'del' : l.startsWith('@@') ? 'at' : '', textContent: l}))),
     h('div', {}, h('button', {className: 'pri', textContent: 'Approve', onclick: () => answer(true)}), h('button', {textContent: 'Decline', onclick: () => answer(false, why.value)}), why));
   box.dataset.key = e.key; $('s_ask').append(box);
@@ -1159,7 +1159,7 @@ async function reuseRun(r) {
 }
 function versus() {
   const facts = r => { const a = r.about; return [['Saved', when(r.updated)], ['Models', a.models.join(' and ')], ['Workers', `${a.workers}, ${HOW[a.turn]}`], ['Team', r.team?.roles?.length ? r.team.name || r.team.roles.map(x => x.name).join(', ') : 'Automatic'],
-    ['Review', a.review ? 'yes' : 'no'], ['Thinking', a.think ? 'yes' : 'no'], ['Files', a.folder ? a.folder + (a.programs ? ', could run programs' : '') : 'none'], ['Time', took(a) || a.state], ['Tokens', a.tokens == null ? 'not counted' : a.tokens.toLocaleString()]]; };
+    ['Review', a.review ? 'yes' : 'no'], ['Thinking', a.think ? 'yes' : 'no'], ['Open points', r.end?.open?.length ? r.end.open.map(o => o.text).join(' ') : r.end ? 'nothing found' : 'not known'], ['Files', a.folder ? a.folder + (a.programs ? ', could run programs' : '') : 'none'], ['Time', took(a) || a.state], ['Tokens', a.tokens == null ? 'not counted' : a.tokens.toLocaleString()]]; };
   const md = (text, none) => text ? h('div', {className: 'body'}, ...[markdown(text)].flat()) : h('p', {className: 'muted', textContent: none});
   return [h('h2', {}, 'Comparison ', h('button', {textContent: 'Close', onclick: () => { sw.compare = null; renderSwarm(); }})),
     h('div', {className: 'versus', style: `grid-template-columns:repeat(${sw.compare.length},minmax(240px,1fr))`}, ...sw.compare.map(r => h('div', {}, h('p', {}, h('b', {textContent: r.title})),
@@ -1298,6 +1298,7 @@ function renderSwarm() {
   if (sw.asking) out.push(planEditor());
   else {
     if (sw.end?.changes?.length) out.push(h('h2', {textContent: 'Files'}), ...sw.end.changes.map(c => h('div', {}, h('span', {className: 'mono', textContent: c.path}), h('span', {className: 'tag' + (c.result === 'saved' ? ' ok' : ''), textContent: c.result}))));
+    if (sw.end?.open?.length) out.push(h('h2', {textContent: 'Not finished, or to check'}), h('p', {className: 'muted', textContent: 'Checked by the program itself. Trust this more than the answer below.'}), ...sw.end.open.map(o => h('div', {className: 'note bad', textContent: `${o.part}: ${o.text}`})));
     if (f) {
       const body = h('div', {className: 'body'}), st = h('span', {className: 'st'});
       f.paint = () => { st.textContent = f.state === 'done' && sw.end ? `All agents: ${sw.end.tokens.toLocaleString()} tokens in ${sw.end.seconds} s` : 'Checker: ' + agentState(f);

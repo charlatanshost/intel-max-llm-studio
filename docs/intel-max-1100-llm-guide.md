@@ -375,8 +375,23 @@ shares the computer's kernel, so a flaw in the kernel could let a program out. D
 
 A test that passes is not proof. In our runs Qwen3-8B first called a fix proven after a run that printed nothing. Now such runs are
 marked, and a command is not run again while no file has changed. In a later run it did test properly, but its fix was only right for the one
-example in the job. Give several examples, and read the change before you approve it. This was tried with the model on the processor,
-not yet on the Max.
+example in the job. Give several examples, and read the change before you approve it.
+
+**What the program checks itself.** The page lists what is not finished above the final answer: files that a part names but that do not
+exist, Python files that cannot run, programs not run since their last change, commands that failed, and tests that were changed after a failure. Workers are reminded of these up to
+three times. A change that would stop a working Python file from running is refused before you are asked. An empty list does not mean
+that everything is right.
+
+These checks come from a job that failed on the Max, with Qwen4 as planner, reviewer and checker and Qwen3-8B as three workers building on
+each other. Loading took 89 s and the job 152 s. The tools worked and the sums were right, but a worker left out quotes, so the program it
+had to fix no longer ran. The invoice file was never written, and the final answer was 44 tokens of nonsense. We could not repeat the
+nonsense, so it may still happen. The job has not been run on the Max again since.
+
+With the checks, Qwen3-8B did the whole job twice on the processor, and failed both times. All files were written and could run, and the
+invoice totals were right, but the program still subtracted 10 instead of 10 percent. In the first run a worker's tests found this, and it
+then changed the tests until they passed. That is why a worker is now told to correct the program instead, and the page warns you if it
+changes the test anyway. In the second run the tests did not fit the program at all, and the page and the final answer said that the job was
+not finished. So the checks make failures visible, but they do not make a small model a good programmer.
 
 Small models claim things they did not do: in our tests Qwen3-8B reported declined changes as made. So the program keeps its own record,
 shows it to each worker before it finishes and to the checker, and lists the files above the final answer. Trust that list. The workers
@@ -396,7 +411,6 @@ that is loaded for a single chat, which then has the whole context and can use i
 an earlier one, such as counting, then pricing, then writing the order. In the other two ways no worker sees another's work. The planner
 puts the parts in a fitting order, and you can change them under "Show me the plan first". Up to a third of a worker's chat is
 kept for the earlier results, and longer ones are cut. A mistake can be passed on, so the workers are told to correct what they find.
-This was tried with Qwen3-8B on the processor, not yet on the Max.
 
 "Saved runs" on the Swarm page lists earlier runs. A run is saved when it ends, also when you stopped it or it failed, once an agent has
 written something. If you close the page before that, it is not saved. You can open a run, put two or three next to each other, or use its

@@ -21,6 +21,7 @@ import swarm_files
 
 MOST = 8                    # workers
 SPARE = 700                 # tokens for the instructions around the job and the results
+REMINDERS = 3               # times a worker is told what is still open
 ROUNDS = 24                 # times a worker may use tools
 LONGEST = 8192              # tokens in one reply with tools, which may hold a whole file
 LEAST = 200                 # an answer shorter than this is of no use
@@ -159,11 +160,14 @@ def review_prompt(job: str, results: list[tuple[str, str]], most: int, role: dic
 
 
 def checker_prompt(job: str, results: list[tuple[str, str]], missing: list[str], most: int, review: str = "",
-                   role: dict = NOBODY, files: bool = False) -> list[dict]:
+                   role: dict = NOBODY, files: bool = False, still_open: list[str] = ()) -> list[dict]:
     parts = joined(results)
     found = (f"\n\nA reviewer looked for mistakes in the results and wrote:\n{review}\n\nCorrect the mistakes that are real, "
              "everywhere they appear, and also every total, comparison and recommendation that depends on them. Do not "
-             "mention the review.") if review else ""
+             "mention the review." + (" You can correct only your text. A mistake in a file is still in that file, so report it as "
+                                      "not fixed." if files else "")) if review else ""
+    todo = ("\n\nThe program checked the folder just now. This is NOT finished or not certain, whatever is said above, and you cannot change it:\n- "
+            + "\n- ".join(still_open) + "\nBegin the answer with these points.") if still_open else ""
     gap = f"\n\nThese parts failed, so say what is missing: {'; '.join(missing)}" if missing else ""
     return [{"role": "system", "content":
              "Several workers each did a part of a job. Check their results for mistakes, contradictions and gaps, "
@@ -173,8 +177,16 @@ def checker_prompt(job: str, results: list[tuple[str, str]], missing: list[str],
                  " The workers could use the user's files. Say what was found, and which files were saved and which changes were "
                  "declined. For that only the record of the program counts, not what a worker claims. What the user "
                  "said there replaces what the job says. If the job was only to change "
-                 "files, a few sentences are enough." if files else "") + also(role)},
-            {"role": "user", "content": f"The job:\n{job}\n\nThe results:\n\n{parts}{gap}{found}\n\nNow write the final answer to the job."}]
+                 "files, a few sentences are enough. All work with files is finished and you have no tools: everything you can know is below. "
+                 "Your reply is the final answer itself. Say plainly what is NOT finished or does not work according to the record, such "
+                 "as a file that does not exist or a command that failed, and never describe that as done." if files else "") + also(role)},
+            {"role": "user", "content": f"The job:\n{job}\n\nThe results:\n\n{parts}{gap}{found}{todo}\n\nNow write the final answer to the job."}]
+
+
+FILE = re.compile(r"(?<![\w./-])(?:[\w-]+/)*[\w-]+\.(?:md|txt|py|csv|tsv|json|html|css|js|ts|sh|yaml|yml|toml|ini|sql|xml|c|h|cpp|rs|go|java)\b")
+
+
+TESTS = re.compile(r"(?:^|/)(?:test_[^/]*|[^/]*_test|tests)\.py$")
 
 
 def _is_json(text: str) -> bool:
@@ -303,6 +315,10 @@ def run(job: str, workers: int, context: int, ask, count, tasks: list[dict] | No
 
     changes = []                # (worker, path, what became of it, what the user said)
     tried = set()              # (worker, command, files saved before it)
+    steps = []                 # what was done, in order: (worker, "saved", path) or (worker, "ran", how it ended)
+    bent = {}                  # test file changed right after a command failed -> the worker's number
+    warned = set()             # (worker, test file) that was told not to fit the test to the program
+    repeats = {}               # worker -> commands it repeated for nothing since the last change
     ran = []                   # (worker, command, how it ended)
     closed = set()              # files the user has declined to change, so that nobody is asked again
 
@@ -316,7 +332,37 @@ def run(job: str, workers: int, context: int, ask, count, tasks: list[dict] | No
             own = [f"`{command}` {ended}" for w, command, ended in ran if w == who]
             said += (f" Commands run, the last ones: {'; '.join(own[-5:])}. An exit code of 0 does not prove that the output was right, and a run that printed nothing proves nothing."
                      if own else " No program was run or tested.")
-        return said
+        return said + "".join(f" {p}" for p in open_points(who))
+
+    def open_points(who) -> list[str]:
+        """What the program can see is not finished in this worker's part."""
+        declined = {p for _, p, what, _ in changes if what == "declined"}
+        here, part = {p for p, _ in files.files()}, f"{tasks[who]['title']} {tasks[who]['task']}"
+        points = [f"{name} is named in this part but does not exist." for name in dict.fromkeys(FILE.findall(part))
+                  if name not in declined and not any(p == name or p.endswith("/" + name) for p in here)]
+        points += [f"{path} cannot run, {why}." for path in dict.fromkeys(p for w, kind, p in steps if w == who and kind == "saved")
+                   if (why := swarm_files.broken(path, _read(path)))]
+        if programs:
+            # Another worker may have tested or repaired it later.
+            saved = max((i for i, (w, kind, p) in enumerate(steps) if w == who and kind == "saved" and p.endswith(".py")), default=-1)
+            own = max((i for i, (w, kind, _) in enumerate(steps) if w == who and kind == "ran"), default=-1)
+            if saved >= 0 and not any(kind == "ran" for _, kind, _ in steps[saved:]):
+                points.append("No program was run after the last change to one.")
+            elif own >= 0 and not any(kind == "ran" and "exit code 0" in how for _, kind, how in steps[own:]):
+                points.append("The last command that was run failed.")
+        return points
+
+    def to_check() -> list[tuple[str, str]]:
+        """(part, what) for the user and the checker: what is open, and what only a person can judge."""
+        return ([(t["title"], p) for i, t in enumerate(tasks) for p in open_points(i)]
+                + [(tasks[i]["title"], f"{path} was changed after a command failed. Check that it expects the right values.")
+                   for path, i in bent.items()])
+
+    def _read(path: str) -> str:
+        try:
+            return files._text(path)[1]
+        except (swarm_files.Refused, OSError):
+            return ""
 
     def use(who, call: dict, tokens: int) -> str:
         """Do what a worker asks for. Gives the text it gets back, at most about `tokens` long."""
@@ -326,7 +372,8 @@ def run(job: str, workers: int, context: int, ask, count, tasks: list[dict] | No
             if not isinstance(args, dict):
                 raise ValueError
         except ValueError:
-            return "Error: the arguments are not complete JSON. If the text was too long, write it in smaller files."
+            return "Error: the arguments are not complete, most likely because the text was too long. Nothing was done. Write a "\
+                   "much shorter text, at most 80 lines. For tests, five or six cases are enough."
         path = str(args.get("path") or "")[:200]
 
         def note(text):
@@ -356,6 +403,7 @@ def run(job: str, workers: int, context: int, ask, count, tasks: list[dict] | No
                 command = str(args.get("command") or "")
                 now = (who, command.strip(), sum(c[2] == "saved" for c in changes))
                 if now in tried:
+                    repeats[who] = repeats.get(who, 0) + 1
                     return ("Error: you already ran exactly this, and no file has changed since, so the result is the same. Read its "
                             "output above and do something else: correct the command, change the file, or give your result.")
                 events.put({"type": "calling", "id": who, "value": name})
@@ -369,8 +417,12 @@ def run(job: str, workers: int, context: int, ask, count, tasks: list[dict] | No
                 short = short if len(short) <= 160 else short[:160] + "..."
                 ended += "" if out else ", printed nothing"
                 ran.append((who, short, ended))
+                steps.append((who, "ran", ended))
                 note(f"Ran {short}: {ended}")
-                return f"The command {ended}" + (f". Its output:\n{ends_of(out, tokens, count)}" if out else
+                # Double quotes inside double quotes: the shell takes them away, and Python sees something else.
+                hint = (" Your command has double quotes inside double quotes, which the shell removes. Use single quotes inside."
+                        if re.search(r'-c "[^"]*"[^\s;|&]', command) and "exit code 0" not in ended else "")
+                return f"The command {ended}{hint and '.' + hint.rstrip('.')}" + (f". Its output:\n{ends_of(out, tokens, count)}" if out else
                     ". That tests nothing. Call the code with real values and print the result" +
                     (f", in this form: python3 -c \"from {script[1]} import *; print(...)\"" if script else "."))
             if name not in ("write_file", "edit_file"):
@@ -379,8 +431,18 @@ def run(job: str, workers: int, context: int, ask, count, tasks: list[dict] | No
             if change["path"] in closed:
                 return (f"The user has already declined this. {change['path']} is NOT changed. Do not try it again: "
                         "go on without it, and say in your result that it was declined.")
+            # The easy way to make a failing test pass is to change what it expects.
+            own = [how for w, kind, how in steps if w == who and kind == "ran"]
+            bending = bool(TESTS.search(change["path"]) and not change["new"] and own and "exit code 0" not in own[-1])
+            if bending and (who, change["path"]) not in warned:
+                warned.add((who, change["path"]))
+                return ("Error: nothing was changed yet. A command failed, and you want to change the test. First work out by hand, from the "
+                        "job and the description of the program, what the right value is. If the program gives something else, the "
+                        "PROGRAM is wrong: correct the program and leave the test. Only if the test itself is wrong, make this change again.")
             key = approvals.new()
-            events.put({"type": "change", "id": who, "key": key, **{k: change[k] for k in ("path", "new", "diff")}})
+            events.put({"type": "change", "id": who, "key": key, **{k: change[k] for k in ("path", "new", "diff")},
+                        **({"warn": "A command failed just before this, and now the test is changed. Check that the new expected values are "
+                                    "right, and not only what the program happens to give."} if bending else {})})
             answer = approvals.wait(key, stop)
             if answer is None:
                 raise Stopped
@@ -395,8 +457,14 @@ def run(job: str, workers: int, context: int, ask, count, tasks: list[dict] | No
                 closed.add(change["path"])      # with a reason the worker may try again, the way the user wants it
             changes.append((who, change["path"], "saved" if yes else "declined", said))
             events.put({"type": "answered", "id": who, "key": key, "result": changes[-1][2]})
+            if yes:
+                steps.append((who, "saved", change["path"]))
+                repeats.pop(who, None)
+                if bending:
+                    bent[change["path"]] = who
             said = f" The user says: {said}" if said else ""
-            return f"{change['path']} is saved.{said}" if yes else (
+            still = f" It still cannot run, {change['broken']}." if change["broken"] else ""
+            return f"{change['path']} is saved.{still}{said}" if yes else (
                 f"The user declined this. {change['path']} is NOT changed.{said} "
                 + ("Try again only if you can do what the user says." if said else
                    "Do not try it again, and say in your result that it was declined."))
@@ -415,7 +483,7 @@ def run(job: str, workers: int, context: int, ask, count, tasks: list[dict] | No
         def left() -> int:
             return own - told - sum(12 + count(m["content"]) + (count(json.dumps(m["tool_calls"])) if m.get("tool_calls") else 0)
                                     for m in messages)
-        asked = False
+        asked, longest = 0, LONGEST
         for turn in range(ROUNDS + 1):
             free = left()
             if free < LEAST:
@@ -423,8 +491,10 @@ def run(job: str, workers: int, context: int, ask, count, tasks: list[dict] | No
             allowed = turn < ROUNDS and free > answer_room + 800
             if not allowed:
                 messages[-1]["content"] += "\n\n(You cannot use tools any more. Give your result now.)"
+            # A worker that only repeats itself has to do something else.
+            offered = [t for t in tools if t is not sandbox.TOOL] if repeats.get(who, 0) >= 3 else tools
             text, calls, done = [], [], {}
-            with closing(ask(messages, stop, min(free - 60, LONGEST), None, role["model"], tools=(tools, allowed))) as reply:
+            with closing(ask(messages, stop, min(free - 60, longest), None, role["model"], tools=(offered, allowed))) as reply:
                 for kind, item in reply:
                     if stop.is_set():
                         raise Stopped
@@ -445,12 +515,14 @@ def run(job: str, workers: int, context: int, ask, count, tasks: list[dict] | No
             if not allowed:
                 break
             if not calls:
-                if asked or not said:
+                points = open_points(who)
+                if not said or asked >= (REMINDERS if points else 1):
                     break
                 # Workers stop with "now I will create ..." or claim what was not done, so they check it once.
-                asked = True
-                messages += [{"role": "assistant", "content": said}, {"role": "user", "content":
-                             f"Before you finish: {record(who)} Compare this with your part. If a file or change that your part asks "
+                asked += 1
+                cut = done.get("reason") == "length"
+                messages += [{"role": "assistant", "content": said[:1500] + (" ..." if len(said) > 1500 else "") if cut else said}, {"role": "user", "content":
+                             ("Your reply was too long and was cut off. " if cut else "") + f"Before you finish: {record(who)} Compare this with your part. If a file or change that your part asks "
                              "for is missing and was not declined, make it now with the tools. Otherwise give your complete result "
                              "again, and correct it if it says something else than this record."}]
                 events.put({"type": "fresh", "id": who})
@@ -459,6 +531,8 @@ def run(job: str, workers: int, context: int, ask, count, tasks: list[dict] | No
             for n, c in enumerate(calls):
                 c["id"] = c.get("id") or f"call-{turn}-{n}"
             broken = [c for c in calls if not _is_json(c["function"]["arguments"])]
+            if broken and done.get("reason") == "length":
+                longest = LONGEST // 3      # it wrote without end; do not let it do so again
             messages.append({"role": "assistant", "content": said, "tool_calls": [
                 # Templates read the arguments, so what is broken cannot go back in.
                 {**c, "function": {**c["function"], "arguments": "{}"}} if c in broken else c for c in calls]})
@@ -572,14 +646,16 @@ def run(job: str, workers: int, context: int, ask, count, tasks: list[dict] | No
             said = yield from together({"review": (team["reviewer"], review_prompt(job, results, words(limit["review"]), team["reviewer"]), most)})
             notes = shorten(said.get("review", ""), limit["review"], count)
         final = yield from together({"final": (
-            team["checker"], checker_prompt(job, results, missing, words(limit["final"]), notes, team["checker"], bool(files)), limit["final"])})
+            team["checker"], checker_prompt(job, results, missing, words(limit["final"]), notes, team["checker"], bool(files),
+                                            [f"{part}: {p}" for part, p in to_check()] if files else ()), limit["final"])})
         if "final" not in final:
             raise Problem("The checker did not finish. The parts are still below.")
         outcome = {}
         for _, path, what, _ in changes:           # a file that was saved once is changed, whatever came later
             outcome[path] = "saved" if "saved" in (what, outcome.get(path)) else what
         yield {"type": "end", "seconds": round(time.time() - t0, 1), "tokens": sum(used),
-               **({"changes": [{"path": p, "result": r} for p, r in sorted(outcome.items())]} if files else {})}
+               **({"changes": [{"path": p, "result": r} for p, r in sorted(outcome.items())],
+                   "open": [{"part": part, "text": p} for part, p in to_check()]} if files else {})}
     except Problem as exc:
         yield {"type": "error", "error": str(exc)}
     finally:
