@@ -22,7 +22,7 @@ The aim stays the same: run models as their authors designed them, as fast as a 
 
 - [x] Pause, cancel and continue downloads, also after a restart
 - [x] A waiting list, so that several downloads run one after the other
-- [x] Search in chats, and save a chat as a file
+- [x] Search in chats, and save a chat as a file, and open it again
 - [x] Pictures as input, for models that can see. Works on a Max card with Qwen4
 - [ ] Try a draft model together with pictures. Until then, Inkling with its vision part runs without one
 - [ ] An optional password, for use on a network

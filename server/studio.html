@@ -180,7 +180,7 @@
 
 <main>
   <section id="chat">
-    <aside id="chats"><button id="new" style="width:100%">New chat</button><input type="search" id="chatfind" placeholder="Search chats" aria-label="Search chats" autocomplete="off" maxlength="500" style="width:100%;margin-top:8px"><div id="findnote" class="muted" role="status"></div><div id="chatlist" style="margin-top:8px"></div><div id="where" hidden></div></aside>
+    <aside id="chats"><button id="new" style="width:100%">New chat</button><input type="search" id="chatfind" placeholder="Search chats" aria-label="Search chats" autocomplete="off" maxlength="500" style="width:100%;margin-top:8px"><div id="findnote" class="muted" role="status"></div><div id="chatlist" style="margin-top:8px"></div><div id="where" hidden></div><button class="bare" id="chatopen" style="margin-top:10px" title="A chat saved with Save as file, Everything (JSON)">Open a saved file</button><input type="file" id="chatfile" accept=".json,application/json" multiple hidden></aside>
     <div id="convo">
       <div id="tools"><button class="bare" id="tchats">Chats</button><span style="flex:1"></span><select id="exportas" aria-label="Save this chat as a file"><option value="">Save as file…</option><option value="md">To read (Markdown)</option><option value="json">Everything (JSON)</option></select><button class="bare" id="tparams">Settings</button></div>
       <div id="log"><div class="col" id="msgs"></div></div>
@@ -670,6 +670,48 @@ function jumpTo(words) {
 }
 
 /* ---------- a chat as a file ---------- */
+// A file can come from anyone, so only what a chat can hold is taken from it, and pictures only if they are in the file.
+function chatFrom(d) {
+  const no = () => { throw new Error('is not a chat saved by Studio as JSON'); };
+  if (!d || typeof d !== 'object' || !Array.isArray(d.messages) || !d.messages.length) no();
+  const str = x => typeof x === 'string' ? x : '', count = x => Number.isFinite(x) && x >= 0 ? x : 0;
+  const messages = d.messages.map(m => {
+    if (!m || !['user', 'assistant'].includes(m.role) || typeof m.content !== 'string') no();
+    const out = {role: m.role, content: m.content};
+    if (m.role === 'user') {
+      const text = (Array.isArray(m.files) ? m.files : []).filter(f => f && typeof f.text === 'string').map(f => ({name: str(f.name) || 'File', text: f.text, tokens: count(f.tokens), exact: f.exact === true}));
+      const pics = (Array.isArray(m.pictures) ? m.pictures : []).filter(f => f && /^data:image\/(png|jpeg);base64,[A-Za-z0-9+\/=]+$/.test(f.url)).map(f => ({name: str(f.name) || 'Picture', url: f.url, w: count(f.w), h: count(f.h)}));
+      if (text.length) out.files = text;
+      if (pics.length) out.pictures = pics;
+      return out;
+    }
+    for (const k of ['model', 'finish', 'error']) if (str(m[k])) out[k] = m[k];
+    if (!out.finish && !out.error) out.finish = 'stop';
+    const u = m.usage, t = m.stats;
+    if (u && Number.isFinite(u.total_tokens) && Number.isFinite(u.completion_tokens)) {
+      out.usage = {prompt_tokens: count(u.prompt_tokens), completion_tokens: count(u.completion_tokens), total_tokens: count(u.total_tokens)};
+      if (t && typeof t === 'object') out.stats = Object.fromEntries(Object.entries(t).filter(([, v]) => Number.isFinite(v)));
+    }
+    return out;
+  });
+  const params = {};
+  for (const [k, , min, max] of PARAMS) if (Number.isFinite(d.params?.[k])) params[k] = Math.min(max, Math.max(min, d.params[k]));
+  return {id: newId(), title: str(d.title).trim().slice(0, 200) || 'Chat', messages, system: str(d.system), params, think: d.think !== false};
+}
+async function openSaved(list) {
+  const bad = []; let last = null;
+  for (const f of list) {
+    try {
+      if (f.size > 55 * 1024 ** 2) throw new Error('is too large');
+      let d; try { d = JSON.parse(await f.text()); } catch { d = null; }
+      last = chatFrom(d); chats.unshift(last); save(last, 0);
+    } catch (e) { bad.push(`${f.name} ${e.message}`); }
+  }
+  if (last) { $('chatfind').value = ''; hunt = null; CSS.highlights?.delete('hunted'); await open(last); }
+  if (bad.length) toast(bad.join('. ') + '.');
+}
+$('chatopen').onclick = () => $('chatfile').click();
+$('chatfile').onchange = async () => { const list = [...$('chatfile').files]; $('chatfile').value = ''; await openSaved(list); };
 function asMarkdown(c) {
   const out = ['# ' + c.title, `Saved from Studio on ${new Date().toLocaleString()}`];
   if (c.system) out.push('## System prompt', c.system);
