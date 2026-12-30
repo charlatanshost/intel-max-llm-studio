@@ -24,6 +24,7 @@ import json
 import os
 import re
 import shutil
+import sys
 import threading
 import time
 import uuid
@@ -56,6 +57,45 @@ from transformers import (
 )
 
 DEVICE = "xpu"
+
+
+def _uuid_at(i: int) -> str:
+    """The unique ID of the device the selector level_zero:<i> names, or nothing."""
+    import subprocess
+    try:
+        return subprocess.run(
+            [sys.executable, "-c", "import torch; print(torch.xpu.get_device_properties(0).uuid)"],
+            env={**os.environ, "ONEAPI_DEVICE_SELECTOR": f"level_zero:{i}"},
+            capture_output=True, text=True, timeout=60).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+def _pick_card() -> None:
+    """Run everything on one Max card. With more than one Intel GPU, this starts the server again
+    with only the chosen one visible."""
+    try:
+        devices = [torch.xpu.get_device_properties(i) for i in range(torch.xpu.device_count())]
+    except Exception as exc:                                     # noqa: BLE001
+        print(f"[xpu] could not list the Intel GPUs: {exc}", flush=True)
+        return
+    if not devices:
+        return
+    chosen = devices[max_card.choose(devices)]
+    # A selector from outside is the owner's own choice.
+    if __name__ == "__main__" and "ONEAPI_DEVICE_SELECTOR" not in os.environ and \
+            (len(devices) > 1 or max_card.intel_gpus() > 1):
+        # PyTorch leaves out built-in graphics, so its numbers can differ from the selector's.
+        number = max_card.selector(str(chosen.uuid), _uuid_at)
+        if number is not None:
+            print(f"[xpu] several Intel devices, using {number}: {chosen.name}", flush=True)
+            os.environ["ONEAPI_DEVICE_SELECTOR"] = f"level_zero:{number}"
+            os.execv(sys.executable, [sys.executable, *sys.argv])
+        print("[xpu] several Intel devices, and the Max card could not be singled out", flush=True)
+    max_card.use(chosen)
+
+
+_pick_card()
 ENGINES = (gguf_engine.Engine, max_engine.MaxEngine)     # same interface
 
 
@@ -523,7 +563,7 @@ def stats():
                 "context_choice": memory["context"].get(n),
                 "max_context": describe(p).get("context"),
                 # A loaded GGUF reports the context that actually fitted.
-                **({"context": e.context, "device": gguf_engine.LABEL, "system_bytes": e.system_bytes}
+                **({"context": e.context, "device": max_card.NAME, "system_bytes": e.system_bytes}
                    if isinstance(e := _loaded.get(n), gguf_engine.Engine) else {}),
             }
             for n, p in models.items()
@@ -545,10 +585,20 @@ def _run(cmd: list[str], timeout: int = 5) -> str:
         return ""
 
 
+_smi_card = None
+
+
+def _smi_id() -> str:
+    global _smi_card
+    if _smi_card is None:
+        _smi_card = max_card.smi_id(_run(["xpu-smi", "discovery"]))
+    return _smi_card
+
+
 def _xpu_smi() -> dict:
     """Power/frequency/memory from xpu-smi. Utilisation and temperature read
     N/A on this card under the stock driver, so they are reported as None."""
-    out = _run(["xpu-smi", "stats", "-d", "0"])
+    out = _run(["xpu-smi", "stats", "-d", _smi_id()])
     fields = {}
     for line in out.splitlines():
         parts = [p.strip() for p in line.split("|") if p.strip()]
@@ -577,7 +627,7 @@ _temp_cache = {"at": 0.0, "core": None, "mem": None}
 
 def _xpu_temps() -> dict:
     """
-    Core and memory temperature for the Max 1100.
+    Core and memory temperature of the Max card.
 
     xpu-smi only reports these as root — as a normal user both read N/A, which
     is why `stats` and an unprivileged `dump` look like the card has no sensor.
@@ -591,7 +641,7 @@ def _xpu_temps() -> dict:
         return {"core": _temp_cache["core"], "mem": _temp_cache["mem"]}
 
     out = _run(["sudo", "-n", "/usr/bin/xpu-smi", "dump",
-                "-d", "0", "-m", "3,4", "-n", "1"], timeout=8)
+                "-d", _smi_id(), "-m", "3,4", "-n", "1"], timeout=8)
 
     core = mem = None
     for line in out.strip().splitlines():

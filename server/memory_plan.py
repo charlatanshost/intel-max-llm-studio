@@ -14,6 +14,8 @@ import shlex
 import subprocess
 from pathlib import Path
 
+import max_card
+
 GB = 1024 ** 3
 SETTINGS = Path(__file__).with_name("memory-settings.json")
 CARD_RESERVE = 4096         # MiB of the card left free: filling it can hang the driver for minutes
@@ -72,13 +74,7 @@ def save(system_gb: int | None = None, model: str | None = None, context: int | 
 
 def card_free() -> int:
     """MiB free on the card, or 0 if the driver does not say."""
-    free = []
-    for p in Path("/sys/class/drm").glob("card*/lmem_avail_bytes"):
-        try:
-            free.append(int(p.read_text()))
-        except (OSError, ValueError):
-            pass
-    return max(free, default=0) // 1024 ** 2
+    return max_card.memory_free() // 1024 ** 2
 
 
 def plan(run, arch: str, trained: int, draft_mb: int, context: int | None, system_gb: int,

@@ -5,6 +5,7 @@ xpu-smi takes a second or more per call, so it is only used for temperature,
 which the driver does not expose, and only from a background thread.
 """
 
+import re
 import threading
 import time
 from pathlib import Path
@@ -26,15 +27,89 @@ def _int(path: Path):
         return None
 
 
-def _find() -> Path | None:
-    for card in sorted(Path("/sys/class/drm").glob("card[0-9]")):
-        if _read(card / "device/vendor") == "0x8086" and \
-                int(_read(card / "device/device", "0"), 16) in PONTE_VECCHIO:
-            return card
-    return None
+def _find(pci: str | None = None) -> Path | None:
+    """The Max card at this PCI address, or the first one."""
+    cards = [c for c in sorted(Path("/sys/class/drm").glob("card*"))
+             if c.name[4:].isdigit() and _read(c / "device/vendor") == "0x8086"
+             and int(_read(c / "device/device", "0"), 16) in PONTE_VECCHIO]
+    return next((c for c in cards if (c / "device").resolve().name == pci), cards[0] if cards else None)
 
 
 CARD = _find()
+NAME = "Intel Max"          # the short name for the pages, set by use()
+_limit = None               # bytes the engine's device has, set by use()
+
+
+def pci_address(uuid: str) -> str | None:
+    """Intel's device UUIDs hold the vendor, model, revision and PCI address."""
+    try:
+        b = bytes.fromhex(str(uuid).replace("-", ""))
+    except ValueError:
+        return None
+    if len(b) != 16 or b[:2] != b"\x86\x80":
+        return None
+    return f"{b[7] << 8 | b[6]:04x}:{b[8]:02x}:{b[9]:02x}.{b[10]:x}"
+
+
+def choose(devices) -> int:
+    """Which of the devices to run on: the first Max card, never another Intel GPU next to it.
+    A card with two halves can be listed as two devices. Models then use the first half."""
+    return next((i for i, d in enumerate(devices) if d.device_id in PONTE_VECCHIO), 0)
+
+
+def intel_gpus() -> int:
+    """How many Intel GPUs of any kind the kernel shows."""
+    return sum(_read(c / "device/vendor") == "0x8086" for c in Path("/sys/class/drm").glob("card*")
+               if c.name[4:].isdigit())
+
+
+def selector(uuid: str, uuid_at, most: int = 16) -> int | None:
+    """The number this device has for the engine. uuid_at(i) gives the ID of device i, or nothing."""
+    for i in range(most):
+        found = uuid_at(i)
+        if found == uuid:
+            return i
+        if not found and i:
+            break
+    return None
+
+
+def short_name(name: str) -> str:
+    """'Intel(R) Data Center GPU Max 1100' becomes 'Max 1100'."""
+    m = re.search(r"\bMax \d{4}\w*", name or "")
+    return m[0] if m else "Intel Max"
+
+
+def use(device) -> None:
+    """Read the sensors and memory of the card this device is on."""
+    global CARD, NAME, _limit
+    if device.device_id in PONTE_VECCHIO:
+        CARD = _find(pci_address(device.uuid))
+    NAME, _limit = short_name(device.name), device.total_memory
+
+
+def memory_free() -> int:
+    """Bytes free on the card, or 0 if the driver does not say. Never more than the engine's
+    device has: the driver counts both halves of a card with two."""
+    free = _int(CARD / "lmem_avail_bytes") if CARD else None
+    if free is None:
+        return 0
+    return min(free, _limit) if _limit else free
+
+
+def smi_id(listing: str) -> str:
+    """xpu-smi's number for this card, from the text of `xpu-smi discovery`."""
+    if CARD:
+        pci, number = (CARD / "device").resolve().name, "0"
+        for line in listing.splitlines():
+            cells = [c.strip() for c in line.strip().strip("|").split("|")]
+            if cells[0].isdigit():
+                number = cells[0]
+            if len(cells) > 1 and cells[1].lower() == f"pci bdf address: {pci}":
+                return number
+    return "0"
+
+
 _energy: dict = {}
 _errors = {"at": 0.0, "value": None}
 _temps = {"at": 0.0, "value": {}, "busy": False}
@@ -110,6 +185,7 @@ def read(temps) -> dict | None:
     t = _temperature(temps, (used or 0) > 1e9)
     gt = CARD / "gt/gt0"
     return {
+        "name": NAME,
         "pci": (CARD / "device").resolve().name,
         "driver": (CARD / "device/driver").resolve().name,
         "memory_used": used,

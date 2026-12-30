@@ -36,9 +36,9 @@ check() {
     step "Checking this machine"
     local d found=0
     for d in /sys/class/drm/card*/device; do
-        [[ $(cat "$d/vendor" 2>/dev/null) == 0x8086 && -e ${d%/device}/lmem_total_bytes ]] || continue
+        [[ $(cat "$d/vendor" 2>/dev/null) == 0x8086 && $(cat "$d/device" 2>/dev/null) == 0x0bd? && -e ${d%/device}/lmem_total_bytes ]] || continue
         found=1
-        ok "Intel card with $(( ($(cat "${d%/device}/lmem_total_bytes") + 536870912) / 1073741824 )) GB of its own memory"
+        ok "Intel Max card with $(( ($(cat "${d%/device}/lmem_total_bytes") + 536870912) / 1073741824 )) GB of its own memory"
     done
     (( found )) || bad "Intel Max card with Intel's own i915 kernel driver" "Ubuntu's built-in i915 does not run these cards. Install intel-i915-dkms, see the README, then reboot."
     if compgen -G '/dev/dri/renderD*' >/dev/null; then

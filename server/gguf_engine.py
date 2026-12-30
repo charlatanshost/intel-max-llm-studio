@@ -40,7 +40,6 @@ GGUF_DIR = Path(os.environ.get("GGUF_DIR", ROOT / "gguf"))
 # build-q8: the same, 16 threads for long 8-bit rows, and the memory planner (llama-fit-params)
 SYCL_BIN = ROOT / "llama.cpp/build-q8/bin/llama-server"
 SETVARS = "/opt/intel/oneapi/setvars.sh"
-LABEL = "Max 1100"
 # Ouro caches every loop separately, about 1.6 MB per token of context, so its
 # full 65536 would need over 100 GB. This cap takes about 26 GB.
 CONTEXT_CAP = {"ouro": 16384}
@@ -213,7 +212,7 @@ class Engine:
                 "--fit-target", str(memory_plan.CARD_RESERVE)]
         env = dict(os.environ)
         env["ZES_ENABLE_SYSMAN"] = "1"          # lets it read free GPU memory
-        env["ONEAPI_DEVICE_SELECTOR"] = "level_zero:gpu"
+        env.setdefault("ONEAPI_DEVICE_SELECTOR", "level_zero:gpu")   # server.py names one of several
         self.draft = drafter(path)
         self.system_bytes = 0                   # model data in system memory because the card is full
         placed = None
