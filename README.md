@@ -120,10 +120,12 @@ Each search and page is listed above the answer, and links that did not come fro
 and can contain things from the chat. Small models still make mistakes with what they find, so check what matters. In a swarm the workers and the reviewer get the web, but never together with a folder of files, because text on a page could talk a
 worker into changing them. The program lists parts where nothing was looked up.
 
-**Your own tools:** on the **Tools** page you can add any server that speaks MCP (Model Context Protocol) and has a web address, for example for your notes
+**Your own tools:** on the **Tools** page you can add any server that speaks MCP (Model Context Protocol) and runs at a web address or as a program on this computer, for example for your notes
 or your home. Then click **Tools** in a chat and choose it. Before each call Studio shows what the model wants to send and waits for your OK. You can turn
 that off for single tools you trust. If a tool's description changes, you are asked again. Add only servers you trust: they do the actual work, and
-Studio cannot check it. It needs a model marked "Tools". Servers that need a login in the browser (OAuth) and tools that run as local programs do not work yet.
+Studio cannot check it. It needs a model marked "Tools". Servers that need a login in the browser (OAuth) do not work yet.
+A program is added by its command, or by the JSON block from its instructions. **It can do anything your account can**, and Studio cannot limit that, so it
+shows the exact command before it starts anything. Only the account that Studio runs as, or someone logged in with the password, can add and use programs.
 
 **Security:** by default only the computer it runs on can use Studio. Under Settings you can set a password,
 turn it on and off, and reset it. It can also ask on this computer, for every account on it. To use Studio from a phone or another

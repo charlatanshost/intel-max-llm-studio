@@ -162,7 +162,7 @@
   #repdlg { width: min(900px, 94vw); } #reptext { width: 100%; height: 52vh; font: 12.5px/1.5 var(--mono); white-space: pre; overflow: auto; }
   .prog { display: flex; justify-content: space-between; gap: 14px; padding: 5px 0; border-bottom: 1px solid var(--line); overflow-wrap: anywhere; } .prog .num { flex: none; }
   .tool { border-top: 1px solid var(--line); padding: 8px 0; margin-top: 8px; } .tool > div:first-child { display: flex; gap: 6px 16px; flex-wrap: wrap; align-items: center; } .tool b { flex: 1 1 200px; overflow-wrap: anywhere; }
-  .tool p { white-space: pre-wrap; overflow-wrap: anywhere; margin: 6px 0; max-height: 40vh; overflow: auto; } #mt_new { max-width: 520px; margin-top: 26px; } #mt_new input { width: 100%; } #mt_new label { margin-bottom: 10px; }
+  .tool p { white-space: pre-wrap; overflow-wrap: anywhere; margin: 6px 0; max-height: 40vh; overflow: auto; } #progcmd { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 40vh; } #mt_new textarea { width: 100%; font: 13px/1.5 var(--mono); } #mt_new #mt_kind { display: flex; flex-wrap: wrap; gap: 8px 20px; margin-bottom: 12px; } #mt_new #mt_kind label { display: inline-flex; align-items: center; gap: 7px; width: auto; margin: 0; white-space: nowrap; } #mt_new #mt_kind input { width: auto; margin: 0; } #mt_add { margin-top: 12px; } #mt_new { max-width: 520px; margin-top: 26px; } #mt_new input { width: 100%; } #mt_new label { margin-bottom: 10px; }
   details.think pre.io { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 40vh; overflow: auto; margin: 6px 0; font: 12.5px/1.5 var(--mono); }
   .docset ul { max-height: 30vh; overflow: auto; } #docdlg { max-height: 80vh; overflow: auto; }
   button.cite { border: 0; background: none; color: var(--accent); padding: 0 1px; font: inherit; font-size: .85em; vertical-align: super; line-height: 1; min-height: 0; }
@@ -264,15 +264,18 @@
   </div></section>
   <section id="mytools" class="page" hidden><div>
     <h1>Tools</h1>
-    <p class="muted">Give models abilities from other programs, such as your calendar, your notes or your home. Any server that speaks MCP and has a web address works. Studio adds none by itself, a chat uses them only when you choose them there, and you are asked before each call.</p>
+    <p class="muted">Give models abilities from other programs, such as your calendar, your notes or your home. Anything that speaks MCP works, at a web address or as a program on this computer. Studio adds none by itself, a chat uses them only when you choose them there, and you are asked before each call.</p>
     <div id="mt_list"></div>
-    <form id="mt_new"><h2>Add a tool server</h2>
-      <label class="f"><span>Address</span><input id="mt_at" placeholder="http://localhost:3000/mcp" autocomplete="off" spellcheck="false" maxlength="2000" required></label>
-      <label class="f"><span>Key, if it needs one</span><input id="mt_key" type="password" autocomplete="off" maxlength="4000"></label>
+    <form id="mt_new"><h2>Add tools</h2>
+      <div class="inline" id="mt_kind" role="radiogroup" aria-label="Kind of tools"><label><input type="radio" name="mtkind" value="web" checked> Web address</label><label><input type="radio" name="mtkind" value="program"> Program on this computer</label></div>
+      <div id="mt_web"><label class="f"><span>Address</span><input id="mt_at" placeholder="http://localhost:3000/mcp" autocomplete="off" spellcheck="false" maxlength="2000"></label>
+      <label class="f"><span>Key, if it needs one</span><input id="mt_key" type="password" autocomplete="off" maxlength="4000"></label></div>
+      <div id="mt_prog" hidden><label class="f"><span>Command, or the JSON block from the tool's instructions</span><textarea id="mt_cmd" rows="4" placeholder="uvx some-tool --option" autocomplete="off" spellcheck="false" maxlength="20000"></textarea></label>
+      <p class="note">A program can do anything your account can: read, change and delete your files, and use the internet. Studio cannot limit it. Being asked before each call only covers what the model does, not what the program does by itself.</p></div>
       <label class="f"><span>Name, if you want your own</span><input id="mt_name" autocomplete="off" maxlength="60"></label>
       <p class="note bad" id="mt_say" role="alert" hidden></p>
       <button class="pri" id="mt_add">Add</button></form>
-    <p class="muted" id="mt_note">Add only servers you trust: they see what the model sends them, and they do the actual work. Servers that need a login in the browser do not work yet.</p>
+    <p class="muted" id="mt_note">Add only tools you trust: they see what the model sends them, and they do the actual work. Servers that need a login in the browser do not work yet.</p>
   </div></section>
 
   <section id="dev" class="page" hidden><div>
@@ -343,6 +346,10 @@
   <input type="file" id="docdir" webkitdirectory multiple hidden><input type="file" id="docpick" multiple hidden></dialog>
 <dialog id="tooldlg" aria-labelledby="tooltitle"><h2 id="tooltitle" style="margin-top:0">Tools in this chat</h2><div id="toolBox"></div>
   <div class="inline" style="margin-top:12px"><button id="toolmore">Add or change tools</button><button id="toolclose">Close</button></div></dialog>
+<dialog id="progdlg" aria-labelledby="progtitle"><h2 id="progtitle" style="margin-top:0">Start this program?</h2>
+  <p>Studio will start this now to see what it offers, and later whenever a chat uses it:</p><pre class="block" id="progcmd"></pre>
+  <p class="note bad">It runs as your account and can do anything you can. Continue only if you trust who made it.</p>
+  <div class="inline" style="margin-top:12px"><button class="pri" id="progyes">Start and add it</button><button id="progno">Cancel</button></div></dialog>
 <dialog id="repdlg" aria-labelledby="reptitle"><h2 id="reptitle" style="margin-top:0">Problem report</h2>
   <p class="muted">Nothing from chats, documents or searches is in it, and names, network addresses and keys were taken out. Read it through anyway before you share it. You can change it here.</p>
   <textarea id="reptext" aria-label="The report" spellcheck="false"></textarea>
@@ -1215,10 +1222,11 @@ const mineApi = (path = '', opt) => api(path, opt, '/tools'), mineGone = e => e.
 const many = (n, one) => `${n.toLocaleString()} ${one}${n === 1 ? '' : 's'}`;
 async function renderMine(d) {
   try { d ||= await mineApi(); } catch (e) { $('mt_new').hidden = true; return $('mt_list').replaceChildren(h('p', {className: 'note', textContent: mineGone(e)})); }
-  const no = !d.at_computer, open = new Set([...$('mt_list').querySelectorAll('details[open]')].map(x => x.dataset.k));
-  $('mt_new').hidden = no;
+  const all_ = !d.at_computer, open = new Set([...$('mt_list').querySelectorAll('details[open]')].map(x => x.dataset.k));
+  $('mt_new').hidden = all_; mayRun = !!d.programs; oldServer = d.programs === undefined; mineKind();
   const act = async (path, body, method = 'POST') => { try { const r = await mineApi(path, {method, body: body && JSON.stringify(body)}); renderMine(r); return r; } catch (e) { toast(e.message); renderMine(); } };
-  $('mt_list').replaceChildren(...(no ? [h('p', {className: 'muted', textContent: 'Tools can only be added and changed on the computer itself.'})] : []), ...d.servers.map(s => {
+  $('mt_list').replaceChildren(...(all_ ? [h('p', {className: 'muted', textContent: 'Tools can only be added and changed on the computer itself.'})] : []), ...d.servers.map(s => {
+    const no = all_ || (s.program && !d.programs);
     const on = s.tools.filter(t => t.on), size = on.reduce((n, t) => n + t.size, 0);
     const again = h('button', {textContent: 'Check again', disabled: no, title: 'Ask the server what it offers now', onclick: async () => {
       again.disabled = true; again.textContent = 'Checking…'; const r = await act(`/${s.id}/check`); if (!r) return;
@@ -1231,18 +1239,36 @@ async function renderMine(d) {
       h('p', {className: 'muted', textContent: seen_(t.description || 'No description.')}),
       h('div', {className: 'muted', textContent: (t.fields.length ? `Receives: ${t.fields.map(seen_).join(', ')}.` : 'Receives nothing.') + (t.reads ? ' Its maker says that it only reads.' : '')}));
     const box = h('details', {open: open.has(s.id)}, h('summary', {className: 'muted', textContent: `${many(s.tools.length, 'tool')}, ${on.length} on. Their descriptions take about ${many(size, 'token')} of each chat that uses them.`}),
+      s.command && h('p', {className: 'muted mono', style: 'overflow-wrap:anywhere', textContent: seen_(s.command) + (s.env.length ? `   (with ${s.env.join(', ')})` : '')}),
       h('div', {className: 'inline', style: 'margin-top:8px'}, ...[['All on', true], ['All off', false]].map(([t, v]) => h('button', {textContent: t, disabled: no, onclick: () => act('/' + s.id, {on: v})}))), ...s.tools.map(tool));
     box.dataset.k = s.id;
-    return h('div', {className: 'docset'}, h('div', {}, h('b', {textContent: s.name}), h('span', {className: 'muted mono', textContent: s.host}), again,
+    return h('div', {className: 'docset'}, h('div', {}, h('b', {textContent: s.name}), h('span', {className: 'muted mono', style: 'overflow-wrap:anywhere', textContent: s.program ? 'program' : s.host}), again,
       h('button', {textContent: 'Remove', disabled: no, onclick: () => confirm(`Remove "${s.name}" from Studio?`) && act('/' + s.id, null, 'DELETE')})), box);
-  }), ...(d.servers.length || no ? [] : [h('p', {className: 'muted', textContent: 'No tools yet.'})]));
+  }), ...(d.servers.length || all_ ? [] : [h('p', {className: 'muted', textContent: 'No tools yet.'})]));
 }
+let mayRun = false, oldServer = false;
+function mineKind() {
+  const prog = document.querySelector('[name=mtkind]:checked').value === 'program';
+  $('mt_web').hidden = prog; $('mt_prog').hidden = !prog; $('mt_add').disabled = prog && !mayRun;
+  if (prog && !mayRun) { $('mt_say').textContent = oldServer ? 'Restart Studio to add programs.' : 'Only the account that Studio runs as can add programs. Sign in to the computer with it.'; $('mt_say').hidden = false; } else $('mt_say').hidden = true;
+}
+$('mt_kind').onchange = mineKind;
+// Shows exactly what will be started. Values of keys stay hidden, their names do not.
+const sureOf = p => new Promise(done => {
+  const d = $('progdlg'); $('progcmd').textContent = seen_(p.command.map(x => /^[\w@%+=:,.\/-]+$/.test(x) ? x : JSON.stringify(x)).join(' ')) + (Object.keys(p.env).length ? `\n\nIt also gets: ${Object.keys(p.env).join(', ')}` : '');
+  const end = yes => { d.onclose = null; d.close(); done(yes); };
+  $('progyes').onclick = () => end(true); $('progno').onclick = () => end(false); d.onclose = () => done(false); d.showModal(); $('progno').focus();
+});
 $('mt_new').onsubmit = async e => {
-  e.preventDefault(); const b = $('mt_add'); b.disabled = true; b.textContent = 'Looking…'; $('mt_say').hidden = true;
+  e.preventDefault(); const b = $('mt_add'), prog = !$('mt_prog').hidden; b.disabled = true; b.textContent = 'Looking…'; $('mt_say').hidden = true;
   try {
-    const d = await mineApi('', {method: 'POST', body: JSON.stringify({address: $('mt_at').value, key: $('mt_key').value, name: $('mt_name').value})});
-    e.target.reset(); await renderMine(d); toast('Added. Choose Tools in a chat to use it.');
-  } catch (x) { $('mt_say').textContent = x.message + (/[.!?]$/.test(x.message) ? '' : '.'); $('mt_say').hidden = false; }
+    let d; const name = $('mt_name').value;
+    if (prog) {
+      const p = (await mineApi('/program/read', {method: 'POST', body: JSON.stringify({text: $('mt_cmd').value})})).done;
+      if (await sureOf(p)) { b.textContent = 'Starting it. The first time can take minutes…'; d = await mineApi('/program', {method: 'POST', body: JSON.stringify({command: p.command, env: p.env, name: name || p.name})}); }
+    } else d = await mineApi('', {method: 'POST', body: JSON.stringify({address: $('mt_at').value, key: $('mt_key').value, name})});
+    if (d) { for (const k of ['mt_at', 'mt_key', 'mt_cmd', 'mt_name']) $(k).value = ''; await renderMine(d); toast('Added. Choose Tools in a chat to use it.'); }
+  } catch (x) { $('mt_say').textContent = x.status === 404 || x.status === 405 ? 'Restart Studio to add programs.' : x.message + (/[.!?]$/.test(x.message) ? '' : '.'); $('mt_say').hidden = false; }
   b.disabled = false; b.textContent = 'Add';
 };
 async function renderToolBox() {
@@ -1252,10 +1278,10 @@ async function renderToolBox() {
   if (left.length !== (cur.tools || []).length) { left.length ? cur.tools = left : delete cur.tools; save(); renderWeb(); }     // removed since
   const bad = model() && !canWeb(model());
   $('toolBox').replaceChildren(...(bad ? [h('p', {className: 'note', textContent: `${picked} cannot use tools.` + (stats.models.some(canWeb) ? ' Choose a model marked "Tools" under Models.' : '')})] : []),
-    ...d.servers.map(s => h('label', {className: 'choice'}, h('input', {type: 'checkbox', checked: left.includes(s.id), onchange: e => {
+    ...d.servers.map(s => h('label', {className: 'choice'}, h('input', {type: 'checkbox', checked: left.includes(s.id), disabled: s.program && !d.programs && !left.includes(s.id), onchange: e => {
       const set = new Set(cur.tools || []); e.target.checked ? set.add(s.id) : set.delete(s.id);
       if (set.size) { cur.tools = [...set]; useOnly('tools'); } else delete cur.tools;
-      save(); renderWeb(); }}), h('span', {}, s.name, h('span', {className: 'muted', textContent: s.tools.filter(t => t.on).map(t => seen_(t.title)).slice(0, 12).join(', ') || 'All its tools are off'})))),
+      save(); renderWeb(); }}), h('span', {}, s.name, h('span', {className: 'muted', textContent: s.tools.filter(t => t.on).map(t => seen_(t.title)).slice(0, 12).join(', ') || 'All its tools are off'}), s.program && !d.programs && h('span', {className: 'muted', textContent: 'A program: only for the account that Studio runs as'})))),
     h('p', {className: 'muted', textContent: d.servers.length ? 'You are asked before each call, except for tools you marked with "Do not ask me".' : 'You have not added any tools yet.'}));
 }
 $('toolson').onclick = () => { $('tooldlg').showModal(); renderToolBox(); };

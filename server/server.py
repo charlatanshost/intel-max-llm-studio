@@ -1789,6 +1789,8 @@ def chat(req: ChatRequest, request: Request):
         _documents(documents.about, req.documents)
     if req.own_tools:
         _chat_owner(request)
+        if any(_known_tools(own_tools.is_program, t) for t in req.own_tools) and not _program_user(request):
+            raise HTTPException(status_code=403, detail=f"{PROGRAMS_FOR} Turn those tools off in this chat")
         if not req.stream or req.structured or req.web or req.documents:
             raise HTTPException(status_code=400, detail="Your own tools work only with stream, and without the web, documents, other tools or structured answers")
         facts = describe(discover()[name])
@@ -2100,21 +2102,53 @@ class NewTools(BaseModel):
     name: str = Field(default="", max_length=200)
 
 
+class Pasted(BaseModel):
+    text: str = Field(max_length=20000)
+
+
+class NewProgram(BaseModel):
+    command: list[str] = Field(max_length=200)
+    env: dict[str, str] = {}
+    name: str = Field(default="", max_length=200)
+
+
 class ToolChange(BaseModel):
     tool: str | None = None             # None: all of this server
     on: StrictBool | None = None
     trusted: StrictBool | None = None
 
 
-def _own_tools(request: Request, do=None, *a, note: str = ""):
+PROGRAMS_FOR = "Tools that run as programs can do anything the account can that Studio runs as, so only that account can use them."
+
+
+def _same_account(request: Request) -> bool:
+    return bool(request.scope["at_computer"]) and access.same_account(request.scope.get("client"), request.scope.get("server"))
+
+
+def _program_user(request: Request) -> bool:
+    return bool(request.scope.get("login_ok")) or _same_account(request)
+
+
+def _known_tools(do, *a):
+    try:
+        return do(*a)
+    except web.Failed as exc:
+        raise HTTPException(status_code=400, detail=str(exc)[:1].upper() + str(exc)[1:]) from exc
+
+
+def _own_tools(request: Request, do=None, *a, note: str = "", program: bool | None = None):
+    """program: whether this is about a program. None: look at the tools it is about."""
     _chat_owner(request)
     if do and not request.scope["at_computer"]:
         raise HTTPException(status_code=403, detail="Tools can only be changed on the computer itself")
+    if do and (program or program is None and _known_tools(own_tools.is_program, a[0])) and not _same_account(request):
+        raise HTTPException(status_code=403, detail=f"{PROGRAMS_FOR} Sign in to the computer with it")
     try:
         done = do(*a) if do else None
         if note:
             log("tools", note)
-        return {"servers": own_tools.listed(), "at_computer": bool(request.scope["at_computer"]), "done": done}
+        ours = _same_account(request)
+        return {"servers": own_tools.listed(ours), "at_computer": bool(request.scope["at_computer"]), "programs": ours, "done": done}
     except web.Failed as exc:
         raise HTTPException(status_code=400, detail=str(exc)[:1].upper() + str(exc)[1:]) from exc
 
@@ -2126,7 +2160,18 @@ def tools_state(request: Request):
 
 @app.post("/tools")
 def add_tools(new: NewTools, request: Request):
-    return _own_tools(request, own_tools.add, new.address, new.key, new.name, note="a tool server was added")
+    return _own_tools(request, own_tools.add, new.address, new.key, new.name, note="a tool server was added", program=False)
+
+
+@app.post("/tools/program/read")
+def read_program(new: Pasted, request: Request):
+    """What Studio would start for a pasted command. Starts nothing."""
+    return _own_tools(request, own_tools.understand, new.text, program=True)
+
+
+@app.post("/tools/program")
+def add_program(new: NewProgram, request: Request):
+    return _own_tools(request, own_tools.add_program, new.command, new.env, new.name, note="a tool that runs as a program was added", program=True)
 
 
 @app.post("/tools/{which}/check")

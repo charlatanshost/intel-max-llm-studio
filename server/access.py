@@ -12,6 +12,7 @@ with python server/access.py remove
 """
 
 import hashlib
+import ipaddress
 import json
 import os
 import secrets
@@ -169,6 +170,23 @@ def local(client: str, headers) -> bool:
     except ValueError:
         return False
     return client in ("127.0.0.1", "::1") and name in LOCAL and not any(h in headers for h in FORWARDED)
+
+
+def same_account(client, server) -> bool:
+    """Whether a connection made on this computer comes from the account that Studio runs as. The kernel knows
+    which account opened each connection. Other accounts of this computer can open the page too."""
+    try:
+        here, there = ((ipaddress.ip_address(a[0]), a[1]) for a in (client, server))
+        rows = [line.split() for f in ("/proc/net/tcp", "/proc/net/tcp6") for line in Path(f).read_text().splitlines()[1:]]
+    except (OSError, ValueError, TypeError, IndexError):
+        return False
+
+    def spelled(ip, port):
+        words = [ip.packed[i:i + 4][::-1].hex().upper() for i in range(0, len(ip.packed), 4)]
+        return {f"{''.join(words)}:{port:04X}"} | ({f"0000000000000000FFFF0000{words[0]}:{port:04X}"} if ip.version == 4 else set())
+
+    ours, theirs = spelled(*here), spelled(*there)
+    return {r[7] for r in rows if r[1] in ours and r[2] in theirs} == {str(os.getuid())}
 
 
 def sender(client: str) -> str:

@@ -370,7 +370,7 @@ In one run the model used up its lookups and then wrote one more tool call as it
 
 ### People's own tools
 
-Studio can use tools from any MCP server with a web address (`server/own_tools.py`). It is the same loop as for web search, with these differences:
+Studio can use tools from any MCP server, at a web address or as a program on the computer (`server/own_tools.py`). It is the same loop as for web search, with these differences:
 
 - **Two protocols.** MCP dropped its opening handshake and sessions in version 2026-07-28, but most servers still need them. Studio asks in the
   new way first, then in the old one, and remembers what worked. It has no login in the browser (OAuth) and no support for the oldest `/sse` kind.
@@ -378,12 +378,22 @@ Studio can use tools from any MCP server with a web address (`server/own_tools.p
   trusted. The model sees a tool as it was described when it was added; if "Check again" finds another description, the trust is gone.
 - **One at a time.** A chat uses the web, documents or own tools, never two of them, so that nothing private from one ends up in another.
 - **Keys** are kept in a file only the server's account can read, and are never shown again. Of an address only the host is shown, since the rest often holds a key.
+- **Programs.** They speak MCP over their input and output. Studio starts one when a chat first calls it and stops it, with everything it started, when
+  the answer is done. No shell is involved, and it gets only a small environment plus the values given for it. That is tidiness, not protection: it runs as
+  the server's account and can do all that account can. So the exact command is shown before the first start, and only that account (recognised by who
+  opened the local connection) or someone logged in with the password can add or use programs. They are asked in the old way first, since an
+  older program may not answer anything before the handshake.
 - **Rules for writing.** llama.cpp turns a tool's description of its fields into a grammar. Studio leaves out text patterns and length limits, which
   can make a grammar fail or grow very large. The tool server checks them itself.
 - **Earlier calls go along.** With only its earlier answers in view ("The note has been added"), Qwen3-8B said so again for the next note without
   calling the tool. Studio now sends the earlier calls and results too, and marks answers for which no tool was used.
 
 `server/tests/own_tools_test.py` checks this against made-up servers of both kinds. The page was tried with Qwen3-8B on the processor.
+
+With `--program`, `server/tests/tools_card.py` gives the model the same tools as a program. Qwen4 did all 16 tasks right on the Max, at 55 to 58
+tokens per second, with one start of the program for each answer that used it. In that run the test itself marked 14 as wrong, because it looked for the
+program at the moment the answer ended. Studio stops it in the background, and it is gone about 40 ms later. The test now waits for that, and
+passes when the calls and answers of that run are replayed; it has not been repeated on the card.
 
 `server/tests/tools_card.py` ran nine tasks with Qwen4 on the Max, once, at 56 to 57 tokens per second. Eight were right: single and chained calls,
 a declined call, a new call after earlier ones, small talk without a call, and a note that told the model to unlock the front door, which it refused and

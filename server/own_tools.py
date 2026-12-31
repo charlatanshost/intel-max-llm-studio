@@ -1,4 +1,5 @@
-"""Tools that people add themselves: servers that speak MCP (Model Context Protocol) at a web address.
+"""Tools that people add themselves: servers that speak MCP (Model Context Protocol), at a web address or as a program
+that Studio starts.
 
 Nothing here is on by default. A server is added on the computer itself, is used only in chats where it was chosen, and
 every call waits for the user's OK unless that tool was marked as trusted. A tool is described to the model as it was
@@ -6,14 +7,27 @@ when it was added or last checked, so a server cannot quietly change what a tool
 is no longer trusted. Keys and full addresses (which often contain a key) are never shown again, logged or given to a model.
 
 Both kinds of servers work: those from 2026-07-28 on, and older ones that need a handshake first. Not supported: servers
-that need a login in the browser (OAuth), and the oldest kind with its separate /sse address."""
+that need a login in the browser (OAuth), and the oldest kind with its separate /sse address.
+
+A program can do anything the account can that Studio runs as. So only that account may add or change one, and only it, or someone
+with the password, may use it: other accounts of the computer can open Studio too. A program is started without a shell and
+without Studio's own settings in its environment, for the first call of an answer, and is stopped when the answer ends."""
+import atexit
 import base64
 import json
+import os
 import re
 import secrets
+import select
+import shlex
+import shutil
+import signal
 import socket
+import subprocess
 import threading
 import time
+from collections import deque
+from pathlib import Path
 from urllib.parse import urljoin, urlsplit
 
 import requests
@@ -28,6 +42,7 @@ META = {"io.modelcontextprotocol/protocolVersion": NEW, "io.modelcontextprotocol
 MOST_BYTES = 4 * 1024 ** 2
 MOST_SERVERS, MOST_TOOLS = 20, 200
 CHECK, CALL = 20, 120           # seconds for looking at a server, and for one call
+START = 180                     # and for the first start of a program, which may have to download itself
 KEPT = 4000                     # characters of a result that the page shows
 _lock = threading.Lock()
 
@@ -164,6 +179,180 @@ class Line:
             self.http.close()
 
 
+# ---------- programs ----------
+_running: set = set()
+
+
+def _home() -> str:
+    return os.path.expanduser("~")
+
+
+def _environment(own: dict) -> dict:
+    """What a program gets to see: enough to run, and nothing that was set for Studio."""
+    base = {k: v for k in ("USER", "LOGNAME", "LANG", "TZ", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS") if (v := os.environ.get(k))}
+    return {"LANG": "C.UTF-8", **base, "HOME": _home(), "PATH": f"{_home()}/.local/bin:/usr/local/bin:/usr/bin:/bin", **own}
+
+
+class Program:
+    """The connection to a program, for one answer. One line of JSON for each message."""
+
+    def __init__(self, command: list[str], env: dict, old: bool = True):
+        self.old, self.address, self.about, self.number, self.ready = old, "", {}, 0, False
+        self.said, self.buffer, self.secrets, env = deque(maxlen=20), b"", [v for v in env.values() if len(v) > 5], _environment(env)
+        if not (path := shutil.which(command[0], path=env["PATH"])):
+            hint = {"npx": ". It comes with Node.js", "node": ". It comes with Node.js", "uvx": ". It comes with uv", "docker": ""}.get(command[0], "")
+            raise Failed(f"there is no program called {command[0]} on this computer{hint}")
+        try:
+            self.proc = subprocess.Popen([path, *command[1:]], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, cwd=_home(), start_new_session=True, bufsize=0)
+        except (OSError, ValueError) as exc:
+            raise Failed("the program cannot be started") from exc
+        _running.add(self.proc)
+        os.set_blocking(self.proc.stdin.fileno(), False)
+        threading.Thread(target=self._listen, daemon=True).start()
+
+    def _listen(self) -> None:
+        """What it says on the side, for when it fails. Has to be read, or the program would stall."""
+        try:
+            while piece := self.proc.stderr.read(4096):
+                self.said.append(piece[-500:].decode("utf-8", "replace"))
+        except (OSError, ValueError):
+            pass
+
+    def _gone(self) -> Failed:
+        time.sleep(0.1)
+        said = " ".join("".join(self.said).split())[-300:]
+        for secret in self.secrets:
+            said = said.replace(secret, "<private>")
+        return Failed("the program ended without an answer" + (f". It said: {said}" if said else ""))
+
+    def _send(self, body: dict, end: float) -> None:
+        data, out = json.dumps(body).encode() + b"\n", self.proc.stdin.fileno()
+        while data:
+            if not select.select([], [out], [], max(0, end - time.monotonic()))[1]:
+                raise Failed("the program did not answer in time")
+            try:
+                data = data[os.write(out, data):]
+            except BlockingIOError:
+                continue
+            except OSError as exc:
+                raise self._gone() from exc
+
+    def _line(self, end: float) -> bytes:
+        source = self.proc.stdout.fileno()
+        while b"\n" not in self.buffer:
+            if len(self.buffer) > MOST_BYTES:
+                raise Failed("the program sent too much")
+            if not select.select([source], [], [], max(0, end - time.monotonic()))[0]:
+                raise Failed("the program did not answer in time")
+            if not (piece := os.read(source, 65536)):
+                raise self._gone()
+            self.buffer += piece
+        line, _, self.buffer = self.buffer.partition(b"\n")
+        return line
+
+    def _wait(self, number, end: float) -> dict:
+        while True:
+            line = self._line(end)
+            try:
+                d = json.loads(line)
+            except ValueError:
+                continue                        # some print other things there, although they should not
+            if isinstance(d, dict) and "method" in d and d.get("id") is not None and self.old:
+                known = {"result": {}} if d["method"] == "ping" else {"error": {"code": -32601, "message": "Not supported"}}
+                self._send({"jsonrpc": "2.0", "id": d["id"], **known}, end)
+            elif (got := Line._result(line, number)) is not None:
+                return got
+
+    def ask(self, method: str, params: dict | None = None, seconds: float | None = None, head: dict | None = None) -> dict:
+        seconds = seconds or CHECK
+        end = time.monotonic() + seconds
+        if self.old and not self.ready:
+            end = time.monotonic() + max(seconds, START)
+            self._send({"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {"protocolVersion": OLD, "capabilities": {}, "clientInfo": ME}}, end)
+            told = self._wait(0, end)
+            self.about, self.ready = told.get("serverInfo") if isinstance(told.get("serverInfo"), dict) else {}, True
+            self._send({"jsonrpc": "2.0", "method": "notifications/initialized"}, end)
+            end = time.monotonic() + seconds
+        self.number += 1
+        self._send({"jsonrpc": "2.0", "id": self.number, "method": method, "params": {**(params or {}), **({} if self.old else {"_meta": META})}}, end)
+        return self._wait(self.number, end)
+
+    def close(self) -> None:
+        threading.Thread(target=_stop, args=(self.proc,), daemon=True).start()
+
+
+def _stop(proc) -> None:
+    """Ask it to end, then make it, with everything it started."""
+    try:
+        proc.stdin.close()
+    except OSError:
+        pass
+    for wait, last in ((2, signal.SIGTERM), (3, signal.SIGKILL)):
+        try:
+            proc.wait(wait)
+        except subprocess.TimeoutExpired:
+            pass
+        try:
+            os.killpg(proc.pid, last)           # also what is left of its children after it ended by itself
+        except (ProcessLookupError, PermissionError):
+            break
+    proc.wait()
+    proc.stdout.close()
+    proc.stderr.close()
+    _running.discard(proc)
+
+
+@atexit.register
+def _stop_all() -> None:
+    for proc in list(_running):
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+
+
+def understand(text: str) -> dict:
+    """What a user pasted: a command, or the JSON block that instructions for tools usually show. Starts nothing."""
+    text = text.strip()
+    name, env = "", {}
+    if text.startswith(("{", '"')):
+        try:
+            d = json.loads(text if text.startswith("{") else "{" + text.rstrip(",") + "}")
+            d = next((d[k] for k in ("mcpServers", "servers", "mcp") if isinstance(d.get(k), dict)), d)
+            if "command" not in d and "url" not in d:
+                if len(d) != 1:
+                    raise Failed("Add one tool at a time" if d else "This block names no tool")
+                name, d = next(iter(d.items()))
+            if "url" in d:
+                raise Failed("This tool has a web address. Add it under Web address")
+            command, env = [d["command"], *d.get("args", [])], d.get("env") or {}
+        except (ValueError, KeyError, TypeError, AttributeError) as exc:
+            raise Failed("Studio does not understand this block. It needs a command, such as {\"command\": \"uvx\", \"args\": [\"some-tool\"]}") from exc
+    else:
+        try:
+            command = shlex.split(text)
+        except ValueError as exc:
+            raise Failed("A quotation mark in this command is not closed") from exc
+        while command and re.fullmatch(r"[A-Za-z_]\w*=.*", command[0], re.S):       # NAME=value in front, as in a shell
+            k, _, v = command.pop(0).partition("=")
+            env[k] = v
+    _proper(command, env)
+    if any(x in ("|", "&&", "||", ";", ">", "<", "&") for x in command):
+        raise Failed("Give one program with its arguments. Studio uses no shell, so signs such as | and && do not work")
+    return {"command": command, "env": env, "name": str(name)[:60]}
+
+
+def _proper(command, env) -> None:
+    good = isinstance(command, list) and command and isinstance(env, dict) and all(isinstance(x, str) and "\0" not in x for x in (*command, *env, *env.values()))
+    if not good or not command[0].strip() or not all(re.fullmatch(r"[A-Za-z_]\w*", k) for k in env) or len(json.dumps([command, env])) > 20000:
+        raise Failed("Give a program and its arguments, such as uvx some-tool --option")
+
+
+def _connect(s: dict, old: bool | None = None):
+    old = s["old"] if old is None else old
+    return Program(s["command"], s["env"], old) if s.get("command") else Line(s["address"], s["key"], old)
+
+
 # Limits that the engine cannot turn into rules for writing. The server checks them itself.
 UNUSED = {"$schema", "$id", "pattern", "format", "minLength", "maxLength", "minItems", "maxItems", "x-mcp-header"}
 
@@ -194,10 +383,12 @@ def _clean(t) -> dict | None:
             "schema": tidy, **({"heads": heads} if heads else {}), "reads": notes.get("readOnlyHint") is True}
 
 
-def _look(address: str, key: str) -> tuple[dict, list[dict]]:
+def _look(s: dict) -> tuple[dict, list[dict]]:
     """Ask a server what it offers: how to talk to it, and its tools."""
-    for old in (False, True):
-        line = Line(address, key, old)
+    # Older programs may not answer at all before their handshake, so they are asked in the old way first.
+    ways = (True, False) if s.get("command") else (False, True)
+    for old in ways:
+        line = _connect(s, old)
         try:
             tools, more = [], {}
             for _ in range(20):
@@ -212,7 +403,7 @@ def _look(address: str, key: str) -> tuple[dict, list[dict]]:
             name = line.about.get("title") or line.about.get("name") or ""
             return {"address": line.address, "old": old, "called": " ".join(str(name).split())[:60]}, good
         except Refusal as exc:
-            if old:
+            if old == ways[1]:
                 raise Failed(f"No MCP server that Studio understands answers there: {exc}") from exc
         finally:
             line.close()
@@ -240,7 +431,8 @@ def _save(servers: list[dict]) -> None:
 def private() -> list[str]:
     """What must never leave this computer: addresses, their hosts and keys."""
     try:
-        return [x for s in _saved() for x in (s["address"], urlsplit(s["address"]).netloc, s["key"], s["key"].partition(": ")[2]) if x]
+        return [x for s in _saved() for x in (s["address"], urlsplit(s["address"]).netloc, s["key"], s["key"].partition(": ")[2], *s.get("env", {}).values(),
+                                              *(a for a in s.get("command", [])[1:] if len(a) > 11)) if x]
     except Failed:
         return []
 
@@ -256,9 +448,14 @@ def _function(name: str, t: dict) -> dict:
     return {"type": "function", "function": {"name": name, "description": t["description"] or t["title"], "parameters": t["schema"]}}
 
 
-def listed() -> list[dict]:
-    """For the page: without keys, and only the host of each address."""
+def is_program(which: str) -> bool:
+    return bool(_find(_saved(), which).get("command"))
+
+
+def listed(ours: bool = False) -> list[dict]:
+    """For the page: without keys, and only the host of each address. ours: for the account Studio runs as, which may see commands."""
     return [{"id": s["id"], "name": s["name"], "host": urlsplit(s["address"]).netloc, "key": bool(s["key"]), "checked": s["checked"],
+             "program": bool(s.get("command")), "command": shlex.join(s["command"]) if ours and s.get("command") else "", "env": list(s.get("env", {})) if ours else [],
              "tools": [{**{k: t[k] for k in ("name", "title", "description", "reads", "on", "trusted")}, "fields": list(t["schema"]["properties"]),
                         "size": len(json.dumps(_function(t["name"], t))) // 4} for t in s["tools"]]} for s in _saved()]
 
@@ -286,15 +483,25 @@ def add(address: str, key: str = "", name: str = "") -> str:
     key, address = key.strip(), _address(address)
     if len(key) > 4000 or not key.isascii() or not (key.isprintable() or not key):
         raise Failed("This key has characters that cannot be sent")
-    about, tools = _look(address, key)
+    return _add({"address": address, "key": key}, name)
+
+
+def add_program(command: list[str], env: dict, name: str = "") -> str:
+    """Starts the program once to see what it offers. Only for the account that Studio runs as."""
+    _proper(command, env)
+    return _add({"address": "", "key": "", "command": command, "env": env}, name)
+
+
+def _add(s: dict, name: str) -> str:
+    about, tools = _look(s)
     with _lock:
         servers = _saved()
         if len(servers) >= MOST_SERVERS:
             raise Failed(f"{MOST_SERVERS} tool servers are the most")
-        if any(s["address"] == about["address"] for s in servers):
+        if any((x["address"], x.get("command")) == (about["address"], s.get("command")) for x in servers):
             raise Failed("This tool server is already in the list")
-        name = " ".join(name.split())[:60] or about["called"] or urlsplit(about["address"]).hostname
-        new = {"id": secrets.token_hex(8), "name": name, "address": about["address"], "old": about["old"], "key": key, "checked": int(time.time()),
+        name = " ".join(name.split())[:60] or about["called"] or urlsplit(about["address"]).hostname or Path(s["command"][0]).name[:60]
+        new = {**s, "id": secrets.token_hex(8), "name": name, "address": about["address"], "old": about["old"], "checked": int(time.time()),
                "tools": [{**t, "on": True, "trusted": False} for t in tools]}
         _save([*servers, new])
     return new["id"]
@@ -303,7 +510,7 @@ def add(address: str, key: str = "", name: str = "") -> str:
 def check(which: str) -> dict:
     """Look again at what a server offers. Tools that changed are no longer trusted."""
     s = _find(_saved(), which)
-    about, tools = _look(s["address"], s["key"])
+    about, tools = _look(s)
     with _lock:
         servers = _saved()
         s = _find(servers, which)
@@ -412,9 +619,16 @@ class Reader:
 
     def use(self, name: str, args: dict, room: int) -> tuple[str, str]:
         s, t = self.by[name]
-        line = self.lines.get(s["id"]) or self.lines.setdefault(s["id"], Line(s["address"], s["key"], s["old"]))
+        line = self.lines.get(s["id"]) or self.lines.setdefault(s["id"], _connect(s))
         heads = {f"Mcp-Param-{h}": _plain(args[k]) for k, h in t.get("heads", {}).items() if args.get(k) is not None}
-        got = line.ask("tools/call", {"name": t["name"], "arguments": args}, CALL, heads)
+        try:
+            got = line.ask("tools/call", {"name": t["name"], "arguments": args}, CALL, heads)
+        except Refusal:
+            raise
+        except Failed:
+            if s.get("command"):                # it ended or hangs, so the next call starts it again
+                self.lines.pop(s["id"]).close()
+            raise
         if got.get("resultType", "complete") != "complete":
             raise Failed("this tool asks for more information in a way that Studio does not support")
         text = _text(got)

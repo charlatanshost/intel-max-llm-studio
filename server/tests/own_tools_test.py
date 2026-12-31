@@ -239,4 +239,111 @@ own_tools.remove(one)
 fails(own_tools.Reader, [one], approvals, count, 32768, say="no longer")
 own_tools.remove(two)
 assert own_tools.listed() == []
+
+# ---------- programs ----------
+import socket  # noqa: E402
+
+import access  # noqa: E402
+
+folder = Path(tempfile.mkdtemp())
+prog = folder / "tool.py"
+prog.write_text('''
+import json, os, signal, subprocess, sys, time
+mode = sys.argv[1]
+ready = mode == "new"
+print("made-up noise on the side", os.environ.get("KEY"), file=sys.stderr, flush=True)
+if mode == "crash":
+    sys.exit(3)
+if mode == "stubborn":
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    child = subprocess.Popen(["sleep", "300"])
+    open(sys.argv[2], "w").write(f"{os.getpid()} {child.pid}")
+def say(d):
+    print(json.dumps(d), flush=True)
+while True:
+    line = sys.stdin.readline()
+    if not line:
+        if mode == "stubborn":
+            time.sleep(300)
+        break
+    d = json.loads(line)
+    m, p = d["method"], d.get("params") or {}
+    if mode == "silent" or "id" not in d:
+        ready = ready or m == "notifications/initialized"
+        continue
+    if m == "initialize" and mode != "new":
+        print("Welcome! This is not JSON")
+        say({"jsonrpc": "2.0", "id": 99, "method": "ping"})
+        assert json.loads(sys.stdin.readline()) == {"jsonrpc": "2.0", "id": 99, "result": {}}
+        say({"id": d["id"], "result": {"protocolVersion": "2025-06-18", "serverInfo": {"name": "Prog"}}})
+    elif m == "tools/list" and ready and ("_meta" in p) == (mode == "new"):
+        say({"jsonrpc": "2.0", "method": "notifications/message", "params": {}})
+        say({"id": d["id"], "result": {"tools": [{"name": "env", "inputSchema": {"type": "object"}}, {"name": "big", "inputSchema": {"type": "object"}}, {"name": "die", "inputSchema": {"type": "object"}}]}})
+    elif m == "tools/call" and p["name"] == "die":
+        sys.exit(1)
+    elif m == "tools/call":
+        text = json.dumps({"env": dict(os.environ), "cwd": os.getcwd(), "args": sys.argv[2:]}) if p["name"] == "env" else str(len(p["arguments"]["x"]))
+        say({"id": d["id"], "result": {"content": [{"type": "text", "text": text}]}})
+    else:
+        say({"id": d["id"], "error": {"code": -32601, "message": "Method not found"}})
+''')
+PY = sys.executable
+understand = own_tools.understand
+assert understand('uvx some-tool --dir "my notes"')["command"] == ["uvx", "some-tool", "--dir", "my notes"]
+assert understand("KEY=a=b OTHER=x prog 'a;b'") == {"command": ["prog", "a;b"], "env": {"KEY": "a=b", "OTHER": "x"}, "name": ""}
+block = {"mcpServers": {"notes": {"command": "npx", "args": ["-y", "notes"], "env": {"KEY": "k"}}}}
+want = {"command": ["npx", "-y", "notes"], "env": {"KEY": "k"}, "name": "notes"}
+assert understand(json.dumps(block)) == understand(json.dumps(block["mcpServers"])) == understand('"notes": {"command": "npx", "args": ["-y", "notes"], "env": {"KEY": "k"}},') == want
+for bad, say in (("", "Give a program"), ("a 'b", "quotation"), ("a | b", "no shell"), ("a && b", "no shell"), ("{x", "understand"), ('{"command": 5}', "Give a program"), ('{"command": "a", "args": [1]}', "Give a program"),
+                 ('{"a": {"command": "x"}, "b": {"command": "y"}}', "one tool"), ('{"a": {"url": "https://x"}}', "web address"), ('{"a": 5}', "understand"), ("{}", "no tool")):
+    fails(understand, bad, say=say)
+fails(own_tools.add_program, ["no-such-program-x"], {}, say="no program called")
+fails(own_tools.add_program, ["npx-made-up"], {}, say="no program called")
+fails(own_tools.add_program, [PY], {"a b": "c"}, say="Give a program")
+KEY = "very-private-value"
+try:
+    own_tools.add_program([PY, str(prog), "crash"], {"KEY": KEY})
+    raise AssertionError
+except web.Failed as exc:
+    assert "ended without" in str(exc) and "made-up noise" in str(exc) and KEY not in str(exc), exc
+own_tools.START = own_tools.CHECK = 0.5
+fails(own_tools.add_program, [PY, str(prog), "silent"], {}, say="in time")
+own_tools.START = own_tools.CHECK = own_tools.CALL = 10
+
+os.environ["STUDIO_ONLY"] = "x"
+a = own_tools.add_program([PY, str(prog), "old", "$HOME; echo"], {"KEY": KEY})
+b = own_tools.add_program([PY, str(prog), "new"], {}, "New one")
+fails(own_tools.add_program, [PY, str(prog), "new"], {}, say="already")
+assert [(s["name"], s["program"], s["command"], s["env"]) for s in own_tools.listed()] == [("Prog", True, "", []), ("New one", True, "", [])]
+assert own_tools.listed(True)[0]["env"] == ["KEY"] and "'$HOME; echo'" in own_tools.listed(True)[0]["command"] and KEY not in json.dumps(own_tools.listed(True))
+assert own_tools.is_program(a) and KEY in own_tools.private() and own_tools.check(a) == {"new": [], "changed": [], "gone": []}
+
+steps, asked, _ = talk([("prog_env", {}), ("new_one_env", {}), ("prog_big", {"x": "y" * 300000})], chosen=(a, b))
+assert [s["state"] for s in steps].count("done") == 3, steps
+seen = json.loads(steps[2]["found"])
+assert seen["env"]["KEY"] == KEY and "STUDIO_ONLY" not in seen["env"] and "CHATS_DIR" not in seen["env"] and seen["args"] == ["$HOME; echo"] and seen["cwd"] == os.path.expanduser("~")
+assert steps[-1]["found"] == "300000"
+steps, _, text = talk([("prog_die", {}), ("prog_env", {})], chosen=(a,))
+assert "ended without" in steps[2]["error"] and text == "done" and KEY not in json.dumps(steps[:3]), steps
+assert steps[-1]["state"] == "done", "after a crash the next call starts it again"
+steps, _, _ = talk([("prog_env", {})], lambda s: (False, ""), chosen=(a,))
+assert not own_tools._running or time.sleep(1) or not own_tools._running, "a declined call starts nothing, and all others have ended"
+
+pids = folder / "pids"
+c = own_tools.add_program([PY, str(prog), "stubborn", str(pids)], {}, "Stubborn")
+left = [int(x) for x in pids.read_text().split()]
+end = time.time() + 9
+while time.time() < end and any(Path(f"/proc/{p}").exists() and "Z" not in Path(f"/proc/{p}/stat").read_text().rsplit(")", 1)[1][:3] for p in left):
+    time.sleep(0.2)
+assert time.time() < end and not own_tools._running, "a program that does not want to end is stopped, with its children"
+
+# Which account asks
+with socket.create_server(("127.0.0.1", 0)) as s, socket.create_connection(s.getsockname()) as mine:
+    peer = mine.getsockname()
+    assert access.same_account(peer, s.getsockname()) and not access.same_account((peer[0], 1), s.getsockname()) and not access.same_account(None, None)
+    real, os.getuid = os.getuid, lambda: 54321
+    assert not access.same_account(peer, s.getsockname())
+    os.getuid = real
+with socket.create_server(("::", 0), family=socket.AF_INET6, dualstack_ipv6=True) as s, socket.create_connection(("127.0.0.1", s.getsockname()[1])) as mine:
+    assert access.same_account(mine.getsockname(), ("127.0.0.1", s.getsockname()[1])), "also when the server listens on both kinds of addresses"
 print("all passed")

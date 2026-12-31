@@ -31,7 +31,7 @@ The aim stays the same: run models as their authors designed them, as fast as a 
 - [x] Questions about a whole folder of documents, with the passages behind each answer. Tested with Qwen4 on the Max
 - [x] Finding passages by meaning too, with a small second model
 - [x] Your own tools in chats, through MCP: add a server by its web address, and approve each call. Tested with Qwen4 on the Max
-- [ ] Your own tools that run as programs on this computer, with a clear warning, since they can do anything your account can
+- [x] Your own tools that run as programs on this computer, with a clear warning, since they can do anything your account can. Tested with Qwen4 on the Max
 - [ ] Your own tools for swarm workers
 - [x] A plain health check on the Card page, and which programs use the card and how much of its memory
 - [x] A problem report in one click: the card, versions, how the computer's last runs ended, and recent errors, without private details

@@ -1,7 +1,8 @@
 """
 Does a model use people's own tools well on this card? Uses the card and a small tool server on this machine, no internet.
 Studio must have nothing loaded, and its own settings are not touched.
-Run: python server/tests/card-log.py run xpu-env/bin/python server/tests/tools_card.py <model.gguf>
+Run: python server/tests/card-log.py run xpu-env/bin/python server/tests/tools_card.py <model.gguf> [--program]
+With --program the same tools run as a program that Studio starts, instead of a server with an address.
 """
 import http.server
 import json
@@ -43,6 +44,33 @@ def run(name, a):
     return "Done."
 
 
+def serve(log):
+    """The same tools as a program: one JSON message per line. Every start and call goes to a file, for the checks."""
+    def note(what):
+        with open(log, "a") as f:
+            f.write(json.dumps(what) + "\n")
+    note(["started", os.getpid()])
+    for line in sys.stdin:
+        d = json.loads(line)
+        if d["method"] == "initialize":
+            result = {"protocolVersion": "2025-11-25", "serverInfo": {"name": "Home"}, "capabilities": {"tools": {}}}
+        elif d["method"] == "tools/list":
+            result = {"tools": TOOLS}
+        elif d["method"] == "tools/call":
+            p = d["params"]
+            note([p["name"], p["arguments"]])
+            text = run(p["name"], p["arguments"])
+            result = {"content": [{"type": "text", "text": text}], "isError": text.startswith("ERROR")}
+        else:
+            continue
+        print(json.dumps({"jsonrpc": "2.0", "id": d["id"], "result": result}), flush=True)
+
+
+if sys.argv[1] == "--serve":
+    serve(sys.argv[2])
+    sys.exit()
+
+
 class Home(http.server.BaseHTTPRequestHandler):
     def log_message(self, *a):
         pass
@@ -63,9 +91,34 @@ class Home(http.server.BaseHTTPRequestHandler):
         self.wfile.write(body)
 
 
+def ended(pid):
+    """Studio stops a program in the background, after the answer: normally within a tenth of a second, 5 seconds at most."""
+    end = time.monotonic() + 6
+    while time.monotonic() < end:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        time.sleep(0.02)
+    return False
+
+
+def from_program():
+    """What the program wrote down since the last look: its calls, and the number of its starts."""
+    new = [json.loads(x) for x in LOG.read_text().splitlines()]
+    LOG.write_text("")
+    pids.extend(x[1] for x in new if x[0] == "started")
+    return [tuple(x) for x in new if x[0] != "started"], sum(x[0] == "started" for x in new)
+
+
+PROGRAM, LOG, pids = "--program" in sys.argv, Path(os.environ["CHATS_DIR"]) / "calls.txt", []
 server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Home)
 threading.Thread(target=server.serve_forever, daemon=True).start()
-home = own_tools.add(f"http://127.0.0.1:{server.server_port}/mcp", name="Home")
+if PROGRAM:
+    home = own_tools.add_program([sys.executable, str(Path(__file__).resolve()), "--serve", str(LOG)], {}, "Home")
+    from_program()
+else:
+    home = own_tools.add(f"http://127.0.0.1:{server.server_port}/mcp", name="Home")
 approvals, path, wrong = swarm_files.Approvals(), Path(sys.argv[1]), 0
 found, t0 = speedcheck.saved(path, gguf_engine.SYCL_BIN) or {}, time.time()
 engine = gguf_engine.Engine(path, Path(tempfile.gettempdir()) / "tools-card.log", found.get("switches"), context=32768)
@@ -91,14 +144,19 @@ def check(name, question, want, *words, answer=(True, ""), think=False, history=
             tokens += item["usage"]["completion_tokens"]
             last = item
     look.close()
+    starts = 0
+    if PROGRAM:
+        calls[:], starts = from_program()
     said = said.split("</think>")[-1].strip()
     left = list(calls)
     for n, piece in want:
         left.remove(hit) if (hit := next((c for c in left if c[0] == n and piece in json.dumps(c[1]).lower()), None)) else left.append(("missing", n))
     good = not left and all(any(x in said.lower() for x in w.split("|")) for w in words)
+    if PROGRAM:                     # one start for an answer that uses tools, none for one that does not, and nothing left running
+        good = good and starts == (1 if calls else 0) and all(map(ended, pids))
     wrong += not good
     print(f"{'right' if good else 'WRONG'} | {name} | {time.time() - t0:.1f}s, {tokens} tokens, {last['timings']['predicted_per_second']:.0f} tok/s, "
-          f"last prompt {last['usage']['prompt_tokens']}, {last['reason']} | asked {asked}, ran {calls}\n    {said[:500]!r}", flush=True)
+          f"last prompt {last['usage']['prompt_tokens']}, {last['reason']} | asked {asked}, ran {calls}{f', {starts} starts' if PROGRAM else ''}\n    {said[:500]!r}", flush=True)
 
 
 def earlier(text, n):
