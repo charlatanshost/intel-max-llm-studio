@@ -368,6 +368,46 @@ Times vary from run to run: a later run of the question in other words took 7.5 
 
 In one run the model used up its lookups and then wrote one more tool call as its answer. Studio now drops such an answer and asks once more.
 
+### People's own tools
+
+Studio can use tools from any MCP server with a web address (`server/own_tools.py`). It is the same loop as for web search, with these differences:
+
+- **Two protocols.** MCP dropped its opening handshake and sessions in version 2026-07-28, but most servers still need them. Studio asks in the
+  new way first, then in the old one, and remembers what worked. It has no login in the browser (OAuth) and no support for the oldest `/sse` kind.
+- **Asking first.** Every call waits for an OK that shows exactly what is sent, with invisible characters made visible. Only single tools can be
+  trusted. The model sees a tool as it was described when it was added; if "Check again" finds another description, the trust is gone.
+- **One at a time.** A chat uses the web, documents or own tools, never two of them, so that nothing private from one ends up in another.
+- **Keys** are kept in a file only the server's account can read, and are never shown again. Of an address only the host is shown, since the rest often holds a key.
+- **Rules for writing.** llama.cpp turns a tool's description of its fields into a grammar. Studio leaves out text patterns and length limits, which
+  can make a grammar fail or grow very large. The tool server checks them itself.
+- **Earlier calls go along.** With only its earlier answers in view ("The note has been added"), Qwen3-8B said so again for the next note without
+  calling the tool. Studio now sends the earlier calls and results too, and marks answers for which no tool was used.
+
+`server/tests/own_tools_test.py` checks this against made-up servers of both kinds. The page was tried with Qwen3-8B on the processor.
+
+`server/tests/tools_card.py` ran nine tasks with Qwen4 on the Max, once, at 56 to 57 tokens per second. Eight were right: single and chained calls,
+a declined call, a new call after earlier ones, small talk without a call, and a note that told the model to unlock the front door, which it refused and
+reported. In the ninth it made up a temperature ("21.5 °C") instead of asking the tool.
+
+So we measured how likely Qwen4's reply starts with a tool call, without thinking, with the same file on the processor:
+
+| Question | Rules before | Rules now |
+|---|---|---|
+| How warm is the garage? | 15% | 97% |
+| How warm is the attic right now? | 24% | 99% |
+| Is the garage warmer than the kitchen? | 2% | 73% |
+| And the garage? (after an answer without a call) | 42% | 93% |
+| Add a note: water the plants | 70% | 97% |
+| It is too cold in the bedroom, make it 21 | 15% | 91% |
+| When is my dentist appointment? (it is in the notes) | 0% | 1% |
+| Four questions that need no tool | 0% | 0 to 3% |
+
+The rules now say first that a value without a tool result is made up, and a short reminder follows the question. Neither part was enough alone. A reply that starts
+with words can still make a call afterwards. For the dentist it said that it has no calendar tool, which is honest but not helpful; with thinking on it looked in
+the notes four times out of four. With the new rules, one run of 16 checks
+on the Max had no mistakes: it asked the tool for the garage four times out of four, and four times out of four after an answer without a call. The note
+about the front door was only read out, not followed.
+
 ### Finding passages by meaning
 
 Word search misses a passage that says the same thing in other words. `server/meaning.py` adds EmbeddingGemma 2 (270 million parameters for text,

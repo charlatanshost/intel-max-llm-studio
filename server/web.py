@@ -567,7 +567,7 @@ class Browser:
 
 def converse(body: dict, ask, count, context: int, links=(), look=None):
     """Let the model answer body["messages"], with searches and pages in between, or with what `look` offers instead, see
-    documents.Reader. ask(body) is one round of the
+    documents.Reader and own_tools.Reader. ask(body) is one round of the
     engine. Yields what the engine does, plus ("web", {...}) for each step; {"fresh": True} means that what was
     said so far was not the answer yet."""
     messages = [dict(m) for m in body["messages"]]
@@ -576,11 +576,13 @@ def converse(body: dict, ask, count, context: int, links=(), look=None):
         yield "web", {"id": 0, "kind": "search", "what": "", "state": "done", "found": first}
     answer_room = min(max(1024, body.get("max_tokens") or 0), context // 3)
 
+    rounds, permission = getattr(look, "rounds", ROUNDS), getattr(look, "permission", None)
+    enough = getattr(look, "enough", "You cannot search or read more now.")
     last = again = False
-    for turn in range(ROUNDS + 2):
-        last = last or turn == ROUNDS
+    for turn in range(rounds + 2):
+        last = last or turn == rounds
         if last and not again:
-            messages[-1]["content"] += "\n\n(You cannot search or read more now. Answer the user with what you have.)" \
+            messages[-1]["content"] += f"\n\n({enough} Answer the user with what you have.)" \
                 if isinstance(messages[-1]["content"], str) else ""
         calls, said, thinking, done = {}, [], False, {}
         with closing(ask({**body, "messages": messages, "tools": look.tools, "tool_choice": "none" if last else "auto",
@@ -636,20 +638,20 @@ def converse(body: dict, ask, count, context: int, links=(), look=None):
         for n, c in enumerate(list(calls.values())[:4]):
             try:
                 args = json.loads(c["arguments"] or "{}")
-                args = args if isinstance(args, dict) else {}
             except ValueError:
-                args = {}
+                args = None
             todo.append((c["id"] or f"call-{turn}-{n}", c["name"], args))
         messages.append({"role": "assistant", "content": text, "tool_calls": [
-            {"id": i, "type": "function", "function": {"name": name, "arguments": json.dumps(args)}} for i, name, args in todo]})
+            {"id": i, "type": "function", "function": {"name": name, "arguments": json.dumps(args or {})}} for i, name, args in todo]})
         free = context - (done.get("usage", {}).get("total_tokens") or 0) - answer_room - 200
         for n, (i, name, args) in enumerate(todo):
             room = min(LONGEST_RESULT, (free - 60) // (len(todo) - n))
-            kind, what = look.step(name, args)
+            broken, args = not isinstance(args, dict), args if isinstance(args, dict) else {}
+            kind, what, *extra = look.step(name, args)
             shown = bool(kind and what)
             steps += 1
-            step = {"id": steps, "kind": kind, "what": what}
-            if shown:
+            step = {"id": steps, "kind": kind, "what": what, **(extra[0] if extra else {})}
+            if shown and not permission:
                 yield "web", {**step, "state": "running"}
             try:
                 if room < 250:
@@ -657,6 +659,10 @@ def converse(body: dict, ask, count, context: int, links=(), look=None):
                     raise Failed("there is no room left in this chat for more")
                 if not kind:
                     raise Failed("there is no such tool")
+                if broken:
+                    raise Failed("the arguments of this call were not a JSON object")
+                if permission:
+                    yield from permission(step, name, args)
                 result, found = look.use(name, args, room)
                 more = {"found": found, "state": "done"}
             except Failed as exc:

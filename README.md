@@ -110,7 +110,7 @@ passages that matter, so the folder can be far larger than a chat. Answers name 
 "Tools" can also search again with other words and read on in a document. Only the text of the files is copied, into `chats/documents/`, and nothing leaves
 the computer. Everyone who can see the chats can ask about the documents. Passages are found by their words. With a small extra
 model (310 MB, one click in the Documents window) they are also found by their meaning, so "Can I have a pet?" finds "The tenant may keep one small dog",
-and a question in one language can find a document in another. Scans without text cannot be read. A chat can use documents or the web, not both.
+and a question in one language can find a document in another. Scans without text cannot be read. A chat can use documents, the web or your own tools, one at a time.
 
 **Web access:** models marked "Tools" can search the web and read pages, in chats where you turn on **Web** and in swarms where you tick **Look things up on the web**. It is off until you
 choose under Settings who does the searching: [Parallel](https://parallel.ai), which needs no account but gets the search words, or your own
@@ -119,6 +119,11 @@ itself. It opens only public addresses that you gave, that a search found, or th
 Each search and page is listed above the answer, and links that did not come from them are marked. Search words are written by the model
 and can contain things from the chat. Small models still make mistakes with what they find, so check what matters. In a swarm the workers and the reviewer get the web, but never together with a folder of files, because text on a page could talk a
 worker into changing them. The program lists parts where nothing was looked up.
+
+**Your own tools:** on the **Tools** page you can add any server that speaks MCP (Model Context Protocol) and has a web address, for example for your notes
+or your home. Then click **Tools** in a chat and choose it. Before each call Studio shows what the model wants to send and waits for your OK. You can turn
+that off for single tools you trust. If a tool's description changes, you are asked again. Add only servers you trust: they do the actual work, and
+Studio cannot check it. It needs a model marked "Tools". Servers that need a login in the browser (OAuth) and tools that run as local programs do not work yet.
 
 **Security:** by default only the computer it runs on can use Studio. Under Settings you can set a password,
 turn it on and off, and reset it. It can also ask on this computer, for every account on it. To use Studio from a phone or another

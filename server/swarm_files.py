@@ -384,6 +384,15 @@ class Approvals:
             with self._lock:
                 self._waiting.pop(key, None)
 
+    def peek(self, key: str, seconds: float) -> tuple[bool, str] | None:
+        """The answer if it comes within this time. Call drop when done."""
+        entry = self._waiting[key]
+        return entry[1] if entry[0].wait(seconds) else None
+
+    def drop(self, key: str) -> None:
+        with self._lock:
+            self._waiting.pop(key, None)
+
     def answer(self, key: str, approved: bool, note: str = "") -> bool:
         with self._lock:
             entry = self._waiting.get(key)

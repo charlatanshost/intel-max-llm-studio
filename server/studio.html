@@ -159,6 +159,9 @@
   #webbox input[type=radio] { width: auto; flex: none; accent-color: var(--accent); }
   #docson { max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .docset { border: 1px solid var(--line); border-radius: 8px; padding: 9px 12px; margin: 8px 0; } .docset.on { border-color: var(--accent); } .docset > div { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; } .docset b { flex: 1 1 160px; overflow-wrap: anywhere; }
+  .tool { border-top: 1px solid var(--line); padding: 8px 0; margin-top: 8px; } .tool > div:first-child { display: flex; gap: 6px 16px; flex-wrap: wrap; align-items: center; } .tool b { flex: 1 1 200px; overflow-wrap: anywhere; }
+  .tool p { white-space: pre-wrap; overflow-wrap: anywhere; margin: 6px 0; max-height: 40vh; overflow: auto; } #mt_new { max-width: 520px; margin-top: 26px; } #mt_new input { width: 100%; } #mt_new label { margin-bottom: 10px; }
+  details.think pre.io { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 40vh; overflow: auto; margin: 6px 0; font: 12.5px/1.5 var(--mono); }
   .docset ul { max-height: 30vh; overflow: auto; } #docdlg { max-height: 80vh; overflow: auto; }
   button.cite { border: 0; background: none; color: var(--accent); padding: 0 1px; font: inherit; font-size: .85em; vertical-align: super; line-height: 1; min-height: 0; }
   details.passage { margin: 5px 0; overflow-wrap: anywhere; } details.think details.passage div { border-left: 2px solid var(--line); padding-left: 10px; max-height: 40vh; overflow: auto; }
@@ -189,6 +192,7 @@
 <nav aria-label="Sections">
   <button data-tab="chat"><svg viewBox="0 0 24 24"><path d="M4 5h16v11H9l-5 4z"/></svg>Chat</button>
   <button data-tab="swarm"><svg viewBox="0 0 24 24"><circle cx="12" cy="5" r="2.4"/><circle cx="5" cy="18" r="2.4"/><circle cx="12" cy="18" r="2.4"/><circle cx="19" cy="18" r="2.4"/><path d="M12 7.4v8.2M11 7l-5 8.8M13 7l5 8.8"/></svg>Swarm</button>
+  <button data-tab="mytools"><svg viewBox="0 0 24 24"><path d="M9 3v5M15 3v5M6 8h12v3a6 6 0 0 1-12 0zM12 17v4"/></svg>Tools</button>
   <button data-tab="dev"><svg viewBox="0 0 24 24"><path d="M8 7l-5 5 5 5M16 7l5 5-5 5"/></svg>Developer</button>
   <button data-tab="models"><svg viewBox="0 0 24 24"><path d="M3 6h7l2 2h9v11H3z"/></svg>Models</button>
   <button data-tab="card"><svg viewBox="0 0 24 24"><path d="M3 4v16M3 7h18v9H3M7 16v3h7v-3"/><circle cx="14.5" cy="11.5" r="2.3"/></svg>Card</button>
@@ -209,7 +213,7 @@
       <div id="compose"><div class="col" id="box">
         <div id="files" aria-live="polite"></div>
         <textarea id="input" rows="2" placeholder="Type a message" aria-label="Message"></textarea>
-        <div><button class="bare" id="attach" title="Pictures, text, code, PDF or Word files. You can also drop them here.">Attach files</button><input type="file" id="filepick" multiple hidden><button class="bare" id="webon" aria-pressed="false">Web: off</button><button class="bare" id="docson" title="Ask about a folder of your own documents.">Documents</button><span id="ctx" class="num" style="flex:1"></span><button class="pri" id="send">Send</button></div>
+        <div><button class="bare" id="attach" title="Pictures, text, code, PDF or Word files. You can also drop them here.">Attach files</button><input type="file" id="filepick" multiple hidden><button class="bare" id="webon" aria-pressed="false">Web: off</button><button class="bare" id="docson" title="Ask about a folder of your own documents.">Documents</button><button class="bare" id="toolson" aria-pressed="false" title="Let the model use tools that you added.">Tools</button><span id="ctx" class="num" style="flex:1"></span><button class="pri" id="send">Send</button></div>
       </div></div>
     </div>
     <aside id="params">
@@ -252,6 +256,19 @@
     <h2>Details</h2><div id="c_facts" class="muted num"></div>
     <h2>Computer</h2><div class="hw" id="hw"></div>
   </div></section>
+  <section id="mytools" class="page" hidden><div>
+    <h1>Tools</h1>
+    <p class="muted">Give models abilities from other programs, such as your calendar, your notes or your home. Any server that speaks MCP and has a web address works. Studio adds none by itself, a chat uses them only when you choose them there, and you are asked before each call.</p>
+    <div id="mt_list"></div>
+    <form id="mt_new"><h2>Add a tool server</h2>
+      <label class="f"><span>Address</span><input id="mt_at" placeholder="http://localhost:3000/mcp" autocomplete="off" spellcheck="false" maxlength="2000" required></label>
+      <label class="f"><span>Key, if it needs one</span><input id="mt_key" type="password" autocomplete="off" maxlength="4000"></label>
+      <label class="f"><span>Name, if you want your own</span><input id="mt_name" autocomplete="off" maxlength="60"></label>
+      <p class="note bad" id="mt_say" role="alert" hidden></p>
+      <button class="pri" id="mt_add">Add</button></form>
+    <p class="muted" id="mt_note">Add only servers you trust: they see what the model sends them, and they do the actual work. Servers that need a login in the browser do not work yet.</p>
+  </div></section>
+
   <section id="dev" class="page" hidden><div>
     <h1>Developer</h1>
     <p class="muted">OpenAI-compatible server. Point any OpenAI client at the base URL with any API key. If you turned on a password under Settings, that is the key.</p>
@@ -318,6 +335,8 @@
   <div id="docNear"></div><div id="docBox"></div><p class="note" id="docSay" role="status" hidden></p>
   <div class="inline" style="margin-top:12px"><button class="pri" id="docfolder">Add a folder</button><button id="docfiles">Add files</button><span style="flex:1"></span><button id="docclose">Close</button></div>
   <input type="file" id="docdir" webkitdirectory multiple hidden><input type="file" id="docpick" multiple hidden></dialog>
+<dialog id="tooldlg" aria-labelledby="tooltitle"><h2 id="tooltitle" style="margin-top:0">Tools in this chat</h2><div id="toolBox"></div>
+  <div class="inline" style="margin-top:12px"><button id="toolmore">Add or change tools</button><button id="toolclose">Close</button></div></dialog>
 <dialog id="pickdlg"><input id="pickq" placeholder="Filter your models" aria-label="Filter your models"><div id="picklist" style="margin-top:8px"></div></dialog>
 <div id="toast" role="status" hidden></div>
 
@@ -362,7 +381,7 @@ let home = 'browser';                       // or 'computer'
 const syncs = new WeakMap(), gone = new Set();
 const sync = c => syncs.get(c) || (syncs.set(c, {}), syncs.get(c));
 const newId = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 6).padEnd(4, '0');
-const bodyOf = c => JSON.stringify({title: c.title, messages: c.messages, system: c.system || '', params: c.params || {}, think: c.think !== false, ...(c.web && {web: true}), ...(c.docs && {docs: c.docs})});
+const bodyOf = c => JSON.stringify({title: c.title, messages: c.messages, system: c.system || '', params: c.params || {}, think: c.think !== false, ...(c.web && {web: true}), ...(c.docs && {docs: c.docs}), ...(c.tools?.length && {tools: c.tools})});
 async function api(path, opt = {}, base = '/chats') {
   const r = await fetch(base + path, {...opt, headers: {'Content-Type': 'application/json', 'X-Chat-Code': recall('studio.code', '')}});
   const d = await r.json().catch(() => ({}));
@@ -497,13 +516,14 @@ const model = () => stats && stats.models.find(m => m.name === picked);
 
 /* ---------- navigation ---------- */
 function show(t) {
-  if (!['chat', 'swarm', 'dev', 'models', 'card', 'discover', 'settings'].includes(t)) t = 'chat';
+  if (!['chat', 'swarm', 'mytools', 'dev', 'models', 'card', 'discover', 'settings'].includes(t)) t = 'chat';
   tab = t; location.hash = t;
   for (const s of document.querySelectorAll('main > section')) s.hidden = s.id !== t;
   for (const b of document.querySelectorAll('nav button')) b.dataset.tab === t ? b.setAttribute('aria-current', 'page') : b.removeAttribute('aria-current');
   if (t === 'swarm') { renderSwarm(); getTeams(); getFolders(); }
   if (t === 'dev') { refreshDev(); refreshHw(); }
   if (t === 'settings') { renderAccess(); renderWebChoice(); }
+  if (t === 'mytools') renderMine();
   if (t === 'card') refreshCard();
   if (t === 'discover' && !$('results').children.length) suggested();
   if (t === 'models') renderModels();
@@ -732,6 +752,7 @@ function chatFrom(d) {
     if (Array.isArray(m.web)) out.web = steps;
     if (Array.isArray(m.docs)) out.docs = m.docs.filter(w => w && ['search', 'read', 'list'].includes(w.kind)).map(w => ({kind: w.kind, what: str(w.what), state: w.state === 'done' ? 'done' : 'failed', ...(str(w.error) && {error: w.error}),
       found: (Array.isArray(w.found) ? w.found : []).filter(f => f && Number.isInteger(f.n) && typeof f.text === 'string').map(f => ({n: f.n, file: str(f.file), page: count(f.page), part: count(f.part), text: f.text}))}));
+    if (Array.isArray(m.tools)) out.tools = m.tools.filter(w => w && str(w.what)).map(w => ({kind: 'tool', what: w.what, server: str(w.server), ...(/^\w{1,64}$/.test(w.tool) && {tool: w.tool}), args: w.args && typeof w.args === 'object' ? w.args : {}, state: w.state === 'done' ? 'done' : 'failed', ...(str(w.error) && {error: w.error}), ...(str(w.found) && {found: w.found})}));
     const u = m.usage, t = m.stats;
     if (u && Number.isFinite(u.total_tokens) && Number.isFinite(u.completion_tokens)) {
       out.usage = {prompt_tokens: count(u.prompt_tokens), completion_tokens: count(u.completion_tokens), total_tokens: count(u.total_tokens)};
@@ -768,6 +789,7 @@ function asMarkdown(c) {
     if (t) out.push(t);
     if (m.docs) { const named = new Set([...t.matchAll(/\[(\d+(?:\s*,\s*\d+)*)\]/g)].flatMap(x => x[1].split(',').map(Number))), used = passagesOf(m).filter(p => named.has(p.n)); if (used.length) out.push('From the documents:\n\n' + used.map(p => `- [${p.n}] ${placeOf(p)}`).join('\n')); }
     if (m.web?.length) out.push('Looked up on the web:\n\n' + m.web.map(w => `- ${w.kind === 'search' ? 'Search' : 'Page'}: ${w.what}` + (w.kind === 'search' ? (w.found || []).map(f => `\n  - ${f.title}: ${f.url}`).join('') : '')).join('\n'));
+    if (m.tools?.length) out.push('Tools used:\n\n' + m.tools.map(w => `- ${w.what} (${w.server})${w.state === 'done' ? '' : ': ' + (w.error || 'stopped')}`).join('\n'));
     const note = m.error || (m.finish === 'length' ? 'Stopped at the max tokens limit.' : m.finish === 'stopped' ? 'This reply was stopped.' : '');
     if (note) out.push(`*${note}*`);
   }
@@ -804,7 +826,8 @@ function fillBody(el, m, live) {
   if (s.answer) kids.push(...markdown(s.answer));
   if (m.web) markLinks(kids, m);
   if (m.docs) { citeDocs(kids, m, !live && !!s.answer); kids.unshift(docsEl(m, live, el.querySelector('details.web')?.open)); }
-  if (live && !s.think && !s.answer) kids.push(h('span', {className: 'muted num', textContent: runs.get(cur)?.read != null ? `Reading the prompt, ${runs.get(cur).read}%` : queued() ? 'Waiting for another reply to finish…' : stats.loaded.includes(m.model) ? 'Reading the prompt…' : loadsFast(m.model) ? 'Loading the model first…' : 'Loading the model first. This can take about 90 seconds…'}));
+  if (m.tools) kids.unshift(...toolsEl(m, live, el.querySelector('details.web')?.open));
+  if (live && !s.think && !s.answer && !m.tools?.some(w => w.state === 'asking')) kids.push(h('span', {className: 'muted num', textContent: runs.get(cur)?.read != null ? `Reading the prompt, ${runs.get(cur).read}%` : queued() ? 'Waiting for another reply to finish…' : stats.loaded.includes(m.model) ? 'Reading the prompt…' : loadsFast(m.model) ? 'Loading the model first…' : 'Loading the model first. This can take about 90 seconds…'}));
   el.replaceChildren(...kids);
 }
 // Passages of the user's documents, each with the number the model uses for it.
@@ -854,6 +877,29 @@ function webEl(m, live, wasOpen) {
   const line = w => h('li', {}, (w.kind === 'search' ? 'Searched for ' : w.state === 'done' ? 'Read ' : 'Opened ') + (w.kind === 'search' ? `“${w.what}”` : w.state === 'done' ? '' : w.what), w.state === 'failed' && `: ${w.error || 'stopped'}`, ...(w.found || []).map(webLink));
   return h('details', {className: 'think web', open: wasOpen ?? false},
     h('summary', {textContent: now ? (now.kind === 'search' ? `Searching for “${now.what}”…` : `Reading ${now.what}…`) : 'Web: ' + [many('search', 'search', 'searches'), many('page', 'page', 'pages')].filter(Boolean).join(', ')}), h('ul', {className: 'weblist'}, ...m.web.map(line)));
+}
+// What the model did with the user's own tools, and the question before a call. All of it is only ever shown as text.
+const seen_ = t => t.replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u00ad\u061c\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufeff\u{e0000}-\u{e007f}]/gu, c => '\\u{' + c.codePointAt(0).toString(16) + '}');      // nothing hidden in what gets approved
+const argsOf = w => seen_(Object.entries(w.args || {}).map(([k, v]) => `${k}: ${typeof v === 'string' ? v : JSON.stringify(v, null, 2)}`).join('\n')) || '(nothing)';
+function toolsEl(m, live, wasOpen) {
+  if (!m.tools.length) return live ? [] : [h('div', {className: 'note', style: 'margin:0 0 10px', textContent: 'Answered without using any of your tools.'})];
+  const asking = live && m.tools.findLast(w => w.state === 'asking'), now = live && m.tools.findLast(w => w.state === 'running'), n = m.tools.length;
+  const how = w => w.state === 'done' ? '' : live && w.state === 'asking' ? ': waiting for you' : live && w.state === 'running' ? ': running' : ': ' + (w.error || 'stopped');
+  const out = [h('details', {className: 'think web', open: wasOpen ?? false}, h('summary', {textContent: now ? `Using ${now.what}…` : `Tools: ${n} call${n === 1 ? '' : 's'}`}),
+    ...m.tools.map(w => h('details', {className: 'web passage'}, h('summary', {textContent: `${w.what} (${w.server})${how(w)}`}), h('pre', {className: 'io', textContent: argsOf(w)}), w.found && h('div', {textContent: seen_(w.found)}))))];
+  if (asking) out.push(askTool(asking));
+  return out;
+}
+function askTool(w) {
+  const answer = async approved => {
+    for (const b of box.querySelectorAll('button')) b.disabled = true;
+    try { if (!(await api('', {method: 'POST', body: JSON.stringify({key: w.key, approved, note: approved ? '' : why.value})}, '/tools/answer')).ok) throw new Error('This call is no longer waiting.'); }
+    catch (x) { toast(x.message); for (const b of box.querySelectorAll('button')) b.disabled = false; }
+  };
+  const why = h('input', {placeholder: 'What to do instead, if you decline', ariaLabel: 'Reason for declining', maxLength: 1000});
+  const box = h('div', {className: 'change'}, h('div', {}, 'The model wants to use ', h('b', {textContent: seen_(w.what)}), ` from ${w.server} with:`), h('pre', {}, h('div', {textContent: argsOf(w)})),
+    h('div', {}, h('button', {className: 'pri', textContent: 'Approve', onclick: () => answer(true)}), h('button', {textContent: 'Decline', onclick: () => answer(false)}), why));
+  return box;
 }
 function messageEl(m, i) {
   const run = runs.get(cur), live = run && run.msg === m, body = h('div', {className: 'body'});
@@ -979,11 +1025,16 @@ function crowded() {
   else return false;
   return true;
 }
+// Without its earlier calls, a model sees only that it said something was done, and says so again without doing it.
+const callsOf = (m, i) => m.tools.filter(w => w.tool).flatMap((w, n) => { const id = `past-${i}-${n}`;
+  return [{role: 'assistant', content: '', tool_calls: [{id, type: 'function', function: {name: w.tool, arguments: JSON.stringify(w.args)}}]},
+    {role: 'tool', tool_call_id: id, content: w.state === 'done' ? (w.found || '').slice(0, 1500) : `Error: ${w.error || 'the user stopped this call'}.`}]; });
 async function reply() {
   if (!picked) { renderChat(); return openPicker(); }
   if (crowded()) return renderChat();
   const chat = cur, m = {role: 'assistant', content: '', model: picked};
-  const history = chat.messages.filter(x => x.content || x.files || x.pictures).map(x => ({role: x.role, content: x.role === 'assistant' ? (x.docs ? split(x.content).answer.replace(/ ?\[\d+(?:\s*,\s*\d+)*\]/g, '') : split(x.content).answer) : sentBy(x, model()?.can_see)}));     // the numbers of an older answer mean nothing in the next
+  const own = chat.tools?.length && (!model() || canWeb(model()));
+  const history = chat.messages.filter(x => x.content || x.files || x.pictures).flatMap((x, i) => [...(own && x.tools ? callsOf(x, i) : []), {role: x.role, content: x.role === 'assistant' ? (x.docs ? split(x.content).answer.replace(/ ?\[\d+(?:\s*,\s*\d+)*\]/g, '') : split(x.content).answer) : sentBy(x, model()?.can_see)}]);     // the numbers of an older answer mean nothing in the next
   if (chat.system.trim()) history.unshift({role: 'system', content: chat.system.trim()});
   const req = {model: picked, messages: history, stream: true, progress: true, ...chat.params};
   if (model() && model().can_toggle_thinking) req.enable_thinking = chat.think !== false;
@@ -992,6 +1043,10 @@ async function reply() {
     else { req.web = true; m.web = []; req.web_links = [...new Set(chat.messages.flatMap(x => (x.web || []).flatMap(w => (w.found || []).map(f => f.url))))].slice(-300); }
   }
   if (chat.docs) { req.documents = chat.docs.id; m.docs = []; }
+  if (chat.tools?.length) {
+    if (!own) toast(`${picked} cannot use tools, so it answers without them.`);
+    else { req.own_tools = chat.tools; m.tools = []; }
+  }
   chat.messages.push(m);
   const run = {msg: m, ctl: new AbortController(), body: null};
   runs.set(chat, run);
@@ -1022,7 +1077,8 @@ async function reply() {
         const c = d.choices[0], g = d.progress;
         if (g && g.total > g.cache) { run.read = Math.min(100, Math.round(100 * (g.processed - g.cache) / (g.total - g.cache))); dirty = true; }
         if (d.documents && !d.documents.fresh) { const at = m.docs.findIndex(w => w.id === d.documents.id); at < 0 ? m.docs.push(d.documents) : m.docs[at] = d.documents; dirty = true; }
-        if (d.documents?.fresh || d.web?.fresh) { m.content = ''; dirty = true; }
+        if (d.tools && !d.tools.fresh) { const at = m.tools.findIndex(w => w.id === d.tools.id); at < 0 ? m.tools.push(d.tools) : m.tools[at] = d.tools; dirty = true; if (d.tools.state === 'asking' && (cur !== chat || tab !== 'chat')) toast(`“${chat.title}” waits for your OK to use a tool.`); }
+        if (d.documents?.fresh || d.web?.fresh || d.tools?.fresh) { m.content = ''; dirty = true; }
         else if (d.web) { const at = (m.web ||= []).findIndex(w => w.id === d.web.id); at < 0 ? m.web.push(d.web) : m.web[at] = d.web; dirty = true; }
         if (c.delta.content) { m.content += c.delta.content; dirty = true; }
         if (c.finish_reason) { m.finish = c.finish_reason; m.usage = d.usage; m.stats = d.stats; }
@@ -1032,6 +1088,7 @@ async function reply() {
   } catch (e) {
     if (e.name === 'AbortError') m.finish = 'stopped'; else m.error = 'Reply failed: ' + e.message;
   }
+  for (const w of m.tools || []) { delete w.key; if (w.state !== 'done') w.state = 'failed'; }
   clearInterval(paint); clearInterval(keep); runs.delete(chat); save(chat, 0);
   if (cur === chat) { const log = $('log'); renderChat(log.scrollHeight - log.scrollTop - log.clientHeight > 80); } else renderList();
   tick();
@@ -1041,8 +1098,14 @@ const docKinds = /\.(pdf|docx|txt|text|md|markdown|rst|org|tex|log|csv|tsv|json|
 let docTarget = null, docBusy = false;
 const docApi = (path = '', opt) => api(path, opt, '/documents');
 const docSay = t => { $('docSay').textContent = t; $('docSay').hidden = !t; };
+// Only one of them, so that nothing private from one ends up in another.
+function useOnly(kind) {
+  const names = {web: 'The web is', docs: 'Documents are', tools: 'Your tools are'}, off = Object.keys(names).filter(k => k !== kind && cur[k]);
+  for (const k of off) delete cur[k];
+  if (off.length) toast(`${names[off[0]]} off now. A chat uses the web, documents or your own tools, one at a time, so that nothing private from one ends up in another.`);
+}
 function useDocs(d) {
-  if (d) { cur.docs = {id: d.id, name: d.name}; if (cur.web) { delete cur.web; toast('The web is off now. A chat can use the web or documents, not both, so that nothing from them ends up in a search.'); } } else delete cur.docs;
+  if (d) { cur.docs = {id: d.id, name: d.name}; useOnly('docs'); } else delete cur.docs;
   save(); renderWeb(); renderDocs();
 }
 async function renderDocs() {
@@ -1118,16 +1181,67 @@ $('webon').onclick = async () => {
     if (w.service === 'off') { show('settings'); return toast('Choose a search service first.'); }
     if (model() && !canWeb(model())) return toast(`${picked} cannot use tools, so it cannot use the web.` + (stats.models.some(canWeb) ? ' Choose one marked "Tools" under Models.' : ''));
     if (chat !== cur) return;
-    if (cur.docs) { delete cur.docs; toast('Documents are off now. A chat can use the web or documents, not both, so that nothing from them ends up in a search.'); }
-    cur.web = true;
+    cur.web = true; useOnly('web');
   }
   save(); renderWeb();
 };
 function renderWeb() {
+  $('toolson').textContent = cur.tools?.length ? 'Tools: on' : 'Tools'; $('toolson').ariaPressed = String(!!cur.tools?.length);
   $('docson').textContent = cur.docs ? 'Documents: ' + cur.docs.name : 'Documents'; $('docson').ariaPressed = String(!!cur.docs);
   const b = $('webon'); b.textContent = cur.web ? 'Web: on' : 'Web: off'; b.ariaPressed = String(!!cur.web);
   b.title = cur.web ? 'The model can search the web and read pages in this chat.' : 'Let the model search the web and read pages in this chat.';
 }
+/* The user's own tool servers. */
+const mineApi = (path = '', opt) => api(path, opt, '/tools'), mineGone = e => e.status === 404 ? 'Restart Studio to use your own tools.' : e.message;
+const many = (n, one) => `${n.toLocaleString()} ${one}${n === 1 ? '' : 's'}`;
+async function renderMine(d) {
+  try { d ||= await mineApi(); } catch (e) { $('mt_new').hidden = true; return $('mt_list').replaceChildren(h('p', {className: 'note', textContent: mineGone(e)})); }
+  const no = !d.at_computer, open = new Set([...$('mt_list').querySelectorAll('details[open]')].map(x => x.dataset.k));
+  $('mt_new').hidden = no;
+  const act = async (path, body, method = 'POST') => { try { const r = await mineApi(path, {method, body: body && JSON.stringify(body)}); renderMine(r); return r; } catch (e) { toast(e.message); renderMine(); } };
+  $('mt_list').replaceChildren(...(no ? [h('p', {className: 'muted', textContent: 'Tools can only be added and changed on the computer itself.'})] : []), ...d.servers.map(s => {
+    const on = s.tools.filter(t => t.on), size = on.reduce((n, t) => n + t.size, 0);
+    const again = h('button', {textContent: 'Check again', disabled: no, title: 'Ask the server what it offers now', onclick: async () => {
+      again.disabled = true; again.textContent = 'Checking…'; const r = await act(`/${s.id}/check`); if (!r) return;
+      const c = r.done, say = [['new', 'New'], ['changed', 'Changed, so you are asked again'], ['gone', 'Gone']].filter(([k]) => c[k].length).map(([k, t]) => `${t}: ${c[k].join(', ')}.`); toast(say.join(' ') || 'Nothing has changed.'); }});
+    const tool = t => h('div', {className: 'tool'}, h('div', {}, h('b', {textContent: seen_(t.title)}),
+        h('label', {}, h('input', {type: 'checkbox', checked: t.on, disabled: no, onchange: e => act('/' + s.id, {tool: t.name, on: e.target.checked})}), ' On'),
+        h('label', {title: 'Without this, you are asked before each call.'}, h('input', {type: 'checkbox', checked: t.trusted, disabled: no || !t.on, onchange: e => {
+          if (e.target.checked && !confirm(`Let models use "${t.title}" without asking you? They can then call it at any time in chats where you chose these tools.`)) return e.target.checked = false;
+          act('/' + s.id, {tool: t.name, trusted: e.target.checked}); }}), ' Do not ask me')),
+      h('p', {className: 'muted', textContent: seen_(t.description || 'No description.')}),
+      h('div', {className: 'muted', textContent: (t.fields.length ? `Receives: ${t.fields.map(seen_).join(', ')}.` : 'Receives nothing.') + (t.reads ? ' Its maker says that it only reads.' : '')}));
+    const box = h('details', {open: open.has(s.id)}, h('summary', {className: 'muted', textContent: `${many(s.tools.length, 'tool')}, ${on.length} on. Their descriptions take about ${many(size, 'token')} of each chat that uses them.`}),
+      h('div', {className: 'inline', style: 'margin-top:8px'}, ...[['All on', true], ['All off', false]].map(([t, v]) => h('button', {textContent: t, disabled: no, onclick: () => act('/' + s.id, {on: v})}))), ...s.tools.map(tool));
+    box.dataset.k = s.id;
+    return h('div', {className: 'docset'}, h('div', {}, h('b', {textContent: s.name}), h('span', {className: 'muted mono', textContent: s.host}), again,
+      h('button', {textContent: 'Remove', disabled: no, onclick: () => confirm(`Remove "${s.name}" from Studio?`) && act('/' + s.id, null, 'DELETE')})), box);
+  }), ...(d.servers.length || no ? [] : [h('p', {className: 'muted', textContent: 'No tools yet.'})]));
+}
+$('mt_new').onsubmit = async e => {
+  e.preventDefault(); const b = $('mt_add'); b.disabled = true; b.textContent = 'Looking…'; $('mt_say').hidden = true;
+  try {
+    const d = await mineApi('', {method: 'POST', body: JSON.stringify({address: $('mt_at').value, key: $('mt_key').value, name: $('mt_name').value})});
+    e.target.reset(); await renderMine(d); toast('Added. Choose Tools in a chat to use it.');
+  } catch (x) { $('mt_say').textContent = x.message + (/[.!?]$/.test(x.message) ? '' : '.'); $('mt_say').hidden = false; }
+  b.disabled = false; b.textContent = 'Add';
+};
+async function renderToolBox() {
+  const chat = cur; let d; try { d = await mineApi(); } catch (e) { return $('toolBox').replaceChildren(h('p', {className: 'note', textContent: mineGone(e)})); }
+  if (chat !== cur) return;
+  const left = (cur.tools || []).filter(id => d.servers.some(s => s.id === id));
+  if (left.length !== (cur.tools || []).length) { left.length ? cur.tools = left : delete cur.tools; save(); renderWeb(); }     // removed since
+  const bad = model() && !canWeb(model());
+  $('toolBox').replaceChildren(...(bad ? [h('p', {className: 'note', textContent: `${picked} cannot use tools.` + (stats.models.some(canWeb) ? ' Choose a model marked "Tools" under Models.' : '')})] : []),
+    ...d.servers.map(s => h('label', {className: 'choice'}, h('input', {type: 'checkbox', checked: left.includes(s.id), onchange: e => {
+      const set = new Set(cur.tools || []); e.target.checked ? set.add(s.id) : set.delete(s.id);
+      if (set.size) { cur.tools = [...set]; useOnly('tools'); } else delete cur.tools;
+      save(); renderWeb(); }}), h('span', {}, s.name, h('span', {className: 'muted', textContent: s.tools.filter(t => t.on).map(t => seen_(t.title)).slice(0, 12).join(', ') || 'All its tools are off'})))),
+    h('p', {className: 'muted', textContent: d.servers.length ? 'You are asked before each call, except for tools you marked with "Do not ask me".' : 'You have not added any tools yet.'}));
+}
+$('toolson').onclick = () => { $('tooldlg').showModal(); renderToolBox(); };
+$('toolclose').onclick = () => $('tooldlg').close();
+$('toolmore').onclick = () => { $('tooldlg').close(); show('mytools'); };
 $('send').onclick = send; $('new').onclick = newChat;
 function grow() { const t = $('input'); t.style.height = 'auto'; t.style.height = Math.min(240, t.scrollHeight) + 'px'; }
 $('input').oninput = grow;

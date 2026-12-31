@@ -30,6 +30,11 @@ The aim stays the same: run models as their authors designed them, as fast as a 
 - [x] Web access for swarm workers and the reviewer, never together with files. Tested with Qwen4 on the Max
 - [x] Questions about a whole folder of documents, with the passages behind each answer. Tested with Qwen4 on the Max
 - [x] Finding passages by meaning too, with a small second model
+- [x] Your own tools in chats, through MCP: add a server by its web address, and approve each call. Tested with Qwen4 on the Max
+- [ ] Your own tools that run as programs on this computer, with a clear warning, since they can do anything your account can
+- [ ] Your own tools for swarm workers
+- [ ] More from Intel's `xpu-smi` on the Card page: a plain health check and which programs use the card, then a "Test my card" button
+      that runs Intel's diagnostics, and one file with everything for a problem report
 - [ ] Make that small model faster on the card. Starting its many small steps takes longer than the maths in them
 - [ ] Using several Max cards together. Now models run on the first one
 

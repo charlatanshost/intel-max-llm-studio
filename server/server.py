@@ -58,6 +58,7 @@ import pictures
 import max_card
 import max_engine
 import meaning
+import own_tools
 import speedcheck
 import swarm
 import sandbox
@@ -596,6 +597,8 @@ class ChatRequest(BaseModel):
     web_links: list[str] = Field(default=[], max_length=1000)
     # Answer from this folder of documents, see documents.py.
     documents: str = ""
+    # Let the model use these of the user's own tool servers, see own_tools.py.
+    own_tools: list[str] = Field(default=[], max_length=own_tools.MOST_SERVERS)
 
     @model_validator(mode="before")
     @classmethod
@@ -1772,6 +1775,13 @@ def chat(req: ChatRequest, request: Request):
         if not req.stream or req.structured or req.web:
             raise HTTPException(status_code=400, detail="Documents work only with stream, and without the web, other tools or structured answers")
         _documents(documents.about, req.documents)
+    if req.own_tools:
+        _chat_owner(request)
+        if not req.stream or req.structured or req.web or req.documents:
+            raise HTTPException(status_code=400, detail="Your own tools work only with stream, and without the web, documents, other tools or structured answers")
+        facts = describe(discover()[name])
+        if facts["engine"] != "llama.cpp" or not facts.get("can_use_tools"):
+            raise HTTPException(status_code=400, detail=f"{name} was not made to use tools")
     entry = get_model(name)
     if seen and not getattr(entry, "vision", None):
         raise HTTPException(status_code=400, detail=f"{name} was loaded before its vision part was added. Eject it and load it again")
@@ -1879,15 +1889,19 @@ def chat(req: ChatRequest, request: Request):
                     for kind, item in reply:
                         yield kind, {**item, "seconds": time.time() - began} if kind == "done" else item
 
-            look = documents.Reader(req.documents, engine.count, engine.context) if req.documents else None
-            what = "documents" if look else "web"
-            talk = web.converse(body, ask, engine.count, engine.context, req.web_links, look)
+            what, look, talk = "tools" if req.own_tools else "documents" if req.documents else "web", None, None
             try:
+                if what != "web":
+                    look = own_tools.Reader(req.own_tools, _approvals, engine.count, engine.context) if req.own_tools \
+                        else documents.Reader(req.documents, engine.count, engine.context)
+                talk = web.converse(body, ask, engine.count, engine.context, req.web_links, look)
                 for kind, item in talk:
                     if kind == "text":
                         yield event({"content": item})
                     elif kind == "progress":
                         yield event({}, progress={k: item.get(k, 0) for k in ("total", "cache", "processed", "time_ms")})
+                    elif kind == "waiting":
+                        yield event({})
                     elif kind == "web":
                         steps += item.get("state") == "running"
                         yield event({}, **{what: item})
@@ -1897,7 +1911,7 @@ def chat(req: ChatRequest, request: Request):
                         if kind == "done":
                             finished = True
                             if steps:       # what was looked for is private, so only the number is noted
-                                log(what, f"{name}: {steps} searches and pages, {tokens} generated tokens in {time.time() - t0:.1f}s")
+                                log(what, f"{name}: {steps} {'tool calls' if what == 'tools' else 'searches and pages'}, {tokens} generated tokens in {time.time() - t0:.1f}s")
                             yield event({}, item["reason"], usage=usage, stats=stats_)
                             yield "data: [DONE]\n\n"
             except Exception as exc:                             # noqa: BLE001
@@ -1905,7 +1919,10 @@ def chat(req: ChatRequest, request: Request):
                 log("error", f"{name}: {exc}")
                 yield f"data: {json.dumps({'error': {'message': str(exc)}})}\n\n"
             finally:
-                talk.close()
+                if talk:
+                    talk.close()
+                if req.own_tools and look:
+                    look.close()
                 if not finished:
                     log("chat", f"{name}: an answer with {what} was stopped after {time.time() - t0:.1f}s")
 
@@ -1980,7 +1997,7 @@ def chat(req: ChatRequest, request: Request):
         async def guarded():
             # Close the generator explicitly so a disconnect stops it now rather
             # than whenever it is garbage collected.
-            if req.web or (req.documents and can_look):
+            if req.web or req.own_tools or (req.documents and can_look):
                 it = gen_web()
             elif req.documents:
                 it = gen_documents()
@@ -2058,9 +2075,61 @@ def new_folder(name: str):
 
 
 @app.post("/swarm/answer")
+@app.post("/tools/answer")
 def answer_change(answer: Answer):
-    """The user approves or declines one change that a worker wants to make."""
+    """The user approves or declines one change that a worker wants to make, or one call of their own tools."""
     return {"ok": _approvals.answer(answer.key, answer.approved, answer.note)}
+
+
+# ---------- the user's own tools ----------
+class NewTools(BaseModel):
+    address: str = Field(max_length=2000)
+    key: str = Field(default="", max_length=4000)
+    name: str = Field(default="", max_length=200)
+
+
+class ToolChange(BaseModel):
+    tool: str | None = None             # None: all of this server
+    on: StrictBool | None = None
+    trusted: StrictBool | None = None
+
+
+def _own_tools(request: Request, do=None, *a, note: str = ""):
+    _chat_owner(request)
+    if do and not request.scope["at_computer"]:
+        raise HTTPException(status_code=403, detail="Tools can only be changed on the computer itself")
+    try:
+        done = do(*a) if do else None
+        if note:
+            log("tools", note)
+        return {"servers": own_tools.listed(), "at_computer": bool(request.scope["at_computer"]), "done": done}
+    except web.Failed as exc:
+        raise HTTPException(status_code=400, detail=str(exc)[:1].upper() + str(exc)[1:]) from exc
+
+
+@app.get("/tools")
+def tools_state(request: Request):
+    return _own_tools(request)
+
+
+@app.post("/tools")
+def add_tools(new: NewTools, request: Request):
+    return _own_tools(request, own_tools.add, new.address, new.key, new.name, note="a tool server was added")
+
+
+@app.post("/tools/{which}/check")
+def check_tools(which: str, request: Request):
+    return _own_tools(request, own_tools.check, which)
+
+
+@app.post("/tools/{which}")
+def change_tools(which: str, choice: ToolChange, request: Request):
+    return _own_tools(request, own_tools.change, which, choice.tool, choice.on, choice.trusted)
+
+
+@app.delete("/tools/{which}")
+def remove_tools(which: str, request: Request):
+    return _own_tools(request, own_tools.remove, which, note="a tool server was removed")
 
 
 TEAMS = Path(__file__).with_name("swarm-teams.json")
