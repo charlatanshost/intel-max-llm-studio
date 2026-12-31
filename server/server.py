@@ -59,6 +59,7 @@ import max_card
 import max_engine
 import meaning
 import own_tools
+import report
 import speedcheck
 import swarm
 import sandbox
@@ -1332,6 +1333,13 @@ def card(request: Request):
         for p in d.get("programs") or []:
             p["user"] = None                # names of accounts stay on this computer
     return {**d, "cpu": _cpu()}
+
+
+@app.get("/report")
+def problem_report(request: Request):
+    """A text about this computer, the card and recent problems, for a GitHub issue. Private things are taken out, see report.py."""
+    _chat_owner(request)
+    return {"text": report.make(max_card.read(_xpu_temps), list(_loaded), list(_events), own_tools.private() + [web.settings()["address"]])}
 
 
 @app.get("/system")

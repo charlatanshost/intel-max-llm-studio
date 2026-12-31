@@ -34,7 +34,8 @@ The aim stays the same: run models as their authors designed them, as fast as a 
 - [ ] Your own tools that run as programs on this computer, with a clear warning, since they can do anything your account can
 - [ ] Your own tools for swarm workers
 - [x] A plain health check on the Card page, and which programs use the card and how much of its memory
-- [ ] A "Test my card" button that runs Intel's diagnostics (`xpu-smi diag`), and one file with everything for a problem report
+- [x] A problem report in one click: the card, versions, how the computer's last runs ended, and recent errors, without private details
+- [ ] A "Test my card" button that runs Intel's diagnostics (`xpu-smi diag`)
 - [ ] Make that small model faster on the card. Starting its many small steps takes longer than the maths in them
 - [ ] Using several Max cards together. Now models run on the first one
 

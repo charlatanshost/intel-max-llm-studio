@@ -1085,7 +1085,13 @@ The Card page has a health check and a list of the programs that use the card (`
 - **PCIe errors** are in `aer_dev_*` of the bridges above the card, not of the card itself.
 - **Programs and their memory** are in `clients/`. Studio adds up what each program has on the card now (`prelim_resident_created_bytes`), so shared
   memory counts once.
-- All counts start at zero with each startup. After a freeze, look at the system log of the startup before instead.
+- All counts start at zero with each startup. After a freeze, make a problem report instead.
+
+**The problem report** (`server/report.py`, the button is on the Card page) looks back further. It says how the computer's last runs ended: a normal
+shutdown ends the system log with "Journal stopped", a freeze or crash does not. For the last three bad ends it shows what the system log and the
+card log had before. It also puts fatal PCIe records into words. On our machine it shows the same thing for the crashes of 27 and 29 December: a write to memory sent by
+the card itself, which the card had marked as bad data ("poisoned"). Only listed kinds of lines go in, and names, addresses and keys are replaced. To read the
+system log, the account that runs Studio must be in the group `adm` or `systemd-journal`.
 
 ### Open: computer freezes with a PCIe error from the card
 

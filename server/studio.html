@@ -159,6 +159,7 @@
   #webbox input[type=radio] { width: auto; flex: none; accent-color: var(--accent); }
   #docson { max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .docset { border: 1px solid var(--line); border-radius: 8px; padding: 9px 12px; margin: 8px 0; } .docset.on { border-color: var(--accent); } .docset > div { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; } .docset b { flex: 1 1 160px; overflow-wrap: anywhere; }
+  #repdlg { width: min(900px, 94vw); } #reptext { width: 100%; height: 52vh; font: 12.5px/1.5 var(--mono); white-space: pre; overflow: auto; }
   .prog { display: flex; justify-content: space-between; gap: 14px; padding: 5px 0; border-bottom: 1px solid var(--line); overflow-wrap: anywhere; } .prog .num { flex: none; }
   .tool { border-top: 1px solid var(--line); padding: 8px 0; margin-top: 8px; } .tool > div:first-child { display: flex; gap: 6px 16px; flex-wrap: wrap; align-items: center; } .tool b { flex: 1 1 200px; overflow-wrap: anywhere; }
   .tool p { white-space: pre-wrap; overflow-wrap: anywhere; margin: 6px 0; max-height: 40vh; overflow: auto; } #mt_new { max-width: 520px; margin-top: 26px; } #mt_new input { width: 100%; } #mt_new label { margin-bottom: 10px; }
@@ -257,6 +258,9 @@
     <h2>Programs using the card</h2><div id="c_programs"></div>
     <h2>Details</h2><div id="c_facts" class="muted num"></div>
     <h2>Computer</h2><div class="hw" id="hw"></div>
+    <h2>Something went wrong?</h2>
+    <p class="muted">Studio can write a report for a GitHub issue: the card, the versions, how the computer's last runs ended, and recent errors. You see all of it before you save it, and nothing is sent anywhere.</p>
+    <button id="repmake">Make a report</button>
   </div></section>
   <section id="mytools" class="page" hidden><div>
     <h1>Tools</h1>
@@ -339,6 +343,10 @@
   <input type="file" id="docdir" webkitdirectory multiple hidden><input type="file" id="docpick" multiple hidden></dialog>
 <dialog id="tooldlg" aria-labelledby="tooltitle"><h2 id="tooltitle" style="margin-top:0">Tools in this chat</h2><div id="toolBox"></div>
   <div class="inline" style="margin-top:12px"><button id="toolmore">Add or change tools</button><button id="toolclose">Close</button></div></dialog>
+<dialog id="repdlg" aria-labelledby="reptitle"><h2 id="reptitle" style="margin-top:0">Problem report</h2>
+  <p class="muted">Nothing from chats, documents or searches is in it, and names, network addresses and keys were taken out. Read it through anyway before you share it. You can change it here.</p>
+  <textarea id="reptext" aria-label="The report" spellcheck="false"></textarea>
+  <div class="inline" style="margin-top:12px"><button class="pri" id="repsave">Save as file</button><button id="repcopy">Copy</button><button id="repclose">Close</button></div></dialog>
 <dialog id="pickdlg"><input id="pickq" placeholder="Filter your models" aria-label="Filter your models"><div id="picklist" style="margin-top:8px"></div></dialog>
 <div id="toast" role="status" hidden></div>
 
@@ -1193,6 +1201,15 @@ function renderWeb() {
   const b = $('webon'); b.textContent = cur.web ? 'Web: on' : 'Web: off'; b.ariaPressed = String(!!cur.web);
   b.title = cur.web ? 'The model can search the web and read pages in this chat.' : 'Let the model search the web and read pages in this chat.';
 }
+$('repmake').onclick = async () => {
+  const b = $('repmake'); b.disabled = true; b.textContent = 'Collecting…';
+  try { $('reptext').value = (await api('', {}, '/report')).text; $('repdlg').showModal(); $('reptext').setSelectionRange(0, 0); $('reptext').scrollTop = 0; }
+  catch (e) { toast(e.status === 404 ? 'Restart Studio to make a report.' : e.message); }
+  b.disabled = false; b.textContent = 'Make a report';
+};
+$('repsave').onclick = () => { const a = h('a', {href: URL.createObjectURL(new Blob([$('reptext').value], {type: 'text/markdown'})), download: `studio-report-${new Date().toISOString().slice(0, 10)}.md`}); a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 1000); };
+$('repcopy').onclick = () => $('reptext').select() || document.execCommand('copy') && toast('Copied');
+$('repclose').onclick = () => $('repdlg').close();
 /* The user's own tool servers. */
 const mineApi = (path = '', opt) => api(path, opt, '/tools'), mineGone = e => e.status === 404 ? 'Restart Studio to use your own tools.' : e.message;
 const many = (n, one) => `${n.toLocaleString()} ${one}${n === 1 ? '' : 's'}`;

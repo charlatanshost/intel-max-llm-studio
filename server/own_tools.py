@@ -237,6 +237,14 @@ def _save(servers: list[dict]) -> None:
     chats._write(_file(), json.dumps({"servers": servers}))
 
 
+def private() -> list[str]:
+    """What must never leave this computer: addresses, their hosts and keys."""
+    try:
+        return [x for s in _saved() for x in (s["address"], urlsplit(s["address"]).netloc, s["key"], s["key"].partition(": ")[2]) if x]
+    except Failed:
+        return []
+
+
 def _find(servers: list[dict], key: str) -> dict:
     for s in servers:
         if s["id"] == key:
