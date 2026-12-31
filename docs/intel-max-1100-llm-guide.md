@@ -1072,6 +1072,21 @@ mean the graph needs combining. Profile again after each round. Here the biggest
   prompt before, 0 of 8 after, with no reading below 2.8 GHz. Why the CPU picks 800 MHz is not known, and it may not
   happen on other machines. [cpu-slowdown-log.sh](../server/tests/cpu-slowdown-log.sh) records what the CPU reports.
 
+### What the driver says about the health of the card
+
+The Card page has a health check and a list of the programs that use the card (`server/max_card.py`). Both read the driver's files under
+`/sys/class/drm/card*`, which takes about 2 ms, needs no root and leaves an idle card asleep. What we learned:
+
+- **Without root, `xpu-smi health` says little:** both temperatures and the memory "cannot be determined".
+- **`device_memory_health` says nothing.** In driver 1.25.2.57 the function behind this file is `return "OK";`. Studio uses the error counters in
+  `gt/gt0/error_counter` instead, which count each memory channel.
+- **Not every counter is a hardware fault.** `driver_*` and `engine_reset` can also come from a program that crashed, and `correctable` errors
+  were repaired. Studio marks both yellow, and everything else red.
+- **PCIe errors** are in `aer_dev_*` of the bridges above the card, not of the card itself.
+- **Programs and their memory** are in `clients/`. Studio adds up what each program has on the card now (`prelim_resident_created_bytes`), so shared
+  memory counts once.
+- All counts start at zero with each startup. After a freeze, look at the system log of the startup before instead.
+
 ### Open: computer freezes with a PCIe error from the card
 
 The test computer went down twice with the same fatal record in the next boot's kernel log: a memory write sent by the

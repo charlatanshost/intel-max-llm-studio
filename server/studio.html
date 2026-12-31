@@ -50,7 +50,7 @@
   #picker span { overflow: hidden; text-overflow: ellipsis; }
   #picker i { position: absolute; left: 0; bottom: 0; height: 2px; background: var(--accent); transition: width .4s; }
   .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); flex: none; }
-  .dot.on { background: var(--ok); } .dot.busy { background: var(--warn); }
+  .dot.on { background: var(--ok); } .dot.busy { background: var(--warn); } .dot.bad { background: var(--bad); }
   dialog { background: var(--bg); color: var(--fg); border: 1px solid var(--line); border-radius: 10px; padding: 14px; width: min(560px, 92vw); box-shadow: 0 16px 50px #0007; margin-top: 56px; }
   dialog::backdrop { background: #0006; }
   .pick { display: flex; width: 100%; gap: 10px; align-items: center; text-align: left; border-color: transparent; padding: 9px 10px; }
@@ -159,6 +159,7 @@
   #webbox input[type=radio] { width: auto; flex: none; accent-color: var(--accent); }
   #docson { max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .docset { border: 1px solid var(--line); border-radius: 8px; padding: 9px 12px; margin: 8px 0; } .docset.on { border-color: var(--accent); } .docset > div { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; } .docset b { flex: 1 1 160px; overflow-wrap: anywhere; }
+  .prog { display: flex; justify-content: space-between; gap: 14px; padding: 5px 0; border-bottom: 1px solid var(--line); overflow-wrap: anywhere; } .prog .num { flex: none; }
   .tool { border-top: 1px solid var(--line); padding: 8px 0; margin-top: 8px; } .tool > div:first-child { display: flex; gap: 6px 16px; flex-wrap: wrap; align-items: center; } .tool b { flex: 1 1 200px; overflow-wrap: anywhere; }
   .tool p { white-space: pre-wrap; overflow-wrap: anywhere; margin: 6px 0; max-height: 40vh; overflow: auto; } #mt_new { max-width: 520px; margin-top: 26px; } #mt_new input { width: 100%; } #mt_new label { margin-bottom: 10px; }
   details.think pre.io { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 40vh; overflow: auto; margin: 6px 0; font: 12.5px/1.5 var(--mono); }
@@ -253,6 +254,7 @@
     <p class="muted" id="c_state"></p>
     <div class="hw" id="c_live" style="grid-template-columns:repeat(auto-fit,minmax(190px,1fr))"></div>
     <h2>Health</h2><div id="c_health"></div>
+    <h2>Programs using the card</h2><div id="c_programs"></div>
     <h2>Details</h2><div id="c_facts" class="muted num"></div>
     <h2>Computer</h2><div class="hw" id="hw"></div>
   </div></section>
@@ -1556,10 +1558,17 @@ async function refreshCard() {
     block('Power', 100 * c.power_w / (c.power_limit_w || 300), [c.power_w != null ? `${c.power_w} W of ${c.power_limit_w ?? '?'} W` : 'Measuring']),
     block('Temperature', hot, [c.temp_core != null ? `Core ${c.temp_core} °C` : 'Core not reported', c.temp_memory != null && `Memory ${c.temp_memory} °C`]),
     block('Clock', 100 * c.clock_mhz / c.clock_max_mhz, [c.clock_mhz ? `${c.clock_mhz} of ${c.clock_max_mhz} MHz` : `Idle (up to ${c.clock_max_mhz} MHz)`]));
-  const errs = c.errors && Object.entries(c.errors), row = (ok, t) => h('div', {}, h('b', {className: 'dot' + (ok == null ? '' : ok ? ' on' : ' busy'), style: 'display:inline-block;margin-right:9px'}), t);
-  $('c_health').replaceChildren(
-    row(errs ? !errs.length : null, !errs ? 'Hardware error counters are not available' : errs.length ? 'Hardware errors since startup: ' + errs.map(([k, v]) => `${k.replaceAll('_', ' ')} (${v})`).join(', ') : 'No hardware errors since startup'),
-    row(!c.throttled.length, c.throttled.length ? 'The card is slowing itself down: ' + c.throttled.join(', ').replaceAll('_', ' ') : 'Running at full speed, not throttled'));
+  const row = (state, t, big) => h('div', {}, h('b', {className: 'dot' + ({ok: ' on', watch: ' busy', bad: ' bad'}[state] || ''), style: 'display:inline-block;margin-right:9px'}), big ? h('b', {textContent: t}) : t);
+  const whole = {ok: 'The card is healthy', watch: 'The card works, but something needs a look', bad: 'The card has a problem', unknown: 'Too little is known about the card'};
+  $('c_health').replaceChildren(...(c.health ? [row(c.health.state, whole[c.health.state], true), ...c.health.checks.map(x => row(x.state, x.text))] : [h('p', {className: 'note', textContent: 'Restart Studio to see the health check.'})]));
+  const list = c.programs, holds = (list || []).filter(p => p.memory >= 2 ** 20), idle = (list || []).filter(p => p.memory < 2 ** 20), rest = c.memory_used - holds.reduce((n, p) => n + p.memory, 0);
+  const size = b => b < 2 ** 29 ? Math.round(b / 2 ** 20).toLocaleString() + ' MB' : mem(b);
+  const what = p => p.ours ? 'Studio' + (p.name === 'llama-server' && stats?.loaded.length ? ': ' + stats.loaded[0] : '') : p.name;
+  $('c_programs').replaceChildren(...(!list ? [h('p', {className: 'muted', textContent: c.health ? 'The driver does not say which programs use the card.' : 'Restart Studio to see them.'})] : [
+    ...holds.map(p => h('div', {className: 'prog'}, h('span', {}, what(p), h('span', {className: 'muted', textContent: ` ${p.ours ? p.name + ', ' : ''}process ${p.pid}${p.user && !p.ours ? `, started by ${p.user}` : ''}`})), h('span', {className: 'num', textContent: size(p.memory)}))),
+    rest > 2 ** 29 && h('div', {className: 'prog'}, h('span', {}, 'Not counted for any program', h('span', {className: 'muted', textContent: ' the driver, or memory that is still being freed'})), h('span', {className: 'num', textContent: size(rest)})),
+    !holds.length && h('p', {className: 'muted', textContent: 'No program keeps anything in the memory of the card.'}),
+    idle.length && h('p', {className: 'muted', textContent: `Also open, without using its memory: ${[...new Set(idle.map(p => p.name))].join(', ')}.`})].filter(Boolean)));
   const gen = s => ({'2.5': 1, '5.0': 2, '8.0': 3, '16.0': 4, '32.0': 5})[(s || '').split(' ')[0]], l = c.link;
   $('c_facts').replaceChildren(...[l && `PCIe Gen ${gen(l.speed)} x${l.width}` + (l.speed !== l.max_speed ? ` (the card supports Gen ${gen(l.max_speed)} x${l.max_width})` : ''), `Slot address ${c.pci}`, `Driver ${c.driver}`].filter(Boolean).map(t => h('div', {textContent: t})));
 }

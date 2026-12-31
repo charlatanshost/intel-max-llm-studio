@@ -8,7 +8,7 @@ driver step has not been done on a new machine.
 
 ## What works
 
-- Loading, chatting with and unloading models, with live card memory, power, temperature and error counts
+- Loading, chatting with and unloading models, with live card memory, power, temperature, a health check, and a list of the programs that use the card
 - Finding and downloading models: 40 popular ones and Hugging Face search, checked against the card's memory, with filters for type,
   format, size and family. Downloads run one after the other from a waiting list, and can be paused, cancelled and continued, also after a restart. We have only tested the models marked "Tested on the Max"
 - Finding the Max card by itself, also next to other Intel or NVIDIA GPUs. Models run on one card: with several Max cards the first is

@@ -1325,9 +1325,13 @@ def _cpu() -> dict:
 
 
 @app.get("/card")
-def card():
+def card(request: Request):
     """Live readings from the Max. Cheap enough to poll every few seconds."""
-    return {**(max_card.read(_xpu_temps) or {}), "cpu": _cpu()}
+    d = max_card.read(_xpu_temps) or {}
+    if not request.scope["at_computer"]:
+        for p in d.get("programs") or []:
+            p["user"] = None                # names of accounts stay on this computer
+    return {**d, "cpu": _cpu()}
 
 
 @app.get("/system")
