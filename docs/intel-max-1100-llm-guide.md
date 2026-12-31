@@ -814,13 +814,43 @@ Reading the machine code of the grouped multiply showed two kinds of wasted work
 
 The gain is much smaller than the instruction counts suggest: these steps took 187 instead of 212 ms per 2,048 tokens. The likely reason is
 memory. Each 512 tokens read up to all 20.7 GB of expert weights again, as much as 443 GB/s over the whole step, and we have measured about 700 GB/s
-at best. Reading more tokens per step should therefore help more than a faster kernel, but we have not tried it.
+at best. Reading more tokens per step helped more than a faster kernel: see the next section.
 
 The mean loss over 10,240 positions was 1.36528 before and 1.36575 after. All 1,684 expert multiply cases of `test-backend-ops` match the processor.
 Reply speed did not change on Qwen4, Inkling 2 Mini, Qwen3-8B, Ouro or Ternary Bonsai.
 
 The machine code can be read without using the card: build one source file with `-fsycl-targets=spir64_gen` and `-device pvc`, with
 `IGC_ShaderDumpEnable=1` and `IGC_DumpToCustomDir` set.
+
+### Larger reading steps for mixture-of-experts models
+
+llama.cpp reads a long prompt in steps of 512 tokens (`-ub 512`). With 8 of 256 experts per token, every step can need nearly all experts, so
+their weights are read again each time. Larger steps read them fewer times:
+
+| Qwen4-35B-A3B Q4_K_M, reading in a test program | `-ub 512` | `-ub 1024` | `-ub 2048` |
+|---|---|---|---|
+| One chat, 2,048 tokens | 2,746 tok/s | 3,150 tok/s | 3,295 tok/s |
+| Four chats, 512 tokens each | 2,770 tok/s | 3,289 tok/s | 3,397 tok/s |
+| One chat reads 2,045 tokens, three write | 2,645 tok/s | 2,979 tok/s | 3,120 tok/s |
+| One chat, 512 tokens | 2,773 tok/s | 2,737 tok/s | 2,748 tok/s |
+| Working memory on the card | 516 MiB | 1,032 MiB | 2,063 MiB |
+
+Through Studio, a prompt of 9,167 tokens was read at 2,854 instead of 2,389 tok/s, and one of 2,530 tokens at about 2,650 instead of 2,330.
+Reply speed did not change. The mean loss over 10,240 positions was 1.3658, 1.3678 and 1.3682. The differences are smaller than their standard
+error (0.003 to 0.004).
+
+To do this by hand:
+
+- Set `GGML_SYCL_XMX_MAX_COLS` to the same number as `-ub`. The engine's limit on this card is 512, and wider ordinary multiplies leave the
+  matrix units' fast path. We did not measure a larger step without this setting.
+- Keep `-b` at least as large as `-ub`. Its default is 2048.
+- Check the memory first with `llama-fit-params -fitp on` and the same `-c` and `-ub`. A step of 4,096 with Inkling and a 32,768-token context
+  asked for more than the card has and hung the driver for minutes.
+- The fast expert multiply takes up to 64 tokens per expert on average. With 8 experts per token that is 2,048 tokens per step for a model with
+  256 experts, and 1,024 for one with 128.
+
+Studio does this for Qwen4 only, the one model we measured. It tries 2,048, then 1,024, and stays at 512 if neither fits with 4 GB of the card left
+free, or if part of the model is in system memory. A context length you chose is kept. An automatic one gets slightly shorter.
 
 ### Linear attention started more threads than the card has
 

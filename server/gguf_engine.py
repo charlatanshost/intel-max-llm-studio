@@ -46,6 +46,10 @@ SETVARS = "/opt/intel/oneapi/setvars.sh"
 # Ouro caches every loop separately, about 1.6 MB per token of context, so its
 # full 65536 would need over 100 GB. This cap takes about 26 GB.
 CONTEXT_CAP = {"ouro": 16384}
+# Tokens of a long prompt read in one step, where it is not llama.cpp's 512. Every step can read nearly all
+# experts' weights again, so Qwen4 reads faster with fewer steps. A step needs working memory on the card, and
+# one that is too large has hung the driver: only add a model after measuring it. The first that fits is used.
+READ_STEP = {"qwen4exp": (2048, 1024)}
 
 
 # Draft models: gguf/draft/<model name>.<type>.gguf is used with every model file whose
@@ -225,10 +229,21 @@ class Engine:
         placed = None
         planner, free = SYCL_BIN.with_name("llama-fit-params"), memory_plan.card_free()
         if planner.exists() and free:
-            found = memory_plan.plan(
-                memory_plan.runner(planner, path, SETVARS, env), self.arch, facts["context"] or 0,
-                self.draft[0].stat().st_size // 1024 ** 2 if self.draft else 0,
-                context, system_gb, free - for_vision, memory_plan.ram_available(), self.chats)
+            run = memory_plan.runner(planner, path, SETVARS, env)
+            facts_for_plan = dict(
+                arch=self.arch, trained=facts["context"] or 0,
+                draft_mb=self.draft[0].stat().st_size // 1024 ** 2 if self.draft else 0,
+                context=context, system_gb=system_gb, free_mb=free - for_vision,
+                available=memory_plan.ram_available(), chats=self.chats)
+            found = memory_plan.plan(run, **facts_for_plan)
+            for step in READ_STEP.get(self.arch, ()):
+                longer = memory_plan.longer_step(run, step, found, **facts_for_plan)
+                if longer:
+                    found = longer
+                    args += ["-ub", str(step)]
+                    # Wider multiplies than this leave the matrix units' fast path. The default on this card is 512.
+                    env.setdefault("GGML_SYCL_XMX_MAX_COLS", str(step))
+                    break
             placed, self.system_bytes = found["args"], found["system"]
             if not found["draft"]:
                 self.draft = None

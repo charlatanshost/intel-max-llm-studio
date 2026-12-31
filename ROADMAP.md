@@ -49,8 +49,9 @@ The aim stays the same: run models as their authors designed them, as fast as a 
       and reads long prompts 3 times faster
 - [x] Make the expert multiplies themselves faster in prompts. Qwen4 reads long prompts 2% faster and short ones 6%. Memory speed is
       now the likely limit
-- [ ] Try larger reading steps for long prompts on Qwen3 and Qwen4. Qwen4 would read its expert weights fewer times. Too large a step has
-      hung the driver, so this needs care
+- [x] Larger reading steps for long prompts on Qwen4: 2,048 tokens instead of 512, which reads long prompts 14 to 19% faster in Studio. It falls
+      back to smaller steps when the card has too little room
+- [ ] Measure larger reading steps on Inkling (up to 1,024) and on models without experts
 - [ ] Port more of the [CUDA shortcuts missing on Intel](docs/cuda-shortcuts-missing-on-intel.md), and measure the finished ones on
       more models
 

@@ -158,6 +158,18 @@ def plan(run, arch: str, trained: int, draft_mb: int, context: int | None, syste
     return {"args": args, "system": extra, "draft": False}
 
 
+def longer_step(run, step: int, found: dict, *args, context: int | None, **kw) -> dict | None:
+    """The plan for reading `step` tokens at a time, or None if that costs something plan() found room for."""
+    try:
+        longer = plan(lambda a: run([*a, "-ub", str(step)]), *args, context=context, **kw)
+    except (RuntimeError, subprocess.TimeoutExpired):       # it does not fit, or the planner failed
+        return None
+    if found["system"] or longer["system"] or longer["draft"] != found["draft"]:
+        return None
+    # A context the owner chose stays as it is. An automatic one becomes slightly shorter.
+    return None if context and longer["args"] != found["args"] else longer
+
+
 def _largest(needs, size: int, needed: int, most: int, room: int) -> int:
     """The most tokens of context that fit in `room` MiB, when `size` tokens take `needed`."""
     step = 1024

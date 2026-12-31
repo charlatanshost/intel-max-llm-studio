@@ -72,6 +72,30 @@ assert {np for np, _ in asked} == {1, 2, 4, 8}
 assert "fewer chats" in refused(small, arch="ouro", context=600_000, chats=4)
 assert "fewer chats" in refused(big, chats=4)
 
+# A longer reading step needs more working memory: 1 MiB per token here.
+def stepping(args):
+    ub = int(args[args.index("-ub") + 1]) if "-ub" in args else 512
+    ctx = int(args[args.index("-c") + 1])
+    return f"SYCL0 {8 * GB} {ctx * 100 // 1000} {ub} \nHost 500 0 0 \n"
+def longer(run=stepping, step=1024, **kw):
+    a = {**dict(arch="qwen4exp", trained=1_000_000, draft_mb=0, context=None, system_gb=0,
+                free_mb=48 * GB, available=50 * mp.GB, chats=1), **kw}
+    return mp.longer_step(run, step, mp.plan(run, **a), **a), mp.plan(run, **a)
+assert longer()[0]["args"] is None, "automatic"
+assert longer(context=100_000)[0]["args"][1] == "100000", "the owner's context is kept"
+new, old = longer(context=363_000, arch="ouro")
+assert old["args"][1] == "363000" and new is None, "fits only with the usual step"
+new, old = longer(context=290_000, draft_mb=1300)
+assert old["draft"] and new is None, "the draft model keeps its room"
+def broken(args):
+    if "-ub" in args:
+        raise RuntimeError("the memory planner failed")
+    return stepping(args)
+assert longer(broken)[0] is None, "a planner that fails here does not stop the model from loading"
+new, old = longer(chats=4)
+assert 0.97 * int(old["args"][1]) < int(new["args"][1]) < int(old["args"][1]), "a slightly shorter automatic context"
+assert longer(small, context=600_000, system_gb=30)[0] is None, "not with system memory"
+
 mp.SETTINGS = Path("/tmp") / "memory-settings-test.json"
 mp.SETTINGS.unlink(missing_ok=True)
 assert mp.settings() == {"system_gb": 0, "context": {}, "chats": {}}
