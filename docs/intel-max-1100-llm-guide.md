@@ -375,7 +375,7 @@ every chat. Draft models are only used with 1. Full-size models answer one chat 
 |---|---|---|---|---|
 | Qwen3-8B Q4_K_M | 4 | 70 tok/s | 177 tok/s | 56 tok/s |
 | Qwen4-35B-A3B Q4_K_M | 2 | 55 tok/s | 56 tok/s | 43 tok/s |
-| Qwen4-35B-A3B Q4_K_M | 4 | 56 tok/s | 77 tok/s | 32 tok/s |
+| Qwen4-35B-A3B Q4_K_M | 4 | 56 tok/s | 91 tok/s (79 before short rows used block reads) | 32 tok/s |
 | Qwen4-35B-A3B Q4_K_M | 8 | 55 tok/s | 79 tok/s | 20 tok/s |
 | Ouro-2.6B-Thinking Q8_0 | 4 | 25 tok/s | 58 tok/s | 17 tok/s |
 | Inkling 2 Mini Q8_0 | 4 | 38 tok/s | 58 tok/s | 19 tok/s |
@@ -606,6 +606,42 @@ have no such weights here, and gave the same words at the same speed. In very lo
 attention steps take about half of the time. The long-chat figures above were measured before this change.
 
 If your own timing tool never writes a token before it reads a prompt, it will not show this kind of problem.
+
+### Weights with short rows were also fetched one row at a time
+
+The question was whether several chats slow each other down while Qwen4 reads their prompts. They do not: 2,048 tokens took 1.24 s from one
+chat and 1.21 s from four. But one multiply, by Qwen4's 256 x 8,192 gate weights, took a quarter of the time in both cases: 0.96 ms for
+512 tokens.
+
+It had two causes, and the obvious one was the smaller:
+
+1. Short rows ran in chunks of 8 tokens, wider weights in chunks of 64. Allowing 64 for both made prompts only 6-7% faster, and a
+   128-token prompt 6% slower.
+2. Rows under 1,024 values were fetched row by row, because the card's 2D block loads need at least 64 bytes per row. That limit was
+   applied to whole weights, but only their small parts (scales, high bits) have rows that short. A Q8_0 row of 256 values has 256 bytes.
+   Every part with 64 bytes or more now uses block loads.
+
+With block loads, 32 tokens per chunk is the best size for short rows. Wider chunks make too few threads to fill the card.
+
+| 256 x 8,192 weights, 512 tokens | Before | After |
+|---|---|---|
+| Q8_0 | 940 us | 131 us |
+| Q6_K | 538 us | 144 us |
+| Q4_K | 251 us | 138 us |
+
+| Qwen4-35B-A3B Q4_K_M, reading | Before | After |
+|---|---|---|
+| One chat, 2,048 tokens | 1,716 tok/s | 2,268 tok/s |
+| Four chats, 512 tokens each | 1,749 tok/s | 2,325 tok/s |
+| One chat, 128 tokens | 1,054 tok/s | 1,276 tok/s |
+| 2,530 tokens through the server | 1,532 tok/s | 1,982 tok/s |
+| 9,167 tokens through the server | 1,568 tok/s | 2,035 tok/s |
+
+The first three rows are medians of 5 runs in a test program. The server figures leave out the first prompt of each length, which is
+slower. Reply speed did not change. The error against exact arithmetic is as small as before (about 6e-8), and the loss over 10,240
+positions was 1.3666 before and 1.3653 after. The raw output is not identical: the last digit of some products changes, and Qwen4
+magnifies that. The old engine differs from itself just as much, between a prompt read before and after its first written token.
+Qwen3-8B, Ouro and Inkling 2 Mini ran at the same speed as before.
 
 ### 64-bit division is very slow
 

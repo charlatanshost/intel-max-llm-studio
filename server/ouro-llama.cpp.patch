@@ -419,10 +419,79 @@ index 318e348..9a0b354 100644
 +
  #endif // GGML_SYCL_DMMV_HPP
 diff --git a/ggml/src/ggml-sycl/esimd.hpp b/ggml/src/ggml-sycl/esimd.hpp
-index 9922e20..0f06cd2 100644
+index 9922e20..f14caa1 100644
 --- a/ggml/src/ggml-sycl/esimd.hpp
 +++ b/ggml/src/ggml-sycl/esimd.hpp
-@@ -1200,7 +1200,8 @@ ESIMD_INLINE void xmx_mul_mat(const void * vx,
+@@ -600,6 +600,7 @@ template <> struct esimd_reorder_q_traits<GGML_TYPE_Q6_K> {
+ using sycl::ext::intel::esimd::simd;
+ constexpr int XMX_ROWS        = 16;  // weight rows per thread (DPAS N)
+ constexpr int XMX_CHUNK       = 64;  // widest single launch, more columns run as repeated launches
++constexpr int XMX_SHORT_CHUNK = 32;  // the same for short rows, a thread has too little to do to fill the GPU with wider tiles
+ constexpr int XMX_FUSED_CHUNK = GGML_SYCL_XMX_GLU_MAX_COLS;  // widest launch of the fused gate and up kernel
+ 
+ // threads that split K for one tile, sized so that the shared memory stays small
+@@ -613,7 +614,8 @@ inline bool xmx_supported(const void * vx, const int ncols) {
+ }
+ 
+ // transposed 2D block load of 16 rows, dword (kd, n) lands at [kd * 16 + n]
+-// 2D block loads need rows of at least 64 bytes, shorter rows (SR) are read row by row
++// 2D block loads need rows of at least 64 bytes, shorter rows (SR) are read row by row. An array with 64 bytes or
++// more per super-block never needs that.
+ // HW: the architecture the kernel is built for (ggml_sycl_xmx::xe2)
+ template <typename HW, int W, bool SR>
+ ESIMD_INLINE simd<uint32_t, W * XMX_ROWS> xmx_load_t(const void * base, unsigned pitch, unsigned h, int x, int y) {
+@@ -755,9 +757,9 @@ template <bool SR> struct xmx_traits_q6_k : xmx_traits_base<SR, 7, xmx_scale_kin
+ 
+     template <typename HW> static ESIMD_INLINE part_t load_part(const ctx & c, int sb, int part) {
+         part_t p;
+-        p.a = xmx_load_t<HW, 8, SR>(c.ql, c.pl, c.h, sb * 32 + part * 16, c.row0);
+-        p.b = xmx_load_t<HW, 8, SR>(c.ql, c.pl, c.h, sb * 32 + part * 16 + 8, c.row0);
+-        p.h = xmx_load_t<HW, 8, SR>(c.qh, c.ph, c.h, sb * 16 + part * 8, c.row0);
++        p.a = xmx_load_t<HW, 8, false>(c.ql, c.pl, c.h, sb * 32 + part * 16, c.row0);
++        p.b = xmx_load_t<HW, 8, false>(c.ql, c.pl, c.h, sb * 32 + part * 16 + 8, c.row0);
++        p.h = xmx_load_t<HW, 8, false>(c.qh, c.ph, c.h, sb * 16 + part * 8, c.row0);
+         return p;
+     }
+ 
+@@ -829,7 +831,7 @@ template <bool SR> struct xmx_traits_q3_k : xmx_traits_base<SR, 16, xmx_scale_ki
+ 
+     template <typename HW> static ESIMD_INLINE part_t load_part(const ctx & c, int sb, int part) {
+         part_t p;
+-        p.q = xmx_load_t<HW, 8, SR>(c.qs, c.pq, c.h, sb * 16 + part * 8, c.row0);
++        p.q = xmx_load_t<HW, 8, false>(c.qs, c.pq, c.h, sb * 16 + part * 8, c.row0);
+         p.h = xmx_load_t<HW, 8, SR>(c.hm, c.ph, c.h, sb * 8, c.row0);
+         return p;
+     }
+@@ -903,8 +905,8 @@ template <bool QH, bool SR> struct xmx_traits_q45_k : xmx_traits_base<SR, QH ? 1
+ 
+     template <typename HW> static ESIMD_INLINE part_t load_part(const ctx & c, int sb, int part) {
+         part_t p;
+-        p.a = xmx_load_t<HW, 8, SR>(c.qs, c.pq, c.h, sb * 32 + part * 16, c.row0);
+-        p.b = xmx_load_t<HW, 8, SR>(c.qs, c.pq, c.h, sb * 32 + part * 16 + 8, c.row0);
++        p.a = xmx_load_t<HW, 8, false>(c.qs, c.pq, c.h, sb * 32 + part * 16, c.row0);
++        p.b = xmx_load_t<HW, 8, false>(c.qs, c.pq, c.h, sb * 32 + part * 16 + 8, c.row0);
+         if constexpr (QH) {
+             p.h = xmx_load_t<HW, 8, SR>(c.qh, c.ph, c.h, sb * 8, c.row0);
+         }
+@@ -968,7 +970,7 @@ template <bool SR> struct xmx_traits_q2_k : xmx_traits_base<SR, 16, xmx_scale_ki
+ 
+     template <typename HW> static ESIMD_INLINE part_t load_part(const ctx & c, int sb, int part) {
+         part_t p;
+-        p.q = xmx_load_t<HW, 8, SR>(c.qs, c.pq, c.h, sb * 16 + part * 8, c.row0);
++        p.q = xmx_load_t<HW, 8, false>(c.qs, c.pq, c.h, sb * 16 + part * 8, c.row0);
+         return p;
+     }
+ 
+@@ -1019,7 +1021,7 @@ template <bool SR> struct xmx_traits_q8_0 : xmx_traits_base<SR, 16, xmx_scale_ki
+         part_t p;
+ #pragma unroll
+         for (int g = 0; g < 4; ++g) {
+-            p.q[g] = xmx_load_t<HW, 8, SR>(c.qs, c.pq, c.h, sb * 64 + 8 * (4 * part + g), c.row0);
++            p.q[g] = xmx_load_t<HW, 8, false>(c.qs, c.pq, c.h, sb * 64 + 8 * (4 * part + g), c.row0);
+         }
+         return p;
+     }
+@@ -1200,7 +1202,8 @@ ESIMD_INLINE void xmx_mul_mat(const void * vx,
      const uint32_t * yq  = (const uint32_t *) vy;
      const uint32_t * yd  = (const uint32_t *) (vy + ncols);
      const unsigned   yqw = ncols - 1;
@@ -432,7 +501,7 @@ index 9922e20..0f06cd2 100644
      const unsigned   yh  = ncv - 1;
      const unsigned   yp  = stride_y_bytes - 1;
  
-@@ -1325,6 +1326,7 @@ static void xmx_mul_mat_launch_ks(const void *    vx,
+@@ -1325,6 +1328,7 @@ static void xmx_mul_mat_launch_ks(const void *    vx,
                                    const int       stride_y_bytes,
                                    const int       ldd,
                                    const int       glu_op,
@@ -440,7 +509,7 @@ index 9922e20..0f06cd2 100644
                                    dpct::queue_ptr stream) {
      GGML_ASSERT(ncols % QK_K == 0);
      const size_t n_tiles = (nrows + XMX_ROWS - 1) / XMX_ROWS;
-@@ -1332,13 +1334,15 @@ static void xmx_mul_mat_launch_ks(const void *    vx,
+@@ -1332,13 +1336,15 @@ static void xmx_mul_mat_launch_ks(const void *    vx,
      const int    rounds  = (bpr + KS_MAX - 1) / KS_MAX;
      const int    ks      = (bpr + rounds - 1) / rounds;
      stream->submit([&](sycl::handler & cgh) {
@@ -461,7 +530,7 @@ index 9922e20..0f06cd2 100644
                           });
      });
  }
-@@ -1354,11 +1358,12 @@ static void xmx_mul_mat_launch(const void *    vx,
+@@ -1354,11 +1360,12 @@ static void xmx_mul_mat_launch(const void *    vx,
                                 const int       stride_y_bytes,
                                 const int       ldd,
                                 const int       glu_op,
@@ -475,14 +544,13 @@ index 9922e20..0f06cd2 100644
  }
  
  // FUSED: vx and vg are the up and gate weights, dst gets up * act(gate) with glu_op a ggml_glu_op. HW: the
-@@ -1375,8 +1380,12 @@ static void xmx_mul_mat_ncols(const void *    vx,
+@@ -1375,8 +1382,11 @@ static void xmx_mul_mat_ncols(const void *    vx,
                                const int       ldd,
                                const int       glu_op,
                                dpct::queue_ptr stream) {
 -    constexpr int chunk_max = FUSED ? XMX_FUSED_CHUNK : XMX_CHUNK;
 -    for (int c0 = 0; c0 < ncols_dst; c0 += chunk_max) {
-+    // the short row variant is not built for the wide tiles
-+    constexpr int chunk_max = T::short_rows ? 8 : FUSED ? XMX_FUSED_CHUNK : XMX_CHUNK;
++    constexpr int chunk_max = FUSED ? XMX_FUSED_CHUNK : T::short_rows ? XMX_SHORT_CHUNK : XMX_CHUNK;
 +    // all full chunks run in one launch: a single chunk of a small matrix leaves most of a large GPU idle
 +    const int n_full = g_ggml_sycl_xmx_merge_chunks ? ncols_dst / chunk_max : 0;
 +    for (int c0 = 0, n_chunks = 1; c0 < ncols_dst; c0 += n_chunks * chunk_max) {
@@ -490,7 +558,7 @@ index 9922e20..0f06cd2 100644
          const int    n  = std::min(chunk_max, ncols_dst - c0);
          const char * y  = vy + (size_t) c0 * stride_y_bytes;
          float *      d  = dst + (size_t) c0 * ldd;
-@@ -1384,7 +1393,7 @@ static void xmx_mul_mat_ncols(const void *    vx,
+@@ -1384,7 +1394,7 @@ static void xmx_mul_mat_ncols(const void *    vx,
          switch (nc) {
  #define XMX_CASE(N)                                                                                              \
      case N:                                                                                                      \
@@ -499,15 +567,16 @@ index 9922e20..0f06cd2 100644
          break
              XMX_CASE(1);
              XMX_CASE(2);
-@@ -1395,11 +1404,10 @@ static void xmx_mul_mat_ncols(const void *    vx,
+@@ -1395,11 +1405,10 @@ static void xmx_mul_mat_ncols(const void *    vx,
              XMX_CASE(7);
              XMX_CASE(8);
  #undef XMX_CASE
 -            // short row variants are for tests, not built for the wide tiles
  #define XMX_CASE_WIDE(N)                                                                                             \
      case N:                                                                                                          \
-         if constexpr (!T::short_rows && (!FUSED || N <= XMX_FUSED_CHUNK)) {                                          \
+-        if constexpr (!T::short_rows && (!FUSED || N <= XMX_FUSED_CHUNK)) {                                          \
 -            xmx_mul_mat_launch<HW, T, N, FUSED>(vx, vg, y, d, ncols, nrows, n, stride_y_bytes, ldd, glu_op, stream); \
++        if constexpr (N <= chunk_max) {                                                                              \
 +            xmx_mul_mat_launch<HW, T, N, FUSED>(vx, vg, y, d, ncols, nrows, n, stride_y_bytes, ldd, glu_op, n_chunks, stream); \
          }                                                                                                            \
          break
@@ -4156,7 +4225,7 @@ index 1ed3f87..cdebb2a 100644
              return false;
      }
 diff --git a/ggml/src/ggml-sycl/mmvq.cpp b/ggml/src/ggml-sycl/mmvq.cpp
-index 614b38b..8541c61 100644
+index 614b38b..7590f61 100644
 --- a/ggml/src/ggml-sycl/mmvq.cpp
 +++ b/ggml/src/ggml-sycl/mmvq.cpp
 @@ -2138,7 +2138,7 @@ static bool ggml_sycl_mul_mat_vec_q_xmx(int                 device,
@@ -4181,7 +4250,7 @@ index 614b38b..8541c61 100644
  
      const int stride_y_bytes = src1_padded_col_size * sizeof(block_q8_1) / QK8_1;
      // the 2D block loads of the activations need a 64 byte aligned base and a pitch of 16 bytes
-@@ -2184,7 +2181,7 @@ bool ggml_sycl_mul_mat_vec_q_glu_xmx(int              device,
+@@ -2184,18 +2181,15 @@ bool ggml_sycl_mul_mat_vec_q_glu_xmx(int              device,
      if (glu_op != GGML_GLU_OP_SWIGLU && glu_op != GGML_GLU_OP_GEGLU) {
          return false;
      }
@@ -4190,6 +4259,18 @@ index 614b38b..8541c61 100644
          return false;
      }
      if (!ggml_sycl_esimd::xmx_supported(vx, ncols) || !ggml_sycl_esimd::xmx_supported(vgate, ncols) ||
+         (uintptr_t) vy % 64 != 0 || stride_col_y_bytes % 16 != 0) {
+         return false;
+     }
+-    // rows under 64 bytes use the variant without 2D block loads, it is not built for the wide tiles
++    // rows under 64 bytes use the variant without 2D block loads of the weights
+     const bool short_rows = ncols < 4 * QK_K;
+-    if (short_rows && ncols_dst > 8) {
+-        return false;
+-    }
+     return ggml_sycl_mul_mat_vec_q_xmx_type(src0_type, short_rows, vx, vgate, (const char *) vy, dst, ncols, nrows,
+                                             ncols_dst, stride_col_y_bytes, stride_col_dst, (int) glu_op, stream);
+ #else
 diff --git a/ggml/src/ggml-sycl/rope.cpp b/ggml/src/ggml-sycl/rope.cpp
 index b41c1a8..9abbe31 100644
 --- a/ggml/src/ggml-sycl/rope.cpp
@@ -5486,7 +5567,7 @@ index 0000000..59fe406
 +    res->t_logits = cur;
 +}
 diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
-index 7e6c63a..82bda39 100644
+index 7e6c63a..fbf9df7 100644
 --- a/tests/test-backend-ops.cpp
 +++ b/tests/test-backend-ops.cpp
 @@ -2663,26 +2663,27 @@ struct test_mul_mat_reorder_then_big_batch : public test_case {
@@ -5915,7 +5996,7 @@ index 7e6c63a..82bda39 100644
      for (ggml_type type : {GGML_TYPE_IQ4_NL, GGML_TYPE_IQ4_XS}) {
          test_cases.emplace_back(new test_mul_mat_reorder_then_big_batch(type, 128));
      }
-+    // short rows take the 8 column XMX kernel in chunks, with and without a tail of columns and rows
++    // short rows on the XMX kernels, with and without a tail of columns and rows
 +    for (ggml_type type : {GGML_TYPE_Q2_K, GGML_TYPE_Q3_K, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0}) {
 +        for (int k : {256, 512, 768, 1024}) {
 +            for (int n : {8, 9, 16, 67, 512}) {
@@ -6067,7 +6148,21 @@ index 7e6c63a..82bda39 100644
      test_cases.emplace_back(new test_flash_attn_ext_bias_indexed(72, 2, 3, 545, 65, 1, 17, false, true, GGML_TYPE_F16, 10.0f, true));
  
      // Head and KV tails in non-causal vision attention.
-@@ -15969,6 +16391,20 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+@@ -15822,6 +16244,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+                 test_cases.emplace_back(new test_mul_mat_fusion(type, glu_op, m_batch, 1000, 1024,
+                     false, 16, 8, false, false, true, false, { 1, 1 }));
+             }
++            // rows too short for 2D block loads
++            for (int64_t k : {256, 512, 768}) {
++                for (int64_t m_batch : {8, 9, 16, 17}) {
++                    test_cases.emplace_back(new test_mul_mat_fusion(type, glu_op, m_batch, 1000, k,
++                        false, 16, 8, false, false, true, false, { 1, 1 }));
++                }
++            }
+         }
+     }
+ 
+@@ -15969,6 +16398,20 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
      test_cases.emplace_back(new test_moe_reduce(63,   12, 33, true,  true, true));
      test_cases.emplace_back(new test_moe_reduce(2048, 15, 40, false, true));
      test_cases.emplace_back(new test_moe_reduce(2048, 16, 32, false, true));
