@@ -643,6 +643,32 @@ positions was 1.3666 before and 1.3653 after. The raw output is not identical: t
 magnifies that. The old engine differs from itself just as much, between a prompt read before and after its first written token.
 Qwen3-8B, Ouro and Inkling 2 Mini ran at the same speed as before.
 
+### Expert multiplies repeated work in prompts
+
+In a prompt, the backend sorts the tokens by expert, packs the input rows of each expert, and multiplies all experts in one launch. A
+layer does that three times: gate, up and down. In a VTune profile of Qwen4, a third of these steps' card time was not multiplying:
+
+| Per 2,048 tokens | Time | What was wasted |
+|---|---|---|
+| Multiplying | 197 ms | |
+| Packing the input | 90 ms | Gate and up pack the same input. The kernel also filled room for 12,032 rows, the worst case, for 4,096 real ones |
+| Sorting by expert | 16 ms | The same result three times |
+
+A layer now sorts once, gate and up share the packed input, and the packing kernel skips empty tiles (`GGML_SYCL_MMID_SHARE=0` turns this
+off). Before sharing, the graph loop checks that no step in between writes over the ids or the input.
+
+The first version of the packing kernel made the down step slower. It packed 256 values per thread, which left too few threads. With 32
+values per thread and small registers, 512 tokens took 430 instead of 470 us for down, and 537 instead of 737 for gate.
+
+| Reading | Before | After |
+|---|---|---|
+| Qwen4-35B-A3B Q4_K_M, 2,048 tokens in a test program | 2,281 tok/s | 2,507 tok/s |
+| Qwen4-35B-A3B Q4_K_M, 9,167 tokens through the server | 2,046 tok/s | 2,232 tok/s |
+| Inkling 2 Mini Q8_0, 9,790 tokens through the server | 1,389 tok/s | 1,453 tok/s |
+
+This changes no maths, so the output has to be the same bits, and it is: all 57 million scores compared on Qwen4 and 46 million on
+Inkling. Reply speed did not change, and Qwen3-8B and Ouro, which have no experts, kept their speed.
+
 ### 64-bit division is very slow
 
 The Max has no hardware for 64-bit integer division, so it is emulated. In a SYCL kernel it is easy to write by accident, because

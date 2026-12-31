@@ -36,8 +36,8 @@ driver step has not been done on a new machine.
 | Model | Format | Reply speed on a Max 1100 | Reading a long prompt |
 |---|---|---|---|
 | Qwen3-8B | 4-bit / 8-bit | about 125 / 91 tok/s with a draft model, 74 / 58 without; about 94 / 72 with it in a 9,400-token chat | about 2,820 / 3,310 tok/s |
-| Inkling 2 Mini (26B, mixture-of-experts) | 8-bit | 40-74 tok/s with a draft model, about 37 without; 36-45 with it in 4,850- to 9,700-token chats | about 1,330-1,400 tok/s |
-| Qwen4-35B-A3B (mixture-of-experts) | 4-bit | about 57 tok/s | about 2,000 tok/s |
+| Inkling 2 Mini (26B, mixture-of-experts) | 8-bit | 40-74 tok/s with a draft model, about 37 without; 36-45 with it in 4,850- to 9,700-token chats | about 1,370-1,450 tok/s |
+| Qwen4-35B-A3B (mixture-of-experts) | 4-bit | about 57 tok/s | about 2,200 tok/s |
 | Ouro 2.6B Thinking | 8-bit | 28 tok/s, 16 in an 8,000-token chat | about 1,490 tok/s |
 
 ## Documentation

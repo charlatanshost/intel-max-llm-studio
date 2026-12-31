@@ -36,6 +36,8 @@ The aim stays the same: run models as their authors designed them, as fast as a 
 
 - [x] Read prompts faster when several chats run at once. Several chats turned out to cost nothing extra. The slow step was in every prompt,
       and Qwen4 now reads prompts about 30% faster
+- [x] Stop repeating the sorting and packing for expert multiplies. Qwen4 reads prompts another 10% faster, Inkling 4-5%
+- [ ] Make the expert multiplies themselves faster in prompts. They are now the largest part of Qwen4's prompt reading
 - [ ] Try larger reading steps for long prompts on Qwen3 and Qwen4. Too large a step has hung the driver, so this needs care
 - [ ] Port more of the [CUDA shortcuts missing on Intel](docs/cuda-shortcuts-missing-on-intel.md), and measure the finished ones on
       more models
