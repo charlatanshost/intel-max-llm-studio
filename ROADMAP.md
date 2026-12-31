@@ -45,7 +45,8 @@ The aim stays the same: run models as their authors designed them, as fast as a 
       and Qwen4 now reads prompts about 30% faster
 - [x] Stop repeating the sorting and packing for expert multiplies. Qwen4 reads prompts another 10% faster, Inkling 4-5%
 - [x] Run the linear attention step in one round of threads instead of two. Qwen4 reads prompts another 5-6% faster
-- [ ] A fast kernel for the 2-bit format `Q2_0`. Ternary Bonsai 27B gives right answers but only 12.6 tokens per second
+- [x] A fast kernel for the 2-bit format `Q2_0`. Ternary Bonsai 27B writes 2.6 times faster, 32.6 instead of 12.6 tokens per second,
+      and reads long prompts 3 times faster
 - [ ] Make the expert multiplies themselves faster in prompts. They are now the largest part of Qwen4's prompt reading
 - [ ] Try larger reading steps for long prompts on Qwen3 and Qwen4. Too large a step has hung the driver, so this needs care
 - [ ] Port more of the [CUDA shortcuts missing on Intel](docs/cuda-shortcuts-missing-on-intel.md), and measure the finished ones on

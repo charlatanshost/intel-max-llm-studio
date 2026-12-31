@@ -79,7 +79,7 @@ index b28e0fa..c35f622 100644
  | GGML_SYCL_XMX_GATHER_SHAPES | decimal bitmask, 255 (default) | XMX `joint_matrix` combinations the paths of `GGML_SYCL_XMX_GATHER_TYPES` may use; the operand type comes from `GGML_SYCL_DYNAMIC_PRECISION` and the best supported combination is picked automatically (logged as `fg_pick_combo`). Bits:<br>* Xe2, Xe3, Xe-HPC: 1: f16 8x16x16, 2: f16 16x16x16, 4: f16 32x64x16, 8: f16 32x64x32, 32: tf32 8x16x8, 64: bf16 8x16x16<br>* Xe-HPG (Arc A770, ARL-H): 16: f16 8x8x16, 128: bf16 8x8x16<br>Clear a bit to exclude a combination, or set a single bit to force one for testing. |
  | GGML_SYCL_DYNAMIC_PRECISION | `F16` (default with `GGML_SYCL_F16=ON`), `BF16`, `TF32` or `F32` (default otherwise) | Operand type of the XMX dequant-GEMM paths (`GGML_SYCL_XMX_GATHER_TYPES`); accumulation is always f32. `F16` is the fastest, but activations above 65504 overflow. `BF16` keeps the f32 range at a 7-bit mantissa, `TF32` keeps the range and the f16 mantissa but is about 30% slower and needs Xe2, Xe3 or Xe-HPC, and `F32` turns the XMX paths off. Ops that request a higher src1 precision ([TAG_GGML_PREC]) get it regardless of this setting. |
 diff --git a/ggml/src/ggml-sycl/common.hpp b/ggml/src/ggml-sycl/common.hpp
-index 236f538..63aec49 100644
+index 236f538..674fae4 100644
 --- a/ggml/src/ggml-sycl/common.hpp
 +++ b/ggml/src/ggml-sycl/common.hpp
 @@ -13,6 +13,7 @@
@@ -118,7 +118,15 @@ index 236f538..63aec49 100644
  extern int g_ggml_sycl_fa_onednn_max_kv;
  extern int g_ggml_sycl_enable_mkl_fa;
  extern int g_ggml_sycl_fa_dpas;
-@@ -273,14 +281,18 @@ static inline bool ggml_sycl_xmx_supports_type(ggml_type type) {
+@@ -261,6 +269,7 @@ typedef sycl::float2 dfloat2;
+ 
+ static inline bool ggml_sycl_xmx_supports_type(ggml_type type) {
+     switch (type) {
++        case GGML_TYPE_Q2_0:
+         case GGML_TYPE_Q2_K:
+         case GGML_TYPE_Q3_K:
+         case GGML_TYPE_Q4_K:
+@@ -273,14 +282,18 @@ static inline bool ggml_sycl_xmx_supports_type(ggml_type type) {
      }
  }
  
@@ -141,7 +149,7 @@ index 236f538..63aec49 100644
      return type == GGML_TYPE_Q2_K || type == GGML_TYPE_Q3_K || type == GGML_TYPE_Q4_K ? 1 : 2;
  }
  
-@@ -379,6 +391,27 @@ static inline bool ggml_sycl_xmx_enabled(int device) {
+@@ -379,6 +392,27 @@ static inline bool ggml_sycl_xmx_enabled(int device) {
      return g_ggml_sycl_enable_xmx_esimd && ggml_sycl_xmx_supports_arch(ggml_sycl_info().devices[device].hw_info.arch);
  }
  
@@ -169,7 +177,7 @@ index 236f538..63aec49 100644
  static constexpr size_t SYCL_BUFFER_ALIGNMENT = 128;
  
  struct ggml_sycl_pool {
-@@ -439,6 +472,32 @@ struct ggml_sycl_pool_alloc {
+@@ -439,6 +473,32 @@ struct ggml_sycl_pool_alloc {
      ggml_sycl_pool_alloc& operator=(ggml_sycl_pool_alloc &&) = delete;
  };
  
@@ -202,7 +210,7 @@ index 236f538..63aec49 100644
  // backend interface
  
  struct ggml_tensor_extra_gpu {
-@@ -586,6 +645,7 @@ struct ggml_backend_sycl_context {
+@@ -586,6 +646,7 @@ struct ggml_backend_sycl_context {
  
      std::vector<mmid_row_mapping> mmid_row_mapping_host;
      std::vector<ggml_sycl_grouped_gemm_tile> mmid_tile_schedule_host;
@@ -277,7 +285,7 @@ index 77a1741..7375d62 100644
  }
  
 diff --git a/ggml/src/ggml-sycl/convert.cpp b/ggml/src/ggml-sycl/convert.cpp
-index b88ef53..5876628 100644
+index b88ef53..0d9fb80 100644
 --- a/ggml/src/ggml-sycl/convert.cpp
 +++ b/ggml/src/ggml-sycl/convert.cpp
 @@ -572,8 +572,8 @@ static void dequantize_block_nc(const void * __restrict__ vx, dst_t * __restrict
@@ -302,11 +310,79 @@ index b88ef53..5876628 100644
  
      // make each work-item deal with more elements since sycl global range can not exceed max int
      const src_t * x = static_cast<const src_t *>(vx);
+@@ -669,12 +669,23 @@ static bool is_reordered_src0(const ggml_tensor * dst) {
+            ((ggml_tensor_extra_gpu *) dst->src[0]->extra)->optimized_feature.reorder;
+ }
+ 
++template <typename dst_t>
++static void dequantize_row_q2_0_sycl_reorder(const void * vx, dst_t * y, const int64_t k, dpct::queue_ptr stream) {
++    const int64_t nb = k / QK_K;
++    stream->parallel_for(sycl::range<1>(k), [=](sycl::id<1> i) {
++        y[i] = (dst_t) dequantize_q2_0_reorder(vx, (int64_t) i[0] / QK_K, nb, (int) (i[0] % QK_K));
++    });
++}
++
+ template <typename dst_t>
+ static to_t_sycl_t<dst_t> ggml_get_dequant_sycl(ggml_type type, ggml_tensor * dst) {
+     switch (type) {
+         case GGML_TYPE_Q1_0:
+             return dequantize_block_sycl<QK1_0, QR1_0, dequantize_q1_0, dst_t>;
+         case GGML_TYPE_Q2_0:
++            if (is_reordered_src0(dst)) {
++                return dequantize_row_q2_0_sycl_reorder;
++            }
+             return dequantize_block_sycl<QK2_0, QR2_0, dequantize_q2_0, dst_t>;
+         case GGML_TYPE_Q4_0:
+             if (is_reordered_src0(dst)) {
+diff --git a/ggml/src/ggml-sycl/dequantize.hpp b/ggml/src/ggml-sycl/dequantize.hpp
+index 7a9be75..d88f1f3 100644
+--- a/ggml/src/ggml-sycl/dequantize.hpp
++++ b/ggml/src/ggml-sycl/dequantize.hpp
+@@ -48,6 +48,15 @@ static __dpct_inline__ void dequantize_q2_0(const void *vx, const int64_t ib,
+ #endif // GGML_SYCL_F16
+ }
+ 
++// weight j of super-block ib in the reorder layout of reorder_qw_q2_0, nb super-blocks in the whole tensor
++static __dpct_inline__ float dequantize_q2_0_reorder(const void * vx, const int64_t ib, const int64_t nb, const int j) {
++    const uint8_t *    qs = (const uint8_t *) vx + ib * (QK_K / 4);
++    const sycl::half * d  = (const sycl::half *) ((const uint8_t *) vx + nb * (QK_K / 4)) + ib * 4;
++    const int          s  = j / 32;
++    const int          q  = (qs[32 * (s / 4) + j % 32] >> (2 * (s % 4))) & 3;
++    return (float) (q - 1) * (float) d[s / 2];
++}
++
+ static __dpct_inline__ void dequantize_q4_0(const void *vx, const int64_t ib,
+                                             const int iqs, dfloat2 &v) {
+     const block_q4_0 * x = (const block_q4_0 *) vx;
 diff --git a/ggml/src/ggml-sycl/dmmv.cpp b/ggml/src/ggml-sycl/dmmv.cpp
-index 19af72c..4e34145 100644
+index 19af72c..1484acf 100644
 --- a/ggml/src/ggml-sycl/dmmv.cpp
 +++ b/ggml/src/ggml-sycl/dmmv.cpp
-@@ -1857,7 +1857,9 @@ static void q8_0_esimd_launch_scaled(const Policy & policy, const float * y, con
+@@ -1657,6 +1657,23 @@ ESIMD_INLINE void dequantize_mul_mat_vec_reorder_esimd(
+     }
+ }
+ 
++static void dequantize_mul_mat_vec_q2_0_sycl_reorder_esimd(const void *vx, const float *y,
++                                                           float *dst, const int ncols,
++                                                           const int nrows,
++                                                           dpct::queue_ptr stream) {
++    GGML_ASSERT(ncols % QK_K == 0);
++    const int workgroups = (nrows + 1) / 2;
++    stream->submit([&](sycl::handler &h) {
++        sycl::local_accessor<float, 1> lmem(sycl::range<1>(GGML_SYCL_DMMV_ESIMD_WG_SIZE * 2), h);
++        h.parallel_for(
++            sycl::nd_range<1>(sycl::range<1>((size_t)workgroups * GGML_SYCL_DMMV_ESIMD_WG_SIZE), sycl::range<1>(GGML_SYCL_DMMV_ESIMD_WG_SIZE)),
++            [=](sycl::nd_item<1> it) [[intel::sycl_explicit_simd]] {
++                dequantize_mul_mat_vec_reorder_esimd<GGML_TYPE_Q2_0>(
++                    esimd_dmmv_row_pair_policy{ vx, dst }, y, ncols, nrows, lmem, it);
++            });
++    });
++}
++
+ static void dequantize_mul_mat_vec_q2_K_sycl_reorder_esimd(const void *vx, const float *y,
+                                                            float *dst, const int ncols,
+                                                            const int nrows,
+@@ -1857,7 +1874,9 @@ static void q8_0_esimd_launch_scaled(const Policy & policy, const float * y, con
      GGML_ASSERT(ncols % QK8_0 == 0);
  
      const int nblk_row = ncols / QK8_0;
@@ -317,7 +393,17 @@ index 19af72c..4e34145 100644
          q8_0_esimd_launch<8>(policy, y, ncols, nrows, workgroups, stream);
      } else if (nblk_row >= 32) {
          q8_0_esimd_launch<4>(policy, y, ncols, nrows, workgroups, stream);
-@@ -1924,6 +1926,137 @@ bool ggml_sycl_dequantize_mul_mat_vec_glu_reorder_esimd(enum ggml_type src0_type
+@@ -1901,6 +1920,9 @@ bool ggml_sycl_dequantize_mul_mat_vec_glu_reorder_esimd(enum ggml_type src0_type
+                                                         const void * vx, const void * vgate, const float * y,
+                                                         float * dst, int ncols, int nrows, dpct::queue_ptr stream) {
+     switch (src0_type) {
++        case GGML_TYPE_Q2_0:
++            dequantize_mul_mat_vec_glu_reorder_esimd<GGML_TYPE_Q2_0>(vx, vgate, y, dst, ncols, nrows, glu_op, stream);
++            return true;
+         case GGML_TYPE_Q2_K:
+             dequantize_mul_mat_vec_glu_reorder_esimd<GGML_TYPE_Q2_K>(vx, vgate, y, dst, ncols, nrows, glu_op, stream);
+             return true;
+@@ -1924,6 +1946,137 @@ bool ggml_sycl_dequantize_mul_mat_vec_glu_reorder_esimd(enum ggml_type src0_type
      }
  }
  
@@ -455,6 +541,32 @@ index 19af72c..4e34145 100644
  #endif // GGML_SYCL_DMMV_HAS_ESIMD
  
  void ggml_sycl_op_dequantize_mul_mat_vec(
+@@ -1952,7 +2105,7 @@ void ggml_sycl_op_dequantize_mul_mat_vec(
+ #endif
+ 
+     bool src1_convert_f16 =
+-        src0->type == GGML_TYPE_Q1_0 ||
++        src0->type == GGML_TYPE_Q1_0 || src0->type == GGML_TYPE_Q2_0 ||
+         src0->type == GGML_TYPE_Q4_0 || src0->type == GGML_TYPE_Q4_1 ||
+         src0->type == GGML_TYPE_Q5_0 || src0->type == GGML_TYPE_Q5_1 ||
+         (src0->type == GGML_TYPE_Q8_0 && !q8_0_esimd) || src0->type == GGML_TYPE_F16 ||
+@@ -1987,6 +2140,16 @@ void ggml_sycl_op_dequantize_mul_mat_vec(
+                 launch_dequantize_mul_mat_vec<QK4_0, QR4_0, dequantize_q4_0>(src0_dd_i, src1_dfloat, dst_dd_i, ne00, row_diff, stream);
+             }
+             break;
++        case GGML_TYPE_Q2_0:
++#ifdef GGML_SYCL_DMMV_HAS_ESIMD
++            if ((ggml_tensor_extra_gpu *) dst->src[0]->extra &&
++                ((ggml_tensor_extra_gpu *) dst->src[0]->extra)->optimized_feature.reorder) {
++                dequantize_mul_mat_vec_q2_0_sycl_reorder_esimd(src0_dd_i, src1_ddf_i, dst_dd_i, ne00, row_diff, stream);
++                break;
++            }
++#endif
++            launch_dequantize_mul_mat_vec<QK2_0, QR2_0, dequantize_q2_0>(src0_dd_i, src1_dfloat, dst_dd_i, ne00, row_diff, stream);
++            break;
+         case GGML_TYPE_Q4_1:
+             launch_dequantize_mul_mat_vec<QK4_1, QR4_1, dequantize_q4_1>(src0_dd_i, src1_dfloat, dst_dd_i, ne00, row_diff, stream);
+             break;
 diff --git a/ggml/src/ggml-sycl/dmmv.hpp b/ggml/src/ggml-sycl/dmmv.hpp
 index 318e348..9a0b354 100644
 --- a/ggml/src/ggml-sycl/dmmv.hpp
@@ -488,10 +600,78 @@ index 318e348..9a0b354 100644
 +
  #endif // GGML_SYCL_DMMV_HPP
 diff --git a/ggml/src/ggml-sycl/esimd.hpp b/ggml/src/ggml-sycl/esimd.hpp
-index 9922e20..f14caa1 100644
+index 9922e20..7191d6f 100644
 --- a/ggml/src/ggml-sycl/esimd.hpp
 +++ b/ggml/src/ggml-sycl/esimd.hpp
-@@ -600,6 +600,7 @@ template <> struct esimd_reorder_q_traits<GGML_TYPE_Q6_K> {
+@@ -67,6 +67,67 @@ static ESIMD_INLINE void unpack_scale_min_k4(
+     min_f   = convert<float>(m) * (-dmin);
+ }
+ 
++// ---------------------------------------------------------------------------
++// Q2_0, SOA reorder layout produced by reorder_qw_q2_0:
++//   [qs: nb*(QK_K/4)] [d: nb*4*sizeof(half)]
++// The codes of chunk s of 32 are placed as in Q2_K below, deq = d[s/2] * (q - 1).
++// ---------------------------------------------------------------------------
++template <> struct esimd_reorder_q_traits<GGML_TYPE_Q2_0> {
++    struct ptrs {
++        const uint8_t * qs;
++        const uint8_t * d;
++    };
++
++    static ESIMD_INLINE ptrs make_ptrs(const void * vx, size_t nb) {
++        const uint8_t * qs = (const uint8_t *) vx;
++        return { qs, qs + nb * (QK_K / 4) };
++    }
++
++    static ESIMD_INLINE sycl::ext::intel::esimd::simd<float, 4> load_d(const uint8_t * d, size_t bi) {
++        using namespace sycl::ext::intel::esimd;
++        simd<uint8_t, 8>    raw = block_load<uint8_t, 8>(d + bi * 8);
++        simd<sycl::half, 4> h   = raw.template bit_cast_view<sycl::half>();
++        return convert<float>(h);
++    }
++
++    static ESIMD_INLINE void mac_pair(
++            const ptrs & pa, size_t bia,
++            const ptrs & pb, size_t bib, bool has_b,
++            sycl::ext::intel::esimd::simd<float, 256> & y_vec,
++            sycl::ext::intel::esimd::simd<float, 32> & acc_a,
++            sycl::ext::intel::esimd::simd<float, 32> & acc_b) {
++        using namespace sycl::ext::intel::esimd;
++
++        simd<uint8_t, 64> qs_a = block_load<uint8_t, 64>(pa.qs + bia * (QK_K / 4));
++        simd<uint8_t, 64> qs_b = 0;
++        simd<float, 4>    d_a  = load_d(pa.d, bia);
++        simd<float, 4>    d_b  = 0.0f;
++        if (has_b) {
++            qs_b = block_load<uint8_t, 64>(pb.qs + bib * (QK_K / 4));
++            d_b  = load_d(pb.d, bib);
++        }
++
++#pragma unroll
++        for (int s = 0; s < 8; ++s) {
++            const int       byte_base = 32 * (s / 4);
++            const uint8_t   shift     = (uint8_t) (2 * (s % 4));
++            simd<float, 32> y_s       = y_vec.select<32, 1>(s * 32);
++
++            simd<uint8_t, 32> qa = (qs_a.select<32, 1>(byte_base) >> shift) & simd<uint8_t, 32>(3);
++            simd<uint8_t, 32> qb = (qs_b.select<32, 1>(byte_base) >> shift) & simd<uint8_t, 32>(3);
++
++            const float da = d_a[s / 2];
++            const float db = d_b[s / 2];
++
++            simd<float, 32> deq_a = convert<float>(qa) * da - da;
++            simd<float, 32> deq_b = convert<float>(qb) * db - db;
++
++            acc_a += y_s * deq_a;
++            acc_b += y_s * deq_b;
++        }
++    }
++};
++
+ // ---------------------------------------------------------------------------
+ // Q2_K, SOA reorder layout produced by reorder_qw_q2_k:
+ //   [qs: nb*(QK_K/4)] [scales: nb*(QK_K/16)] [dm: nb*sizeof(half2)]
+@@ -600,6 +661,7 @@ template <> struct esimd_reorder_q_traits<GGML_TYPE_Q6_K> {
  using sycl::ext::intel::esimd::simd;
  constexpr int XMX_ROWS        = 16;  // weight rows per thread (DPAS N)
  constexpr int XMX_CHUNK       = 64;  // widest single launch, more columns run as repeated launches
@@ -499,7 +679,7 @@ index 9922e20..f14caa1 100644
  constexpr int XMX_FUSED_CHUNK = GGML_SYCL_XMX_GLU_MAX_COLS;  // widest launch of the fused gate and up kernel
  
  // threads that split K for one tile, sized so that the shared memory stays small
-@@ -613,7 +614,8 @@ inline bool xmx_supported(const void * vx, const int ncols) {
+@@ -613,7 +675,8 @@ inline bool xmx_supported(const void * vx, const int ncols) {
  }
  
  // transposed 2D block load of 16 rows, dword (kd, n) lands at [kd * 16 + n]
@@ -509,7 +689,7 @@ index 9922e20..f14caa1 100644
  // HW: the architecture the kernel is built for (ggml_sycl_xmx::xe2)
  template <typename HW, int W, bool SR>
  ESIMD_INLINE simd<uint32_t, W * XMX_ROWS> xmx_load_t(const void * base, unsigned pitch, unsigned h, int x, int y) {
-@@ -755,9 +757,9 @@ template <bool SR> struct xmx_traits_q6_k : xmx_traits_base<SR, 7, xmx_scale_kin
+@@ -755,9 +818,9 @@ template <bool SR> struct xmx_traits_q6_k : xmx_traits_base<SR, 7, xmx_scale_kin
  
      template <typename HW> static ESIMD_INLINE part_t load_part(const ctx & c, int sb, int part) {
          part_t p;
@@ -522,7 +702,7 @@ index 9922e20..f14caa1 100644
          return p;
      }
  
-@@ -829,7 +831,7 @@ template <bool SR> struct xmx_traits_q3_k : xmx_traits_base<SR, 16, xmx_scale_ki
+@@ -829,7 +892,7 @@ template <bool SR> struct xmx_traits_q3_k : xmx_traits_base<SR, 16, xmx_scale_ki
  
      template <typename HW> static ESIMD_INLINE part_t load_part(const ctx & c, int sb, int part) {
          part_t p;
@@ -531,7 +711,7 @@ index 9922e20..f14caa1 100644
          p.h = xmx_load_t<HW, 8, SR>(c.hm, c.ph, c.h, sb * 8, c.row0);
          return p;
      }
-@@ -903,8 +905,8 @@ template <bool QH, bool SR> struct xmx_traits_q45_k : xmx_traits_base<SR, QH ? 1
+@@ -903,8 +966,8 @@ template <bool QH, bool SR> struct xmx_traits_q45_k : xmx_traits_base<SR, QH ? 1
  
      template <typename HW> static ESIMD_INLINE part_t load_part(const ctx & c, int sb, int part) {
          part_t p;
@@ -542,7 +722,7 @@ index 9922e20..f14caa1 100644
          if constexpr (QH) {
              p.h = xmx_load_t<HW, 8, SR>(c.qh, c.ph, c.h, sb * 8, c.row0);
          }
-@@ -968,7 +970,7 @@ template <bool SR> struct xmx_traits_q2_k : xmx_traits_base<SR, 16, xmx_scale_ki
+@@ -968,7 +1031,7 @@ template <bool SR> struct xmx_traits_q2_k : xmx_traits_base<SR, 16, xmx_scale_ki
  
      template <typename HW> static ESIMD_INLINE part_t load_part(const ctx & c, int sb, int part) {
          part_t p;
@@ -551,7 +731,65 @@ index 9922e20..f14caa1 100644
          return p;
      }
  
-@@ -1019,7 +1021,7 @@ template <bool SR> struct xmx_traits_q8_0 : xmx_traits_base<SR, 16, xmx_scale_ki
+@@ -977,6 +1040,57 @@ template <bool SR> struct xmx_traits_q2_k : xmx_traits_base<SR, 16, xmx_scale_ki
+     }
+ };
+ 
++// Q2_0 reorder layout: [qs: nb*64] [d: nb*4 halves]
++// codes as in Q2_K, a scale covers two groups of 32, value is d * (q - 1)
++template <bool SR> struct xmx_traits_q2_0 : xmx_traits_base<SR, 16, xmx_scale_kind::plain> {
++    struct ctx : xmx_ctx_base {
++        const uint8_t *    qs;
++        const sycl::half * dh;
++        unsigned           pq;
++    };
++
++    static ESIMD_INLINE ctx make(const void * vx, int nrows, int bpr, int row0) {
++        ctx c;
++        xmx_ctx_init(c, nrows, bpr, row0);
++        c.qs = (const uint8_t *) vx;
++        c.dh = (const sycl::half *) (c.qs + (size_t) nrows * bpr * (QK_K / 4));
++        c.pq = xmx_pitch(bpr, QK_K / 4);
++        return c;
++    }
++
++    struct scales_t {
++        xmx_row_scales<8> d;  // scale of each group of 32
++    };
++
++    template <typename HW>
++    static ESIMD_INLINE scales_t load_scales(const ctx & c, int sb, const simd<uint32_t, 16> & rows) {
++        using namespace sycl::ext::intel::esimd;
++        scales_t           s;
++        simd<uint32_t, 16> blk = (rows * c.bpr + sb) * (QK_K / QK2_0);
++#pragma unroll
++        for (int j = 0; j < 4; ++j) {
++            simd<float, 16> d = convert<float>(gather<sycl::half, 16>(c.dh, (blk + j) * (uint32_t) sizeof(sycl::half)));
++            s.d.v[2 * j]      = d;
++            s.d.v[2 * j + 1]  = d;
++        }
++        return s;
++    }
++
++    struct part_t {
++        simd<uint32_t, 128> q;
++    };
++
++    template <typename HW> static ESIMD_INLINE part_t load_part(const ctx & c, int sb, int part) {
++        part_t p;
++        p.q = xmx_load_t<HW, 8, false>(c.qs, c.pq, c.h, sb * 16 + part * 8, c.row0);
++        return p;
++    }
++
++    static ESIMD_INLINE simd<uint32_t, 128> unpack(const part_t & p, int g, int /*part*/) {
++        return xmx_bytes_sub((p.q >> (2 * g)) & 0x03030303u, 0x01010101u);
++    }
++};
++
+ // Q8_0 reorder layout: [qs: nrows*K bytes] [d: one half per 32 weights]
+ // the int8 weights feed DPAS as they are, a group is one block with one scale
+ template <bool SR> struct xmx_traits_q8_0 : xmx_traits_base<SR, 16, xmx_scale_kind::plain> {
+@@ -1019,7 +1133,7 @@ template <bool SR> struct xmx_traits_q8_0 : xmx_traits_base<SR, 16, xmx_scale_ki
          part_t p;
  #pragma unroll
          for (int g = 0; g < 4; ++g) {
@@ -560,7 +798,7 @@ index 9922e20..f14caa1 100644
          }
          return p;
      }
-@@ -1200,7 +1202,8 @@ ESIMD_INLINE void xmx_mul_mat(const void * vx,
+@@ -1200,7 +1314,8 @@ ESIMD_INLINE void xmx_mul_mat(const void * vx,
      const uint32_t * yq  = (const uint32_t *) vy;
      const uint32_t * yd  = (const uint32_t *) (vy + ncols);
      const unsigned   yqw = ncols - 1;
@@ -570,7 +808,7 @@ index 9922e20..f14caa1 100644
      const unsigned   yh  = ncv - 1;
      const unsigned   yp  = stride_y_bytes - 1;
  
-@@ -1325,6 +1328,7 @@ static void xmx_mul_mat_launch_ks(const void *    vx,
+@@ -1325,6 +1440,7 @@ static void xmx_mul_mat_launch_ks(const void *    vx,
                                    const int       stride_y_bytes,
                                    const int       ldd,
                                    const int       glu_op,
@@ -578,7 +816,7 @@ index 9922e20..f14caa1 100644
                                    dpct::queue_ptr stream) {
      GGML_ASSERT(ncols % QK_K == 0);
      const size_t n_tiles = (nrows + XMX_ROWS - 1) / XMX_ROWS;
-@@ -1332,13 +1336,15 @@ static void xmx_mul_mat_launch_ks(const void *    vx,
+@@ -1332,13 +1448,15 @@ static void xmx_mul_mat_launch_ks(const void *    vx,
      const int    rounds  = (bpr + KS_MAX - 1) / KS_MAX;
      const int    ks      = (bpr + rounds - 1) / rounds;
      stream->submit([&](sycl::handler & cgh) {
@@ -599,7 +837,7 @@ index 9922e20..f14caa1 100644
                           });
      });
  }
-@@ -1354,11 +1360,12 @@ static void xmx_mul_mat_launch(const void *    vx,
+@@ -1354,11 +1472,12 @@ static void xmx_mul_mat_launch(const void *    vx,
                                 const int       stride_y_bytes,
                                 const int       ldd,
                                 const int       glu_op,
@@ -613,7 +851,7 @@ index 9922e20..f14caa1 100644
  }
  
  // FUSED: vx and vg are the up and gate weights, dst gets up * act(gate) with glu_op a ggml_glu_op. HW: the
-@@ -1375,8 +1382,11 @@ static void xmx_mul_mat_ncols(const void *    vx,
+@@ -1375,8 +1494,11 @@ static void xmx_mul_mat_ncols(const void *    vx,
                                const int       ldd,
                                const int       glu_op,
                                dpct::queue_ptr stream) {
@@ -627,7 +865,7 @@ index 9922e20..f14caa1 100644
          const int    n  = std::min(chunk_max, ncols_dst - c0);
          const char * y  = vy + (size_t) c0 * stride_y_bytes;
          float *      d  = dst + (size_t) c0 * ldd;
-@@ -1384,7 +1394,7 @@ static void xmx_mul_mat_ncols(const void *    vx,
+@@ -1384,7 +1506,7 @@ static void xmx_mul_mat_ncols(const void *    vx,
          switch (nc) {
  #define XMX_CASE(N)                                                                                              \
      case N:                                                                                                      \
@@ -636,7 +874,7 @@ index 9922e20..f14caa1 100644
          break
              XMX_CASE(1);
              XMX_CASE(2);
-@@ -1395,11 +1405,10 @@ static void xmx_mul_mat_ncols(const void *    vx,
+@@ -1395,11 +1517,10 @@ static void xmx_mul_mat_ncols(const void *    vx,
              XMX_CASE(7);
              XMX_CASE(8);
  #undef XMX_CASE
@@ -1620,6 +1858,23 @@ index 3062341..b4f0a79 100644
 +                                           ggml_sycl_mmid_shared & shared, dpct::queue_ptr stream);
  
  #endif // GGML_SYCL_FUSED_GEMM_HPP
+diff --git a/ggml/src/ggml-sycl/fusion.cpp b/ggml/src/ggml-sycl/fusion.cpp
+index e941243..e98893e 100644
+--- a/ggml/src/ggml-sycl/fusion.cpp
++++ b/ggml/src/ggml-sycl/fusion.cpp
+@@ -48,10 +48,10 @@ static bool ggml_sycl_should_fuse_mul_mat_glu(const ggml_tensor * gate, const gg
+ #else
+     const bool xmx_pair = false;
+ #endif // GGML_SYCL_MMVQ_HAS_XMX
+-    // the ESIMD kernel covers same-type q2_K..q6_K and q8_0, single column only (as unfused DMMV)
++    // the ESIMD kernel covers same-type q2_0, q2_K..q6_K and q8_0, single column only (as unfused DMMV)
+ #ifdef GGML_SYCL_DMMV_HAS_ESIMD
+     const bool esimd_pair   = g_ggml_sycl_enable_esimd && wu->type == wg->type && act->ne[1] == 1 &&
+-                            (wu->type == GGML_TYPE_Q2_K || wu->type == GGML_TYPE_Q3_K || wu->type == GGML_TYPE_Q4_K ||
++                            (wu->type == GGML_TYPE_Q2_0 || wu->type == GGML_TYPE_Q2_K || wu->type == GGML_TYPE_Q3_K || wu->type == GGML_TYPE_Q4_K ||
+                              wu->type == GGML_TYPE_Q5_K || wu->type == GGML_TYPE_Q6_K || wu->type == GGML_TYPE_Q8_0);
+ #else
+     const bool esimd_pair   = false;
 diff --git a/ggml/src/ggml-sycl/gated_delta_net.cpp b/ggml/src/ggml-sycl/gated_delta_net.cpp
 index a3873b5..bca1c6a 100644
 --- a/ggml/src/ggml-sycl/gated_delta_net.cpp
@@ -1756,8 +2011,35 @@ index f6e153c..7ed8f27 100644
  
  #ifdef GGML_SYCL_F16
          primitive_attr.set_fpmath_mode(dnnl::fpmath_mode::f16);
+diff --git a/ggml/src/ggml-sycl/getrows.cpp b/ggml/src/ggml-sycl/getrows.cpp
+index 7153506..0448008 100644
+--- a/ggml/src/ggml-sycl/getrows.cpp
++++ b/ggml/src/ggml-sycl/getrows.cpp
+@@ -550,6 +550,22 @@ void ggml_sycl_op_get_rows(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
+             get_rows_sycl<QK1_0, 1, dequantize_q1_0>(ctx, dst->src[0], dst->src[1], dst, (const float *)dst->src[0]->data,
+             src1_i32, (float *)dst->data, ctx.stream());
+             break;
++        case GGML_TYPE_Q2_0:
++            if (src0_reordered) {
++                const void * vx = dst->src[0]->data;
++                get_rows_sycl_reorder_k<1, 64, 1>(dst->src[0], dst->src[1], dst, src1_i32, (float *)dst->data, ctx.stream(),
++                    [=](float * y, int64_t ib, uint8_t * scales_local, const sycl::nd_item<1> & item_ct1, int64_t nb) {
++                        const int j0 = (int) item_ct1.get_local_id(0) * 4;
++                        for (int j = j0; j < j0 + 4; ++j) {
++                            y[j] = dequantize_q2_0_reorder(vx, ib, nb, j);
++                        }
++                        GGML_UNUSED(scales_local);
++                    });
++                break;
++            }
++            get_rows_sycl<QK2_0, 1, dequantize_q2_0>(ctx, dst->src[0], dst->src[1], dst, (const float *)dst->src[0]->data,
++            src1_i32, (float *)dst->data, ctx.stream());
++            break;
+         case GGML_TYPE_MXFP4:
+             get_rows_sycl<QK_MXFP4, 2, dequantize_mxfp4>(ctx, dst->src[0], dst->src[1], dst, (const float *)dst->src[0]->data,
+             src1_i32, (float *)dst->data, ctx.stream());
 diff --git a/ggml/src/ggml-sycl/ggml-sycl.cpp b/ggml/src/ggml-sycl/ggml-sycl.cpp
-index 1ed3f87..3fb4c8c 100644
+index 1ed3f87..4053741 100644
 --- a/ggml/src/ggml-sycl/ggml-sycl.cpp
 +++ b/ggml/src/ggml-sycl/ggml-sycl.cpp
 @@ -10,6 +10,9 @@
@@ -1876,7 +2158,15 @@ index 1ed3f87..3fb4c8c 100644
          GGML_LOG_INFO("  GGML_SYCL_MMID_ESIMD: %d\n", g_ggml_sycl_mmid_esimd);
          GGML_LOG_INFO("  GGML_SYCL_XMX_GATHER_SHAPES: %d\n", g_ggml_sycl_xmx_gather_shapes);
          GGML_LOG_INFO("  GGML_SYCL_XMX_EMULATED_HW: %d\n", g_ggml_sycl_xmx_emulated_hw);
-@@ -2673,6 +2716,27 @@ static void scale_f32_sycl(const float *x, float *dst, const float scale, const
+@@ -855,6 +898,7 @@ ggml_backend_sycl_buffer_init_tensor(ggml_backend_buffer_t buffer,
+         switch (tensor->type) {
+             case GGML_TYPE_Q4_0:
+             case GGML_TYPE_Q8_0:
++            case GGML_TYPE_Q2_0:
+             case GGML_TYPE_Q2_K:
+             case GGML_TYPE_Q3_K:
+             case GGML_TYPE_Q4_K:
+@@ -2673,6 +2717,27 @@ static void scale_f32_sycl(const float *x, float *dst, const float scale, const
  }
  
  
@@ -1904,7 +2194,7 @@ index 1ed3f87..3fb4c8c 100644
  static void sum_rows_f32_sycl(const float *x, float *dst, const int ncols,
                                const int nrows, queue_ptr stream) {
      const sycl::range<3> block_dims(1, 1, WARP_SIZE);
-@@ -3291,6 +3355,76 @@ catch (sycl::exception const &exc) {
+@@ -3291,6 +3356,76 @@ catch (sycl::exception const &exc) {
  #if GGML_SYCL_DNNL
  // F32 GEMMs below this size (row_diff * src1_ncols * ne10) call oneMKL directly instead of oneDNN
  static constexpr int64_t SYCL_F32_DNNL_MIN_GEMM_FLOPS = 256 * 256 * 256;
@@ -1981,7 +2271,7 @@ index 1ed3f87..3fb4c8c 100644
  #endif
  
  inline void ggml_sycl_op_mul_mat_sycl(
-@@ -3443,6 +3577,15 @@ inline void ggml_sycl_op_mul_mat_sycl(
+@@ -3443,6 +3578,15 @@ inline void ggml_sycl_op_mul_mat_sycl(
  #if GGML_SYCL_DNNL
              const int64_t gemm_flops = (int64_t)row_diff * src1_ncols * ne10;
              const bool use_mkl_direct = gemm_flops < SYCL_F32_DNNL_MIN_GEMM_FLOPS;
@@ -1997,7 +2287,7 @@ index 1ed3f87..3fb4c8c 100644
              if (g_ggml_sycl_enable_dnn && !use_mkl_direct && ggml_sycl_dnnl_has_optimized_gemm(ggml_sycl_get_device())) {
                  DnnlGemmWrapper::row_gemm(ctx, row_diff, src1_ncols, ne10, src0_ddf_i,
                                            DnnlGemmWrapper::to_dt<float>(), src1_ddf1_i, DnnlGemmWrapper::to_dt<float>(),
-@@ -3662,6 +3805,11 @@ inline void ggml_sycl_op_scale(ggml_backend_sycl_context & ctx, ggml_tensor * ds
+@@ -3662,6 +3806,11 @@ inline void ggml_sycl_op_scale(ggml_backend_sycl_context & ctx, ggml_tensor * ds
      memcpy(&scale, (float *) dst->op_params + 0, sizeof(float));
      memcpy(&bias,  (float *) dst->op_params + 1, sizeof(float));
  
@@ -2009,7 +2299,7 @@ index 1ed3f87..3fb4c8c 100644
      // the kernel indexes in 32-bit
      GGML_ASSERT(ggml_nelements(dst->src[0]) <= INT32_MAX);
  
-@@ -4065,6 +4213,150 @@ static void ggml_sycl_group_norm(ggml_backend_sycl_context & ctx, ggml_tensor *
+@@ -4065,6 +4214,150 @@ static void ggml_sycl_group_norm(ggml_backend_sycl_context & ctx, ggml_tensor *
      ggml_sycl_op_group_norm(ctx, dst);
  }
  
@@ -2160,7 +2450,138 @@ index 1ed3f87..3fb4c8c 100644
  static void ggml_sycl_mul_mat_vec_p021(ggml_backend_sycl_context & ctx, const ggml_tensor *src0,
                                         const ggml_tensor *src1,
                                         ggml_tensor *dst) try {
-@@ -5173,7 +5465,7 @@ static bool can_use_xmx_batch(int device, const ggml_tensor * src0, const ggml_t
+@@ -4399,8 +4692,23 @@ inline bool ggml_sycl_supports_reorder_mul_mat_sycl(enum ggml_type type) {
+     }
+ }
+ 
++// The reorder layout of Q2_0 exists for the ESIMD and XMX kernels only, which walk whole super-blocks of 256 weights.
++static bool ggml_sycl_q2_0_can_reorder(const ggml_tensor * src0, int device) {
++#if defined(GGML_SYCL_DMMV_HAS_ESIMD) && defined(GGML_SYCL_MMVQ_HAS_XMX)
++    return g_ggml_sycl_enable_optimize && g_ggml_sycl_enable_esimd && !g_ggml_sycl_prioritize_dmmv &&
++           ggml_sycl_xmx_enabled(device) && src0->ne[0] % QK_K == 0 && src0->ne[2] == 1 && src0->ne[3] == 1 &&
++           ggml_is_contiguous(src0) && src0->view_src == nullptr && (uintptr_t) src0->data % 64 == 0 &&
++           !ggml_backend_buffer_is_sycl_split(src0->buffer);
++#else
++    GGML_UNUSED(src0);
++    GGML_UNUSED(device);
++    return false;
++#endif
++}
++
+ inline bool ggml_sycl_supports_reorder_dmmv(enum ggml_type type) {
+     switch (type) {
++        case GGML_TYPE_Q2_0:
+         case GGML_TYPE_Q1_0:
+         case GGML_TYPE_Q4_0:
+         case GGML_TYPE_Q8_0:
+@@ -4417,6 +4725,7 @@ inline bool ggml_sycl_supports_reorder_dmmv(enum ggml_type type) {
+ 
+ inline bool ggml_sycl_supports_reorder_mmvq(enum ggml_type type) {
+     switch (type) {
++        case GGML_TYPE_Q2_0:
+         case GGML_TYPE_Q1_0:
+         case GGML_TYPE_Q4_0:
+         case GGML_TYPE_Q8_0:
+@@ -4438,6 +4747,7 @@ inline bool ggml_sycl_supports_reorder_mmvq(enum ggml_type type) {
+ static bool ggml_sycl_supports_reorder_esimd(enum ggml_type type) {
+ #ifdef GGML_SYCL_DMMV_HAS_ESIMD
+     switch (type) {
++        case GGML_TYPE_Q2_0:
+         case GGML_TYPE_Q2_K:
+         case GGML_TYPE_Q3_K:
+         case GGML_TYPE_Q4_K:
+@@ -4456,6 +4766,7 @@ static bool ggml_sycl_supports_reorder_esimd(enum ggml_type type) {
+ 
+ static bool ggml_sycl_supports_dmmv(enum ggml_type type) {
+     switch (type) {
++        case GGML_TYPE_Q2_0:
+         case GGML_TYPE_Q1_0:
+         case GGML_TYPE_Q4_0:
+         case GGML_TYPE_Q4_1:
+@@ -4560,9 +4871,11 @@ private:
+ // move towards the front, so they are packed in chunks that never overwrite unread blocks. The tail overlaps
+ // blocks that are not packed yet, so `write_tail(x, ib, tail, nblocks)` first writes every block's remaining fields
+ // (in their final layout, relative to the start of the tail) into a side buffer that is copied to the end afterwards.
+-template <typename block_t, typename tail_fn_t>
++// `write_head(block, head)` replaces the plain copy of the head bytes for a layout that also permutes them.
++template <typename block_t, typename tail_fn_t, typename head_fn_t = std::nullptr_t>
+ static bool reorder_qw_planar(const char * name, uint8_t * data_device, size_t size, size_t head_offset,
+-                              size_t head_bytes, tail_fn_t write_tail, dpct::queue_ptr stream) {
++                              size_t head_bytes, tail_fn_t write_tail, dpct::queue_ptr stream,
++                              head_fn_t write_head = {}) {
+     GGML_ASSERT(size % sizeof(block_t) == 0);
+     GGML_ASSERT(head_offset + head_bytes <= sizeof(block_t));
+ 
+@@ -4607,8 +4920,12 @@ static bool reorder_qw_planar(const char * name, uint8_t * data_device, size_t s
+         event = stream->parallel_for(n_chunk, [=](auto i) {
+             const int64_t   ib  = i;
+             const uint8_t * src = tmp_buf + ib * sizeof(block_t) + head_offset;
+-            for (size_t j = 0; j < head_bytes; ++j) {
+-                head_ptr[ib * head_bytes + j] = src[j];
++            if constexpr (std::is_same_v<head_fn_t, std::nullptr_t>) {
++                for (size_t j = 0; j < head_bytes; ++j) {
++                    head_ptr[ib * head_bytes + j] = src[j];
++                }
++            } else {
++                write_head(src, head_ptr + ib * head_bytes);
+             }
+         });
+         if (!g_ggml_sycl_use_async_mem_op) {
+@@ -4922,6 +5239,33 @@ static bool reorder_qw_mxfp4_moe(uint8_t * data_device, size_t expert_bytes, int
+     return true;
+ }
+ 
++// Q2_0 to [qs: nb*64] [d: nb*4 halves], nb super-blocks of 256 weights (4 blocks). The 2-bit codes are interleaved
++// like those of Q2_K: chunk s of 32 weights is in qs bytes 32*(s/4)+l at shift 2*(s%4), its scale is d[s/2].
++static bool reorder_qw_q2_0(uint8_t * data_device, size_t size, dpct::queue_ptr stream) {
++    struct block_q2_0x4 {
++        block_q2_0 b[4];
++    };
++    static_assert(sizeof(block_q2_0x4) == QK_K / 4 + 4 * sizeof(ggml_half), "wrong q2_0 super-block size");
++    return reorder_qw_planar<block_q2_0x4>(__func__, data_device, size, 0, QK_K / 4,
++        [](const block_q2_0x4 & x, int64_t ib, uint8_t * tail, int64_t) {
++            for (int j = 0; j < 4; ++j) {
++                ((sycl::half *) tail)[ib * 4 + j] = x.b[j].d;
++            }
++        }, stream,
++        [](const uint8_t * src, uint8_t * dst) {
++            const block_q2_0x4 & x = *(const block_q2_0x4 *) src;
++            for (int i = 0; i < QK_K / 4; ++i) {
++                uint8_t v = 0;
++                for (int t = 0; t < 4; ++t) {
++                    const int w = ((i / 32) * 4 + t) * 32 + i % 32;
++                    const int j = w % QK2_0;
++                    v |= ((x.b[w / QK2_0].qs[j / 4] >> (2 * (j % 4))) & 3) << (2 * t);
++                }
++                dst[i] = v;
++            }
++        });
++}
++
+ static bool reorder_qw_q2_k(uint8_t * data_device, size_t size, size_t offset, dpct::queue_ptr stream) {
+     GGML_ASSERT(offset == 0);
+     return reorder_qw_planar<block_q2_K>(__func__, data_device, size, offsetof(block_q2_K, qs), QK_K / 4,
+@@ -5065,6 +5409,8 @@ static bool reorder_qw(const ggml_tensor * src0, dpct::queue_ptr stream) {
+             return reorder_qw_q4_0(data_device, ncols, nrows, size, 0, stream);
+         case GGML_TYPE_Q8_0:
+             return reorder_qw_q8_0(data_device, ncols, nrows, size, 0, stream);
++        case GGML_TYPE_Q2_0:
++            return reorder_qw_q2_0(data_device, size, stream);
+         case GGML_TYPE_Q2_K:
+             return reorder_qw_q2_k(data_device, size, 0, stream);
+         case GGML_TYPE_Q3_K:
+@@ -5108,6 +5454,10 @@ static void opt_for_reorder(ggml_backend_sycl_context * ctx, const ggml_tensor *
+         return;  // Skip permutations and already reordered tensors
+     }
+ 
++    if (src0->type == GGML_TYPE_Q2_0 && !ggml_sycl_q2_0_can_reorder(src0, ctx->device)) {
++        return;
++    }
++
+     switch (mm_algorithm) {
+         case mul_mat_algo::DMMV:
+             if (!ggml_sycl_supports_reorder_dmmv(src0->type)) {
+@@ -5173,7 +5523,7 @@ static bool can_use_xmx_batch(int device, const ggml_tensor * src0, const ggml_t
  #ifdef GGML_SYCL_MMVQ_HAS_XMX
      const auto * extra = static_cast<const ggml_tensor_extra_gpu *>(src0->extra);
      return ggml_sycl_xmx_enabled(device) && ggml_sycl_xmx_supports_type(src0->type) && extra &&
@@ -2169,7 +2590,7 @@ index 1ed3f87..3fb4c8c 100644
             src1->ne[3] == 1;
  #else
      GGML_UNUSED(device);
-@@ -5185,7 +5477,7 @@ static bool can_use_xmx_batch(int device, const ggml_tensor * src0, const ggml_t
+@@ -5185,7 +5535,7 @@ static bool can_use_xmx_batch(int device, const ggml_tensor * src0, const ggml_t
  
  static bool can_use_mul_mat_vec_q(int device, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
      return ggml_is_quantized(src0->type) && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
@@ -2178,7 +2599,7 @@ index 1ed3f87..3fb4c8c 100644
  }
  
  static bool can_use_mul_mat_q(const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
-@@ -5202,9 +5494,40 @@ static bool can_use_mul_mat_q(const ggml_tensor * src0, const ggml_tensor * src1
+@@ -5202,9 +5552,40 @@ static bool can_use_mul_mat_q(const ggml_tensor * src0, const ggml_tensor * src1
      return src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32;
  }
  
@@ -2219,7 +2640,7 @@ index 1ed3f87..3fb4c8c 100644
      // Handle HADAMARAD hint given from further up the pipeline and pass it to the correct
      // kernel.
      //
-@@ -5217,6 +5540,26 @@ static void ggml_sycl_mul_mat(ggml_backend_sycl_context & ctx, const ggml_tensor
+@@ -5217,6 +5598,26 @@ static void ggml_sycl_mul_mat(ggml_backend_sycl_context & ctx, const ggml_tensor
      }
  
      const bool split = ggml_backend_buffer_is_sycl_split(src0->buffer);
@@ -2246,16 +2667,20 @@ index 1ed3f87..3fb4c8c 100644
      int64_t min_compute_capability = INT_MAX;
  
      if (split) {
-@@ -5239,7 +5582,7 @@ static void ggml_sycl_mul_mat(ggml_backend_sycl_context & ctx, const ggml_tensor
+@@ -5239,7 +5640,11 @@ static void ggml_sycl_mul_mat(ggml_backend_sycl_context & ctx, const ggml_tensor
  
      // check data types and tensor shapes for custom matrix multiplication kernels:
      bool use_dequantize_mul_mat_vec = can_use_dequantize_mul_mat_vec(src0, src1, dst);
 -    if (src1->ne[1] == 1 && ggml_sycl_xmx_min_cols(src0->type) == 1 && can_use_xmx_batch(ctx.device, src0, src1)) {
++    // without the reorder layout the mmvq kernel is the one for Q2_0
++    if (src0->type == GGML_TYPE_Q2_0 && !ggml_sycl_q2_0_can_reorder(src0, ctx.device)) {
++        use_dequantize_mul_mat_vec = false;
++    }
 +    if (src1->ne[1] == 1 && ggml_sycl_xmx_min_cols(src0->type, ctx.device) == 1 && can_use_xmx_batch(ctx.device, src0, src1)) {
          use_dequantize_mul_mat_vec = false;
      }
  #ifdef GGML_SYCL_F16
-@@ -5274,7 +5617,9 @@ static void ggml_sycl_mul_mat(ggml_backend_sycl_context & ctx, const ggml_tensor
+@@ -5274,7 +5679,9 @@ static void ggml_sycl_mul_mat(ggml_backend_sycl_context & ctx, const ggml_tensor
          if (src0->ne[3] == 1 && src1->ne[3] == 1) {
              // KQ single-batch
              // mmv p021 was specific for these dimensions
@@ -2266,7 +2691,7 @@ index 1ed3f87..3fb4c8c 100644
          } else {
              // The kernel from the if path is faster for that specific case, but does not support all mul mats.
              ggml_sycl_mul_mat_batched_sycl(ctx, src0, src1, dst);
-@@ -5446,7 +5791,7 @@ static bool ggml_sycl_mul_mat_glu_fused(ggml_backend_sycl_context & ctx, ggml_cg
+@@ -5446,7 +5853,7 @@ static bool ggml_sycl_mul_mat_glu_fused(ggml_backend_sycl_context & ctx, ggml_cg
  
      // gate and up of one type the XMX kernel handles, it needs the reorder layout like the unfused mmvq path
      if (wg->type == wu->type && ggml_sycl_xmx_supports_type(wu->type) && gate->src[1] == act &&
@@ -2275,7 +2700,7 @@ index 1ed3f87..3fb4c8c 100644
          opt_for_reorder(&ctx, wu, act, up, mul_mat_algo::MMVQ);
          opt_for_reorder(&ctx, wg, act, gate, mul_mat_algo::MMVQ);
          if (can_use_xmx_batch(ctx.device, wu, act) && can_use_xmx_batch(ctx.device, wg, act) &&
-@@ -5673,6 +6018,117 @@ static bool ggml_sycl_mul_mat_id_should_use_mmvq(const ggml_tensor * dst) {
+@@ -5673,6 +6080,117 @@ static bool ggml_sycl_mul_mat_id_should_use_mmvq(const ggml_tensor * dst) {
             ggml_sycl_mul_mat_vec_q_id_supports_type(src0->type);
  }
  
@@ -2393,7 +2818,7 @@ index 1ed3f87..3fb4c8c 100644
  // Fused MoE TG fast path. Returns false to fall back to the per-expert loop below.
  static bool ggml_sycl_mul_mat_id_mmvq_fused(
      ggml_backend_sycl_context & ctx, const ggml_tensor * src0,
-@@ -5695,6 +6151,14 @@ static bool ggml_sycl_mul_mat_id_mmvq_fused(
+@@ -5695,6 +6213,14 @@ static bool ggml_sycl_mul_mat_id_mmvq_fused(
          static_cast<const ggml_tensor_extra_gpu *>(src0->extra);
      const bool use_reorder = src0_extra && src0_extra->optimized_feature.reorder;
  
@@ -2408,7 +2833,7 @@ index 1ed3f87..3fb4c8c 100644
      ggml_sycl_pool_alloc<char> src1_q8_alloc(ctx.pool(),
          (size_t) ne11 * src1_padded_cols * sizeof(block_q8_1) / QK8_1);
      char * src1_ddq = src1_q8_alloc.get();
-@@ -5814,6 +6278,17 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx,
+@@ -5814,6 +6340,17 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx,
      }
      GGML_ASSERT(!ggml_sycl_mul_mat_id_should_use_mmvq(dst));
  
@@ -2426,7 +2851,7 @@ index 1ed3f87..3fb4c8c 100644
      // The per-expert loop below reads the experts in whatever layout they have: reorder MXFP4 here as well, so prompt processing does not depend on a single-token decode having run first.
      if (src0->type == GGML_TYPE_MXFP4) {
          opt_for_reorder_id(&ctx, src0);
-@@ -5829,7 +6304,7 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx,
+@@ -5829,7 +6366,7 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx,
          const ggml_sycl_grouped_gemm_rows dst_rows = { (char *) dst->data, nullptr, ne1, nb1, nb2 };
          if (ggml_sycl_grouped_dequant_gemm_device(src0->type, reordered, src0->data, nb02, src1_rows,
                  ggml_sycl_src1_prec(dst), dst_rows, (const int32_t *) ids->data, ids->nb[1], n_as, n_ids,
@@ -2435,7 +2860,7 @@ index 1ed3f87..3fb4c8c 100644
              // the device schedule drops skipped slots (id == -1), so their dst rows are zeroed here
              const char * ids_data = (const char *) ids->data;
              const size_t ids_nb1  = ids->nb[1];
-@@ -6427,7 +6902,7 @@ static bool ggml_sycl_compute_forward(ggml_backend_sycl_context & ctx, struct gg
+@@ -6427,7 +6964,7 @@ static bool ggml_sycl_compute_forward(ggml_backend_sycl_context & ctx, struct gg
              ggml_sycl_l2_norm(ctx, dst);
              break;
          case GGML_OP_MUL_MAT:
@@ -2444,7 +2869,7 @@ index 1ed3f87..3fb4c8c 100644
                  return false;
              }
              /* ggml_sycl_mul_mat_id is dependent on ggml_sycl_mul_mat */
-@@ -6871,75 +7346,2071 @@ static int ggml_sycl_try_gdn_cache_fusion(const ggml_cgraph * cgraph, int node_i
+@@ -6871,53 +7408,2049 @@ static int ggml_sycl_try_gdn_cache_fusion(const ggml_cgraph * cgraph, int node_i
      return skip;
  }
  
@@ -2454,10 +2879,6 @@ index 1ed3f87..3fb4c8c 100644
 -        ggml_tensor * node = cgraph->nodes[i];
 -        if (ggml_sycl_is_view_or_noop(node)) {
 -            continue;
--        }
--        if ((node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
--            continue;
--        }
 +// The loop controller of Inkling 2: mixes a message into cur, both gated on cur and message.
 +//   gate = down * [rms_norm(cur); rms_norm(msg)]
 +//   dst  = (cur - tanh(forget * gate)*cur) + tanh(gain * gate)*msg
@@ -2473,23 +2894,7 @@ index 1ed3f87..3fb4c8c 100644
 +    float               eps    = 0.0f;
 +    int                 count  = 0;       // number of nodes covered
 +};
- 
--        // Run the window and cache updates at the convolution.
--        if (conv_window.concat == nullptr && node->op == GGML_OP_CONCAT &&
--            ggml_sycl_match_conv_window(cgraph, i, conv_window)) {
--            continue;
--        }
--        if (conv_window.concat != nullptr) {
--            if (std::find(conv_window.cont, conv_window.cont + conv_window.n_slots, node) != conv_window.cont + conv_window.n_slots ||
--                std::find(conv_window.cpy, conv_window.cpy + conv_window.n_slots, node) != conv_window.cpy + conv_window.n_slots) {
--                continue;
--            }
--            if (node == conv_window.conv) {
--                ggml_sycl_ssm_conv_window(*sycl_ctx, conv_window);
--                i           = conv_window.last_idx;
--                conv_window = {};
--                continue;
--            }
++
 +// up to this many tokens the products are computed inside the fused kernels, longer batches use the matrix engines
 +static constexpr int64_t SYCL_LOOP_CONTROL_FEW_TOKENS = 8;
 +
@@ -2564,12 +2969,10 @@ index 1ed3f87..3fb4c8c 100644
 +        if (t->type != GGML_TYPE_F32 || !ggml_is_contiguous(t)) {
 +            return false;
          }
-+    }
- 
--        const int nodes_to_skip = ggml_sycl_fuse(*sycl_ctx, cgraph, i);
--        if (nodes_to_skip != 0) {
--            i += nodes_to_skip;
+-        if ((node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
 -            continue;
++    }
++
 +    match.cur     = cur;
 +    match.msg     = msg;
 +    match.msg_nb0 = msg->nb[0];
@@ -2582,12 +2985,6 @@ index 1ed3f87..3fb4c8c 100644
 +            view->nb[1] % sizeof(float) != 0 || view->nb[2] % sizeof(float) != 0) {
 +            return false;
          }
--#ifndef NDEBUG
--        assert(node->buffer->buft == ggml_backend_sycl_buffer_type(sycl_ctx->device));
--        for (int j = 0; j < GGML_MAX_SRC; j++) {
--            if (node->src[j] != nullptr) {
--                assert(node->src[j]->buffer->buft == ggml_backend_sycl_buffer_type(sycl_ctx->device));
--            }
 +        match.msg     = view;
 +        match.msg_nb0 = view->nb[1];
 +        match.msg_nb1 = view->nb[2];
@@ -2600,7 +2997,11 @@ index 1ed3f87..3fb4c8c 100644
 +    match.count  = count;
 +    return true;
 +}
-+
+ 
+-        // Run the window and cache updates at the convolution.
+-        if (conv_window.concat == nullptr && node->op == GGML_OP_CONCAT &&
+-            ggml_sycl_match_conv_window(cgraph, i, conv_window)) {
+-            continue;
 +// The loop controller for many tokens: one kernel for both norms, three matrix products, one kernel for the mix.
 +static bool ggml_sycl_loop_control_wide(ggml_backend_sycl_context & ctx, const ggml_sycl_loop_control_match & match) {
 +#if GGML_SYCL_DNNL
@@ -2650,6 +3051,17 @@ index 1ed3f87..3fb4c8c 100644
 +            o[l]     = c[l] * cc;
 +            o[N + l] = m[l * ms0] * mm;
          }
+-        if (conv_window.concat != nullptr) {
+-            if (std::find(conv_window.cont, conv_window.cont + conv_window.n_slots, node) != conv_window.cont + conv_window.n_slots ||
+-                std::find(conv_window.cpy, conv_window.cpy + conv_window.n_slots, node) != conv_window.cpy + conv_window.n_slots) {
+-                continue;
+-            }
+-            if (node == conv_window.conv) {
+-                ggml_sycl_ssm_conv_window(*sycl_ctx, conv_window);
+-                i           = conv_window.last_idx;
+-                conv_window = {};
+-                continue;
+-            }
 +    });
 +
 +    const auto f32 = DnnlGemmWrapper::to_dt<float>();
@@ -2671,16 +3083,7 @@ index 1ed3f87..3fb4c8c 100644
 +    GGML_UNUSED(ctx);
 +    GGML_UNUSED(match);
 +    return false;
- #endif
--        // gated_delta_net -> cpy: scatter recurrent-state snapshots into the cache
--        if (node->op == GGML_OP_GATED_DELTA_NET) {
--            ggml_sycl_gated_delta_net_fused_cache fused_state_cpy;
--            const int gdn_nodes_to_skip = ggml_sycl_try_gdn_cache_fusion(cgraph, i, fused_state_cpy);
--            if (gdn_nodes_to_skip > 0) {
--                ggml_sycl_op_gated_delta_net_fused_cache(*sycl_ctx, node, fused_state_cpy);
--                i += gdn_nodes_to_skip;
--                continue;
--            }
++#endif
 +}
 +
 +// Runs the match in two launches. Returns false without side effects if the memory layout does not allow it.
@@ -2689,13 +3092,12 @@ index 1ed3f87..3fb4c8c 100644
 +        if (t->buffer && ggml_backend_buffer_is_sycl_split(t->buffer)) {
 +            return false;
          }
--        if (node->op == GGML_OP_ADD &&
--            ggml_sycl_can_fuse(cgraph, i, { GGML_OP_ADD, GGML_OP_RMS_NORM, GGML_OP_MUL }, {}) &&
--            ggml_sycl_op_add_rms_norm_fused(*sycl_ctx, node, cgraph->nodes[i + 1], cgraph->nodes[i + 2])) {
--            i += 2;
--            continue;
 +    }
-+
+ 
+-        const int nodes_to_skip = ggml_sycl_fuse(*sycl_ctx, cgraph, i);
+-        if (nodes_to_skip != 0) {
+-            i += nodes_to_skip;
+-            continue;
 +    // The inputs are read while dst is written: they must be apart from it, or be exactly dst element by element.
 +    const auto apart = [&](const ggml_tensor * t) {
 +        const char * a = (const char *) t->data;
@@ -2763,11 +3165,12 @@ index 1ed3f87..3fb4c8c 100644
 +        if (it.get_local_id(0) == 0) {
 +            gate[g] = dc / sycl::sqrt(cc / N + eps) + dm / sycl::sqrt(mm / N + eps);
          }
--        if (node->op == GGML_OP_RMS_NORM &&
--            ggml_sycl_can_fuse(cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ADD }, {})) {
--            ggml_sycl_op_rms_norm_fused_add(*sycl_ctx, node, cgraph->nodes[i + 1], cgraph->nodes[i + 2]);
--            i += 2;
--            continue;
+-#ifndef NDEBUG
+-        assert(node->buffer->buft == ggml_backend_sycl_buffer_type(sycl_ctx->device));
+-        for (int j = 0; j < GGML_MAX_SRC; j++) {
+-            if (node->src[j] != nullptr) {
+-                assert(node->src[j]->buffer->buft == ggml_backend_sycl_buffer_type(sycl_ctx->device));
+-            }
 +    });
 +
 +    // one sub-group per output element
@@ -2786,11 +3189,12 @@ index 1ed3f87..3fb4c8c 100644
 +            f += wf[l] * x[l];
 +            a += wa[l] * x[l];
          }
--        if (node->op == GGML_OP_RMS_NORM &&
--            ggml_sycl_can_fuse(cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_MUL }, {})) {
--            ggml_sycl_op_rms_norm_fused(*sycl_ctx, node, cgraph->nodes[i + 1]);
--            i++;
--            continue;
+-#endif
+-        // gated_delta_net -> cpy: scatter recurrent-state snapshots into the cache
+-        if (node->op == GGML_OP_GATED_DELTA_NET) {
+-            ggml_sycl_gated_delta_net_fused_cache fused_state_cpy;
+-            const int gdn_nodes_to_skip = ggml_sycl_try_gdn_cache_fusion(cgraph, i, fused_state_cpy);
+-            if (gdn_nodes_to_skip > 0) {
 +
 +        const auto sg = it.get_sub_group();
 +        f = sycl::reduce_over_group(sg, f, sycl::plus<float>());
@@ -4551,32 +4955,10 @@ index 1ed3f87..3fb4c8c 100644
 +            ggml_sycl_gated_delta_net_fused_cache fused_state_cpy;
 +            const int gdn_nodes_to_skip = ggml_sycl_try_gdn_cache_fusion(cgraph, i, fused_state_cpy);
 +            if (gdn_nodes_to_skip > 0) {
-+                ggml_sycl_op_gated_delta_net_fused_cache(*sycl_ctx, node, fused_state_cpy);
-+                i += gdn_nodes_to_skip;
-+                continue;
-+            }
-+        }
-+        if (node->op == GGML_OP_ADD &&
-+            ggml_sycl_can_fuse(cgraph, i, { GGML_OP_ADD, GGML_OP_RMS_NORM, GGML_OP_MUL }, {}) &&
-+            ggml_sycl_op_add_rms_norm_fused(*sycl_ctx, node, cgraph->nodes[i + 1], cgraph->nodes[i + 2])) {
-+            i += 2;
-+            continue;
-+        }
-+        if (node->op == GGML_OP_RMS_NORM &&
-+            ggml_sycl_can_fuse(cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ADD }, {})) {
-+            ggml_sycl_op_rms_norm_fused_add(*sycl_ctx, node, cgraph->nodes[i + 1], cgraph->nodes[i + 2]);
-+            i += 2;
-+            continue;
-+        }
-+        if (node->op == GGML_OP_RMS_NORM &&
-+            ggml_sycl_can_fuse(cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_MUL }, {})) {
-+            ggml_sycl_op_rms_norm_fused(*sycl_ctx, node, cgraph->nodes[i + 1]);
-+            i++;
-+            continue;
-         }
-         // qwen35 GDN l2 norms are emitted as rms_norm + scalar scale (models.h
-         // build_gdn_l2_norm), which the rms_norm+mul fusion above cannot match
-@@ -7002,12 +9473,24 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
+                 ggml_sycl_op_gated_delta_net_fused_cache(*sycl_ctx, node, fused_state_cpy);
+                 i += gdn_nodes_to_skip;
+                 continue;
+@@ -7002,12 +9535,24 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
              continue;
          }
  
@@ -4601,7 +4983,7 @@ index 1ed3f87..3fb4c8c 100644
  }
  
  #ifdef GGML_SYCL_GRAPH
-@@ -7130,7 +9613,7 @@ static bool ggml_sycl_mul_mat_id_needs_sync(ggml_backend_sycl_context * ctx, con
+@@ -7130,7 +9675,7 @@ static bool ggml_sycl_mul_mat_id_needs_sync(ggml_backend_sycl_context * ctx, con
  // mirrors the paths in ggml_sycl_mul_mat_id() that call opt_for_reorder_id()
  static bool mul_mat_id_reorders_src0(const ggml_tensor * dst) {
      const ggml_tensor * src0 = dst->src[0];
@@ -4610,7 +4992,7 @@ index 1ed3f87..3fb4c8c 100644
          return true;
      }
      return ggml_sycl_mul_mat_id_device_sched_eligible(dst) &&
-@@ -7385,7 +9868,107 @@ static void ggml_backend_sycl_event_wait(ggml_backend_t backend, ggml_backend_ev
+@@ -7385,7 +9930,107 @@ static void ggml_backend_sycl_event_wait(ggml_backend_t backend, ggml_backend_ev
  static void ggml_backend_sycl_graph_optimize(ggml_backend_t backend, ggml_cgraph * cgraph,
                                                ggml_backend_graph_optimize_params * params) {
      GGML_UNUSED(backend);
@@ -4718,7 +5100,7 @@ index 1ed3f87..3fb4c8c 100644
          ggml_sycl_conv_window_match match;
          if (cgraph->nodes[i]->op != GGML_OP_CONCAT || !ggml_sycl_match_conv_window(cgraph, i, match)) {
              continue;
-@@ -7595,7 +10178,7 @@ static bool do_ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, cons
+@@ -7595,7 +10240,7 @@ static bool do_ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, cons
                  struct ggml_tensor * a = op->src[0];
                  struct ggml_tensor * b = op->src[1];
  
@@ -4727,7 +5109,15 @@ index 1ed3f87..3fb4c8c 100644
                      return false;
                  }
  
-@@ -7855,8 +10438,9 @@ static bool do_ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, cons
+@@ -7642,6 +10287,7 @@ static bool do_ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, cons
+                     case GGML_TYPE_F16:
+                     case GGML_TYPE_BF16:
+                     case GGML_TYPE_F32:
++                    case GGML_TYPE_Q2_0:
+                     case GGML_TYPE_Q1_0:
+                     case GGML_TYPE_MXFP4:
+                     case GGML_TYPE_NVFP4:
+@@ -7855,8 +10501,9 @@ static bool do_ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, cons
          case GGML_OP_RMS_NORM_BACK:
              return ggml_is_contiguous(op->src[0]);
          case GGML_OP_SCALE:
@@ -4739,7 +5129,7 @@ index 1ed3f87..3fb4c8c 100644
          case GGML_OP_CONT:
              return true;
          case GGML_OP_TRI:
-@@ -7966,8 +10550,8 @@ static bool do_ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, cons
+@@ -7966,8 +10613,8 @@ static bool do_ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, cons
          case GGML_OP_SOLVE_TRI:
              return op->src[0]->ne[0] <= SYCL_SOLVE_TRI_MAX_N && op->src[1]->ne[0] <= SYCL_SOLVE_TRI_MAX_K;
          case GGML_OP_FLASH_ATTN_EXT:
@@ -4751,10 +5141,52 @@ index 1ed3f87..3fb4c8c 100644
              return false;
      }
 diff --git a/ggml/src/ggml-sycl/mmvq.cpp b/ggml/src/ggml-sycl/mmvq.cpp
-index 614b38b..7590f61 100644
+index 614b38b..8c13b84 100644
 --- a/ggml/src/ggml-sycl/mmvq.cpp
 +++ b/ggml/src/ggml-sycl/mmvq.cpp
-@@ -2138,7 +2138,7 @@ static bool ggml_sycl_mul_mat_vec_q_xmx(int                 device,
+@@ -2,6 +2,7 @@
+ 
+ #include "ggml.h"
+ #include "common.hpp"
++#include "dequantize.hpp"
+ #include "element_wise.hpp"
+ #include "quants.hpp"
+ #include "vecdotq.hpp"
+@@ -1236,6 +1237,24 @@ static void mul_mat_vec_q2_0_q8_1_sycl_switch_ncols(
+ }
+ 
+ 
++// Reorder layout, one column. Only for what the XMX kernel declines (a misaligned activation buffer), so it is
++// written to be simple, not fast.
++static void reorder_mul_mat_vec_q2_0_q8_1_sycl(const void * vx, const void * vy, float * dst, const int ncols,
++                                               const int nrows, dpct::queue_ptr stream) {
++    const int           bpr = ncols / QK_K;
++    const int64_t       nb  = (int64_t) nrows * bpr;
++    const int8_t *      yq  = (const int8_t *) vy;
++    const sycl::half2 * yd  = (const sycl::half2 *) (yq + ncols);
++    stream->parallel_for(sycl::range<1>(nrows), [=](sycl::id<1> row) {
++        float sum = 0.0f;
++        for (int j = 0; j < ncols; ++j) {
++            sum += dequantize_q2_0_reorder(vx, (int64_t) row[0] * bpr + j / QK_K, nb, j % QK_K) * (float) yq[j] *
++                   (float) yd[j / QK8_1].x();
++        }
++        dst[row] = sum;
++    });
++}
++
+ static void mul_mat_vec_q2_K_q8_1_sycl(const void *vx, const void *vy,
+                                        float *dst, const int ncols,
+                                        const int nrows,
+@@ -2104,6 +2123,8 @@ static bool ggml_sycl_mul_mat_vec_q_xmx_type(ggml_type       type,
+                                                                  ncols_dst, stride_y_bytes, ldd, glu_op, stream); \
+         return true
+     switch (type) {
++        case GGML_TYPE_Q2_0:
++            XMX_RUN(xmx_traits_q2_0);
+         case GGML_TYPE_Q2_K:
+             XMX_RUN(xmx_traits_q2_k);
+         case GGML_TYPE_Q3_K:
+@@ -2138,7 +2159,7 @@ static bool ggml_sycl_mul_mat_vec_q_xmx(int                 device,
          !extra->optimized_feature.reorder) {
          return false;
      }
@@ -4763,7 +5195,7 @@ index 614b38b..7590f61 100644
          return false;
      }
  
-@@ -2148,11 +2148,8 @@ static bool ggml_sycl_mul_mat_vec_q_xmx(int                 device,
+@@ -2148,11 +2169,8 @@ static bool ggml_sycl_mul_mat_vec_q_xmx(int                 device,
          return false;
      }
  
@@ -4776,7 +5208,7 @@ index 614b38b..7590f61 100644
  
      const int stride_y_bytes = src1_padded_col_size * sizeof(block_q8_1) / QK8_1;
      // the 2D block loads of the activations need a 64 byte aligned base and a pitch of 16 bytes
-@@ -2184,18 +2181,15 @@ bool ggml_sycl_mul_mat_vec_q_glu_xmx(int              device,
+@@ -2184,18 +2202,15 @@ bool ggml_sycl_mul_mat_vec_q_glu_xmx(int              device,
      if (glu_op != GGML_GLU_OP_SWIGLU && glu_op != GGML_GLU_OP_GEGLU) {
          return false;
      }
@@ -4797,6 +5229,18 @@ index 614b38b..7590f61 100644
      return ggml_sycl_mul_mat_vec_q_xmx_type(src0_type, short_rows, vx, vgate, (const char *) vy, dst, ncols, nrows,
                                              ncols_dst, stride_col_y_bytes, stride_col_dst, (int) glu_op, stream);
  #else
+@@ -2345,7 +2360,10 @@ void ggml_sycl_op_mul_mat_vec_q(ggml_backend_sycl_context & ctx, const ggml_tens
+                 }
+                 break;
+             case GGML_TYPE_Q2_0:
+-                if (i == 0 && src1_ncols > 1 && src1_ncols <= 8) {
++                if ((ggml_tensor_extra_gpu *) dst->src[0]->extra &&
++                    ((ggml_tensor_extra_gpu *) dst->src[0]->extra)->optimized_feature.reorder) {
++                    reorder_mul_mat_vec_q2_0_q8_1_sycl(src0_dd_i, src1_ddq_i_bs, dst_dd_i_bs, ne00, row_diff, stream);
++                } else if (i == 0 && src1_ncols > 1 && src1_ncols <= 8) {
+                     const int stride_col_y   = src1_padded_col_size / QK8_1;
+                     const int stride_col_dst = dst->ne[0];
+                     GGML_SYCL_DEBUG("Calling mul_mat_vec_q2_0_q8_1_sycl_switch_ncols ncols=%d\n", (int)src1_ncols);
 diff --git a/ggml/src/ggml-sycl/rope.cpp b/ggml/src/ggml-sycl/rope.cpp
 index b41c1a8..9abbe31 100644
 --- a/ggml/src/ggml-sycl/rope.cpp
@@ -6093,7 +6537,7 @@ index 0000000..59fe406
 +    res->t_logits = cur;
 +}
 diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
-index 7e6c63a..f7df027 100644
+index 7e6c63a..23973b0 100644
 --- a/tests/test-backend-ops.cpp
 +++ b/tests/test-backend-ops.cpp
 @@ -2663,26 +2663,27 @@ struct test_mul_mat_reorder_then_big_batch : public test_case {
@@ -6518,12 +6962,21 @@ index 7e6c63a..f7df027 100644
              for (int64_t S : { 1, 2 }) {
                  test_cases.emplace_back(new test_short_conv(1024, Ts, S, H, 0, true, 4, true));
              }
-@@ -12598,6 +12910,18 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+@@ -12582,7 +12894,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+     test_cases.emplace_back(new test_get_rows(GGML_TYPE_F32,  2, 64, 8500000, 1, 1, false));
+     test_cases.emplace_back(new test_get_rows(GGML_TYPE_F16,  2, 64, 8500000, 1, 1, false));
+     test_cases.emplace_back(new test_get_rows(GGML_TYPE_Q4_0, 32, 64, 8500000, 1, 1, false));
+-    for (ggml_type type : {GGML_TYPE_Q4_0, GGML_TYPE_Q8_0, GGML_TYPE_Q2_K, GGML_TYPE_Q3_K, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K,
++    for (ggml_type type : {GGML_TYPE_Q2_0, GGML_TYPE_Q4_0, GGML_TYPE_Q8_0, GGML_TYPE_Q2_K, GGML_TYPE_Q3_K, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K,
+                           GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_S, GGML_TYPE_IQ4_NL, GGML_TYPE_IQ4_XS}) {
+         test_cases.emplace_back(new test_get_rows_after_mul_mat(type));
+     }
+@@ -12598,6 +12910,22 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
      for (ggml_type type : {GGML_TYPE_IQ4_NL, GGML_TYPE_IQ4_XS}) {
          test_cases.emplace_back(new test_mul_mat_reorder_then_big_batch(type, 128));
      }
 +    // short rows on the XMX kernels, with and without a tail of columns and rows
-+    for (ggml_type type : {GGML_TYPE_Q2_K, GGML_TYPE_Q3_K, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0}) {
++    for (ggml_type type : {GGML_TYPE_Q2_0, GGML_TYPE_Q2_K, GGML_TYPE_Q3_K, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0}) {
 +        for (int k : {256, 512, 768, 1024}) {
 +            for (int n : {8, 9, 16, 67, 512}) {
 +                for (int m : {64, 260}) {
@@ -6533,11 +6986,15 @@ index 7e6c63a..f7df027 100644
 +        }
 +    }
 +    test_cases.emplace_back(new test_mul_mat_reorder_then_big_batch(GGML_TYPE_Q8_0, 512, 8192, 256));
++    // past the XMX kernel's column limit, and a row length that is no whole number of super-blocks
++    test_cases.emplace_back(new test_mul_mat_reorder_then_big_batch(GGML_TYPE_Q2_0, 600, 260, 512));
++    test_cases.emplace_back(new test_mul_mat_reorder_then_big_batch(GGML_TYPE_Q2_0, 67, 260, 320));
++    test_cases.emplace_back(new test_mul_mat_reorder_then_big_batch(GGML_TYPE_Q2_0, 67, 1001, 5120));
 +    test_cases.emplace_back(new test_mul_mat_reorder_then_big_batch(GGML_TYPE_Q8_0, 512, 2048, 512));
      for (ggml_type type : all_types) {
          for (int b : {1, 7}) {
              for (bool v : {false, true}) {
-@@ -14003,10 +14327,57 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+@@ -14003,10 +14331,57 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
      test_cases.emplace_back(new test_mul_mat(GGML_TYPE_MXFP4, GGML_TYPE_F32, 2880, 32, 2880, {1, 1}, {1, 1}));
  
  
@@ -6595,7 +7052,7 @@ index 7e6c63a..f7df027 100644
      test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F16, GGML_TYPE_F32, 1, 512, 2048, {1, 1}, {1, 1}));
      test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F16, GGML_TYPE_F16, 1, 512, 2048, {1, 1}, {1, 1}));
      test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F16, GGML_TYPE_F32, 1, 509, 2051, {1, 1}, {1, 1}));
-@@ -14525,6 +14896,30 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+@@ -14525,6 +14900,30 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
          }
      }
  
@@ -6626,7 +7083,7 @@ index 7e6c63a..f7df027 100644
      // gpt-oss issue with Vulkan mmq_id
      test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_MXFP4, GGML_TYPE_F32, 32, 2, false, 2880, 32, 2880));
      // more than 256 experts (hoisted row-id path): 512 as in Qwen3.8-Flash-Next,
-@@ -14809,6 +15204,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+@@ -14809,6 +15208,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
      test_cases.emplace_back(new test_soft_max(GGML_TYPE_F32, {200000, 1, 1, 1}, false,  false, GGML_TYPE_F32, {1, 1}, 1.0f, 0.0f));
      test_cases.emplace_back(new test_soft_max(GGML_TYPE_F32, {200000, 4, 1, 1}, false,  false, GGML_TYPE_F32, {1, 1}, 1.0f, 0.0f));
      test_cases.emplace_back(new test_soft_max(GGML_TYPE_F32, {4,      1, 1, 1}, false,  false, GGML_TYPE_F32, {1, 1}, 1.0f, 0.0f));
@@ -6639,7 +7096,7 @@ index 7e6c63a..f7df027 100644
      test_cases.emplace_back(new test_soft_max(GGML_TYPE_F32, {4,   1023, 1, 1}, false,  false, GGML_TYPE_F32, {1, 1}, 1.0f, 0.0f));
      test_cases.emplace_back(new test_soft_max(GGML_TYPE_F32, {643251, 3, 1, 1}, false,  false, GGML_TYPE_F32, {1, 1}, 1.0f, 0.0f));
      test_cases.emplace_back(new test_soft_max(GGML_TYPE_F32, {16, 65537, 1, 1}));
-@@ -15412,6 +15813,30 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+@@ -15412,6 +15817,30 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
      }
  
      // asymmetric head_dim (hsk != hsv) with one or both sides not 64-aligned
@@ -6670,7 +7127,7 @@ index 7e6c63a..f7df027 100644
      test_cases.emplace_back(new test_flash_attn_ext(72, 64, 4, {1, 1}, 256, 2, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
      test_cases.emplace_back(new test_flash_attn_ext(64, 72, 4, {1, 1}, 256, 2, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
      test_cases.emplace_back(new test_flash_attn_ext(65, 67, 4, {1, 1}, 113, 75, true, true, 8.0f, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false, 0, 3));
-@@ -15557,6 +15982,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+@@ -15557,6 +15986,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
      }
      test_cases.emplace_back(new test_flash_attn_ext_bias_indexed(128, 8, 3, 1100, 256, 2, 33, false, true, GGML_TYPE_F16, 0.0f, false, true));
      test_cases.emplace_back(new test_flash_attn_ext_bias_indexed(128, 2, 3, 1100,   7, 2, 33, false, true, GGML_TYPE_Q8_0));
@@ -6682,7 +7139,15 @@ index 7e6c63a..f7df027 100644
      test_cases.emplace_back(new test_flash_attn_ext_bias_indexed(72, 2, 3, 545, 65, 1, 17, false, true, GGML_TYPE_F16, 10.0f, true));
  
      // Head and KV tails in non-causal vision attention.
-@@ -15822,6 +16252,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+@@ -15815,13 +16249,20 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+ 
+     // Gate and up on the SYCL XMX kernels: rows long enough for 2D block loads, a last tile of 8 rows, and
+     // columns on both sides of the 8 and 16 column tiles
+-    for (ggml_type type : {GGML_TYPE_Q2_K, GGML_TYPE_Q3_K, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K,
++    for (ggml_type type : {GGML_TYPE_Q2_0, GGML_TYPE_Q2_K, GGML_TYPE_Q3_K, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K,
+                            GGML_TYPE_Q8_0}) {
+         for (ggml_glu_op glu_op : {GGML_GLU_OP_SWIGLU, GGML_GLU_OP_GEGLU}) {
+             for (int64_t m_batch : {1, 2, 3, 5, 8, 9, 16, 17}) {
                  test_cases.emplace_back(new test_mul_mat_fusion(type, glu_op, m_batch, 1000, 1024,
                      false, 16, 8, false, false, true, false, { 1, 1 }));
              }
@@ -6696,7 +7161,7 @@ index 7e6c63a..f7df027 100644
          }
      }
  
-@@ -15969,8 +16406,29 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+@@ -15969,8 +16410,29 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
      test_cases.emplace_back(new test_moe_reduce(63,   12, 33, true,  true, true));
      test_cases.emplace_back(new test_moe_reduce(2048, 15, 40, false, true));
      test_cases.emplace_back(new test_moe_reduce(2048, 16, 32, false, true));

@@ -51,6 +51,7 @@ Single user, one reply at a time, temperature 0.
 | Inkling 2 Mini | Q8_0 | 36.5 tok/s without drafting (22 before the patch) |
 | Ouro 2.6B Thinking | Q8_0 | 27.6 tok/s (24.5 before) |
 | Qwen4-35B-A3B | Q4_K_M | 57 tok/s (52 before the changes to its mixing and expert steps below) |
+| Ternary Bonsai 2.5 27B | Q2_0 | 32.6 tok/s (12.6 before it had a fast kernel) |
 
 Ouro needed new architecture support in llama.cpp, which is part of the patch. It runs its 48 layers four times per
 token, so it is slow for its size on any hardware.
@@ -378,8 +379,8 @@ standard llama.cpp, passes this check. `server/tests/gguf_file_test.py` covers t
 
 `server/tests/new_model_card.py` takes a first look at a new model. Ternary Bonsai 2.5 27B as `Q2_0` gave the right answer to all 10 questions on the
 Max, once: facts, a sum, code, a tool call, a code word in a prompt of 9,396 tokens and a picture. The seven that also ran on the processor started with the same words.
-It is slow for its 7.7 GB: 12.6 tokens per second in replies and 357 in the long prompt (the processor alone gave 6.2 in replies). The engine has no fast
-Intel kernel (ESIMD) for `Q2_0`, which is the likely reason, but we have not profiled it.
+It was slow for its 7.7 GB at first: 12.6 tokens per second in replies and 357 in the long prompt (the processor alone gave 6.2 in replies). See
+"The 2-bit format Q2_0 had no fast kernel" for what changed that.
 
 ### People's own tools
 
@@ -809,6 +810,27 @@ computed the exponential in a different way, so we kept the original one. Reply 
 
 When a kernel is slower than its work suggests, compare its thread count with what the card can run at once: 3,584 threads with 128
 registers each, or 1,792 with 256. Going slightly over can almost double the time.
+
+### The 2-bit format Q2_0 had no fast kernel
+
+`Q2_0` weights only ran in a general kernel, with no fast Intel version for single tokens (ESIMD) or prompts (matrix units). The K-quants and
+`Q8_0` have both. Ternary Bonsai 2.5 27B uses `Q2_0`, and every dense layer went the slow way.
+
+The fast kernels need the weights in another order on the card. `Q2_0` stores 64 weights and their scale together. Now, at the first use, four such
+blocks become one group of 256: first the 2-bit codes of the whole weight, placed as in `Q2_K`, then all scales. The existing loads
+then fit, and `Q2_0` is simply a format with one scale per group. The two multiplies before a GLU step can run as one, as for other formats.
+Weights whose rows are not a multiple of 256 stay in the old order and use the old kernel.
+
+| Ternary Bonsai 2.5 27B Q2_0 | Before | After |
+|---|---|---|
+| Replies | 12.6 tok/s | 32.6 tok/s |
+| Prompt of 9,396 tokens | 357 tok/s | 1,129 tok/s |
+| Question about a picture | 6.7 s | 2.5 s |
+
+The figures come from `server/tests/new_model_card.py`, one run before and two after, which agreed. All 10 answers were right every time, and 9 had the same words as before; a long story came
+out different, as the new kernels round differently. All 375 `Q2_0` cases of `test-backend-ops` that the card supports match the processor.
+The first load took 109 seconds, most likely to compile the new kernels, and the second 36. Qwen3-8B, Qwen4, Ouro and Inkling 2 Mini ran at the same
+speed as before, within about 2%.
 
 ### 64-bit division is very slow
 
