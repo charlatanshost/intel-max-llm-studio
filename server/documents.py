@@ -1,8 +1,8 @@
 """Folders of documents that a chat can ask about.
 
 The page sends the files; only their text is kept, one SQLite file per folder, next to the chats and readable only by the account
-that runs the server. Passages are found by their words (BM25), which needs no second model. It does not find other words for the
-same thing by itself, but a model that can use tools may search again with better ones.
+that runs the server. Passages are found by their words (BM25) and, if meaning.py has its small model, also by their meaning. The
+numbers for that are made in the background after files were added. Until they are there, and whenever that model fails, the words do it alone.
 
 A Reader is one reply's view of a folder. Every passage it hands out gets a number, so that the answer can say where a fact is from
 and the page can show that very passage."""
@@ -14,7 +14,10 @@ import time
 from contextlib import closing, contextmanager
 from pathlib import Path
 
+import numpy as np
+
 import chats
+import meaning
 from web import Failed, _shorten, _tool
 
 ID = re.compile(r"[a-f0-9]{16}\Z")
@@ -22,7 +25,12 @@ SIZE = 1400                     # characters of a passage
 MOST_FILES, MOST_TEXT = 20_000, 1_000_000_000
 FIRST = 8                       # passages looked up before the model starts
 ENOUGH = 0.35                   # of the best passage's score
+NEAR = f"near_{meaning.NAME}"   # the table with the numbers of the passages
+BATCH = 64                      # passages turned into numbers in one go
+CANDIDATES = 30                 # from each of the two searches
+ALIKE, CLOSE = 0.66, 0.06       # a passage must be at least this near to the question, and at most this much less near than the best
 _lock = threading.Lock()
+helper: meaning.Helper | None = None        # set by the server
 
 # Words that say nothing about what is looked for.
 COMMON = set("a about all an and any are as at be been but by can could did do does for from had has have how i if in into is it its "
@@ -49,6 +57,7 @@ def _open(folder: str, new: bool = False):
         path.touch(0o600)
     with closing(sqlite3.connect(path, timeout=30)) as db:
         db.row_factory = sqlite3.Row
+        db.execute(f"create table if not exists {NEAR}(id integer primary key, v blob)")
         with db:                # commits, or takes everything back
             yield db
 
@@ -73,7 +82,8 @@ def about(folder: str) -> dict:
     with _open(folder) as db:
         name = db.execute("select name from about").fetchone()["name"]
         n, bad, chars = db.execute("select count(*), coalesce(sum(error != ''), 0), coalesce(sum(chars), 0) from file").fetchone()
-    return {"id": folder, "name": name, "files": n - bad, "unreadable": bad, "characters": chars}
+        parts, ready = (db.execute(f"select count(*) from {t}").fetchone()[0] for t in ("passage", NEAR))
+    return {"id": folder, "name": name, "files": n - bad, "unreadable": bad, "characters": chars, "parts": parts, "ready": ready}
 
 
 def listing() -> list[dict]:
@@ -103,6 +113,7 @@ def _forget(db, name: str) -> None:
     if row:
         for p in db.execute("select id, text from passage where file = ?", (row["id"],)).fetchall():
             db.execute("insert into words(words, rowid, text, name) values('delete', ?, ?, ?)", (p["id"], p["text"], name))
+        db.execute(f"delete from {NEAR} where id in (select id from passage where file = ?)", (row["id"],))
         db.execute("delete from passage where file = ?", (row["id"],))
         db.execute("delete from file where id = ?", (row["id"],))
 
@@ -156,17 +167,59 @@ def add(folder: str, name: str, size: int, changed: int, text: str, error: str =
 COLUMNS = "select passage.id, file.name, passage.part, passage.page, file.parts, passage.text from passage join file on file.id = passage.file"
 
 
-def search(folder: str, text: str, most: int = FIRST) -> list[dict]:
+def prepare(folder: str) -> int:
+    """Makes the numbers of the next passages that have none. Gives how many it did, 0 at the end."""
+    with _open(folder) as db:
+        rows = db.execute(f"select passage.id, file.name, passage.text from passage join file on file.id = passage.file "
+                          f"where passage.id not in (select id from {NEAR}) order by passage.id limit ?", (BATCH,)).fetchall()
+    if not rows:
+        return 0
+    found = helper.passages([(r["name"], r["text"]) for r in rows]).astype(np.float16)
+    with _lock, _open(folder) as db:
+        # A file may have been replaced meanwhile, and its numbers given to another passage.
+        db.executemany(f"insert or replace into {NEAR} select id, ? from passage where id = ? and text = ?",
+                       [(v.tobytes(), r["id"], r["text"]) for v, r in zip(found, rows)])
+    return len(rows)
+
+
+def _by_words(db, text: str, most: int) -> list[int]:
     words = list(dict.fromkeys(re.findall(r"\w+", text.lower())))
     words = ([w for w in words if w not in COMMON] or words)[:40]
     if not words:
         return []
+    found = db.execute("select rowid, bm25(words, 1.0, 0.6) as rank from words where words match ? order by rank limit ?",
+                       (" OR ".join(f'"{w}"' for w in words), most)).fetchall()
+    # The best is the lowest. What only shares a word or two with the question would distract the model.
+    return [r["rowid"] for r in found if r["rank"] <= found[0]["rank"] * ENOUGH]
+
+
+def _by_meaning(db, text: str, most: int) -> list[int]:
+    if not helper or not re.search(r"\w", text) or not db.execute(f"select 1 from {NEAR} limit 1").fetchone():
+        return []
+    try:
+        q = helper.question(text)
+    except meaning.Unavailable as exc:
+        helper.log("documents", f"searched by words only: {exc}")
+        return []
+    best, rows = [], db.execute(f"select id, v from {NEAR}")
+    while part := rows.fetchmany(20_000):
+        near = np.frombuffer(b"".join(r["v"] for r in part), np.float16).reshape(len(part), -1).astype(np.float32) @ q
+        best += [(float(near[i]), part[i]["id"]) for i in np.argsort(-near)[:most]]
+    best.sort(reverse=True)
+    return [i for a, i in best[:most] if a >= max(ALIKE, best[0][0] - CLOSE)]
+
+
+def search(folder: str, text: str, most: int = FIRST) -> list[dict]:
+    """The best passages. One that is high in either list comes first, and higher still if it is in both. Meaning counts double:
+    in our test that found the most, see the guide."""
     with _open(folder) as db:
-        found = db.execute("select rowid, bm25(words, 1.0, 0.6) as rank from words where words match ? order by rank limit ?",
-                           (" OR ".join(f'"{w}"' for w in words), most)).fetchall()
-        # The best is the lowest. What only shares a word or two with the question would distract the model.
-        found = [r for r in found if r["rank"] <= found[0]["rank"] * ENOUGH]
-        return [dict(db.execute(f"{COLUMNS} where passage.id = ?", (r["rowid"],)).fetchone()) for r in found]
+        points: dict[int, float] = {}
+        for found, weight in (_by_words(db, text, CANDIDATES), 1), (_by_meaning(db, text, CANDIDATES), 2):
+            for place, i in enumerate(found, 1):
+                points[i] = points.get(i, 0) + weight / (60 + place)
+        ids = sorted(points, key=lambda i: -points[i])[:most]
+        rows = {r["id"]: dict(r) for r in db.execute(f"{COLUMNS} where passage.id in ({','.join('?' * len(ids))})", ids)}
+        return [rows[i] for i in ids if i in rows]
 
 
 TOOLS = [

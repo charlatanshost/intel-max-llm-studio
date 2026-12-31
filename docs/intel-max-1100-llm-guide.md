@@ -346,7 +346,7 @@ instructions now say to search first, and Studio marks links that were not looke
 
 The browser sends the files, and Studio keeps only their text (`server/documents.py`), cut into passages of up to 1,400 characters in one SQLite
 file per folder. For each question it takes up to eight passages that share the most telling words with it (BM25), and leaves out those that
-score below 35% of the best. This needs no second model on the card. Weak passages did harm: with eight every time, Qwen3-8B once answered the
+score below 35% of the best. This needs no second model on the card; the next section adds one. Weak passages did harm: with eight every time, Qwen3-8B once answered the
 question before instead of the new one. Models with tools can search again and read on. Every passage has a number, and the page marks numbers that
 the model was not given. In `server/tests/documents_test.py`, 200 short files took under a second to add and a search 1 ms.
 
@@ -364,6 +364,51 @@ Qwen4-35B-A3B Q4_K_M with 32,768 tokens of context, and a folder of 237 RFCs and
 | One fact, for a model without tools | not possible | 1.2 s |
 
 All seven answers were right, at 54 to 58 tokens per second, and named only passages the model was given. This is a small test with short facts.
+Times vary from run to run: a later run of the question in other words took 7.5 s with four lookups.
+
+In one run the model used up its lookups and then wrote one more tool call as its answer. Studio now drops such an answer and asks once more.
+
+### Finding passages by meaning
+
+Word search misses a passage that says the same thing in other words. `server/meaning.py` adds EmbeddingGemma 2 (270 million parameters for text,
+310 MB in 8 bits, Apache 2.0). It turns every passage and question into numbers that are close together when the meaning is. It is optional.
+
+We compared it with Qwen3-Embedding-0.6B on 4,931 passages from 237 RFCs, with 46 questions written before either model ran. The table counts the questions
+with a passage from the right document among the first eight:
+
+| Search | 30 questions in everyday words | 16 with exact terms |
+|---|---|---|
+| Words only (BM25) | 21 | 16 |
+| EmbeddingGemma 2, all 768 numbers or the first 256 | 28 | 16 |
+| Qwen3-Embedding-0.6B, 1,024 numbers / the first 256 | 26 / 28 | 16 |
+| Words and EmbeddingGemma 2 together | **29** | 16 |
+
+Studio uses the last one. It merges the two lists by rank, with meaning counting double, and keeps 256 numbers per passage. It leaves out passages
+with a similarity below 0.66 or more than 0.06 below the best. We chose these limits and the double weight on the same questions, so expect
+somewhat less on other documents.
+
+With Qwen4-35B-A3B and the whole folder (12,918 passages), nine questions, mostly in other words than the documents use, one round:
+
+| Search | Right | Extra lookups | Time |
+|---|---|---|---|
+| Words only | 8 | 36 | 154 s |
+| Words and meaning | 9 | 25 | 134 s |
+| Words and meaning, with the limits | 9 | 35 | 112 s |
+
+The small model runs on the Max in a llama-server of its own and takes about 0.5 GB of the card, out of the 4 GB that Studio always leaves free:
+
+| Measured on a Max 1100 | |
+|---|---|
+| Preparing passages, once per document | 71 a second (12,918 in 183 s). On the processor, 23 a second at best |
+| A question | 11 ms, and a whole search about 50 ms |
+| Starting it | 7 s, and 54 s the first time, while the driver compiles its code |
+| Compared with the processor's numbers | cosine similarity 0.9996 or more for all 4,931 passages compared |
+
+Studio prepares documents in the background, and only while no chat, model load or speed check needs the card. The model stops when the last chat model is ejected
+or, if none is loaded, after five minutes without use. If it is missing or fails, words do it alone.
+
+71 passages a second is slow for a model this small. A pass over 2,048 tokens takes about 100 ms, spread over hundreds of short steps. Starting them probably costs
+more than the work in them. Larger passes did not help.
 
 ### Several chats at once
 

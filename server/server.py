@@ -57,6 +57,7 @@ import older_engine
 import pictures
 import max_card
 import max_engine
+import meaning
 import speedcheck
 import swarm
 import sandbox
@@ -240,6 +241,7 @@ def log(kind: str, text: str) -> None:
 
 
 _downloads = downloads.Downloads(log)
+documents.helper = meaning.Helper(Path(__file__).parent / "meaning.log", log, keep=lambda: bool(_loaded))
 
 # Applied when a chat request leaves them unset.
 DEFAULTS = {"temperature": 0.7, "top_p": 0.9, "max_tokens": 1024}
@@ -310,6 +312,7 @@ def _stop_engines() -> None:
     for entry in list(_loaded.values()):
         if isinstance(entry, ENGINES):
             entry.close()
+    documents.helper.stop()
 
 
 _mem_cache = {"at": 0.0, "used": 0}
@@ -489,6 +492,8 @@ def get_model(name: str):
 def _load(name: str, path: str, chats: int | None = None, context: int | None = None,
           log_name: str = "llama-server.log"):
     """Read, place and warm one model. Caller holds _load_lock."""
+    # It starts again in the memory that is always left free, so it takes nothing from this model's context.
+    documents.helper.stop()
     if path.endswith(".gguf"):
         found = speedcheck.saved(Path(path), gguf_engine.SYCL_BIN) or {}
         memory = memory_plan.settings()
@@ -888,10 +893,81 @@ def _documents(f, *args):
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
+_preparing = {"thread": None, "error": "", "download": None}
+_prepare_lock = threading.Lock()
+
+
+def _prepare_documents() -> None:
+    """Make every folder searchable by meaning, in the background and only while no chat, load or speed check needs the card."""
+    def work():
+        t0, done = time.time(), 0
+        try:
+            while True:
+                left = [f["id"] for f in documents.listing() if f["ready"] < f["parts"]]
+                if not left:
+                    with _prepare_lock:         # nothing can be added between this look and the end
+                        if not any(f["ready"] < f["parts"] for f in documents.listing()):
+                            _preparing["thread"] = None
+                            break
+                    continue
+                for folder in left:
+                    while True:
+                        while _chats_here() or _loading or _checking or time.time() - _last_chat < QUIET:
+                            time.sleep(0.2)
+                        with _turns.alone(), _load_lock:
+                            try:
+                                n = documents.prepare(folder)
+                            except documents.Unknown:
+                                break           # deleted meanwhile
+                        done += n
+                        if not n:
+                            break
+            if done:
+                log("documents", f"{done} passages can now be found by meaning, in {time.time() - t0:.0f}s")
+        except Exception as exc:                                 # noqa: BLE001
+            _preparing.update(thread=None, error=str(exc)[:200])
+            log("error", f"documents are searched by words only: {exc}")
+
+    if not meaning.installed():
+        return
+    with _prepare_lock:
+        if not _preparing["thread"]:
+            _preparing.update(error="", thread=threading.Thread(target=work, daemon=True))
+            _preparing["thread"].start()
+
+
 @app.get("/documents")
 def document_folders(request: Request):
     _chat_owner(request)
-    return {"ok": True, "folders": documents.listing()}
+    return {"ok": True, "folders": documents.listing(),
+            "meaning": {"installed": meaning.installed(), "size": meaning.SIZE, "working": bool(_preparing["thread"]),
+                        "error": _preparing["error"], "download": _preparing["download"]}}
+
+
+@app.post("/documents/meaning")
+def install_meaning(request: Request):
+    """Download the small model that finds passages by meaning, or try again after an error."""
+    _chat_owner(request)
+
+    def work():
+        try:
+            meaning.fetch(lambda done: _preparing.update(download=done))
+            log("download", "the model for searching documents by meaning is ready")
+        except Exception as exc:                                 # noqa: BLE001
+            _preparing.update(error=f"The download failed: {exc}"[:200])
+            log("error", f"downloading the model for searching by meaning failed: {exc}")
+        finally:
+            _preparing.update(download=None)
+        _prepare_documents()
+
+    if meaning.installed():
+        _prepare_documents()
+        return {"ok": True}
+    with _prepare_lock:
+        if _preparing["download"] is None:
+            _preparing.update(download=0, error="")
+            threading.Thread(target=work, daemon=True).start()
+    return {"ok": True}
 
 
 class NewFolder(BaseModel):
@@ -946,6 +1022,8 @@ async def add_document(folder: str, request: Request):
             except attachments.Unreadable as exc:
                 text, error = "", str(exc)
         _documents(documents.add, folder, name, size, changed, text, error)
+        if not _preparing["error"]:             # after an error the page offers to try again
+            _prepare_documents()
         return {"ok": True, "error": error}
     return await run_in_threadpool(work)
 
@@ -1370,6 +1448,8 @@ def admin_unload(name: str):
         return {"ok": False, "error": f"{name!r} is not loaded"}
     with _turns.alone(), _load_lock:
         _unload_locked(name)
+        if not _loaded:
+            documents.helper.stop()             # an ejected card is an empty card
     return {"ok": True, "model": name, "loaded": sorted(_loaded)}
 
 

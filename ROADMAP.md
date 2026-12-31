@@ -29,7 +29,8 @@ The aim stays the same: run models as their authors designed them, as fast as a 
 - [x] Web search and page reading in chats, off by default. Tested with Qwen4 on the Max
 - [x] Web access for swarm workers and the reviewer, never together with files. Tested with Qwen4 on the Max
 - [x] Questions about a whole folder of documents, with the passages behind each answer. Tested with Qwen4 on the Max
-- [ ] Finding passages by meaning too, with a small second model
+- [x] Finding passages by meaning too, with a small second model
+- [ ] Make that small model faster on the card. Starting its many small steps takes longer than the maths in them
 - [ ] Using several Max cards together. Now models run on the first one
 
 ## Speed

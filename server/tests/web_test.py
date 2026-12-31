@@ -197,4 +197,12 @@ shown, bodies, _ = talk([[("web_search", {"query": "q"})], "", "End"])
 assert shown.endswith("End") and bodies[-1]["tool_choice"] == "none"
 _, bodies, _ = talk([[("web_search", {"query": "q"})], "End"], context=1200)
 assert "no room" in bodies[1]["messages"][-1]["content"] and bodies[1]["tool_choice"] == "none"
+# One more call written as the answer: it is asked once more, and what it wrote is never shown.
+CALL = "\n<tool_call>\n<function=web_search>\n</function>\n</tool_call>"
+shown, bodies, _ = talk([[("web_search", {"query": "q"})]] * web.ROUNDS + [CALL, "End"])
+assert shown.endswith("End") and "tool_call" not in shown and "plain words" in bodies[-1]["messages"][-1]["content"] and bodies[-1]["tool_choice"] == "none"
+shown, bodies, _ = talk([[("web_search", {"query": "q"})]] * web.ROUNDS + [CALL, CALL])
+assert "tool_call" not in shown and "more precise" in shown and len(bodies) == web.ROUNDS + 2
+shown, _, _ = talk(["Write <tool_call> like this"])
+assert shown.endswith("like this")
 print("ok")

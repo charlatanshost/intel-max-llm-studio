@@ -10,11 +10,13 @@ import tempfile
 import time
 from pathlib import Path
 
-os.environ["CHATS_DIR"] = tempfile.mkdtemp()
+os.environ.setdefault("CHATS_DIR", tempfile.mkdtemp())      # give the folder of an earlier run to use what it prepared
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import attachments                                                # noqa: E402
 import documents                                                  # noqa: E402
 import gguf_engine                                                # noqa: E402
+import meaning                                                    # noqa: E402
+import memory_plan                                                # noqa: E402
 import speedcheck                                                 # noqa: E402
 import web                                                        # noqa: E402
 
@@ -28,17 +30,28 @@ HIDDEN = {
     "staff/phones.csv": "name,extension\nMarta Quill,4410\nIvo Brandt,4482\nLena Ostrow,4467\n",
     "plant/shutdown.txt": "Shutdown procedure of the Halvorsen plant\n\n" + "\n\n".join(f"Step {i}: {s}. {FILLER}" for i, s in enumerate(STEPS, 1))}
 path, wrong = Path(sys.argv[1]), 0
-folder, t0, chars = documents.create("Test")["id"], time.time(), 0
-for f in sorted(Path(sys.argv[2]).glob("*")):
+old = [f for f in documents.listing() if f["name"] == "Test"]
+folder, t0, chars = old[0]["id"] if old else documents.create("Test")["id"], time.time(), 0
+for f in [] if old else sorted(Path(sys.argv[2]).glob("*")):
     text = attachments.text_of(f.name, f.read_bytes())
     chars += len(text)
     documents.add(folder, f.name, 1, 1, text)
-for name, text in HIDDEN.items():
+for name, text in () if old else HIDDEN.items():
     documents.add(folder, name, 1, 1, text)
-print(f"{documents.about(folder)['files']} files, {chars / 1e6:.1f} million characters, added in {time.time() - t0:.1f}s", flush=True)
-t0 = time.time()
-documents.search(folder, "How long can the cooling go on when the power fails?")
-print(f"one search: {1000 * (time.time() - t0):.0f} ms", flush=True)
+print(f"{documents.about(folder)['files']} files, {chars / 1e6:.1f} million characters, added in {time.time() - t0:.1f}s, in {os.environ['CHATS_DIR']}", flush=True)
+if meaning.installed() and "words-only" not in sys.argv:
+    documents.helper = meaning.Helper(Path(tempfile.gettempdir()) / "documents-meaning.log", lambda kind, text: print(f"  [{kind}] {text}", flush=True))
+    free, t0 = memory_plan.card_free(), time.time()
+    documents.helper.question("Start")
+    print(f"small model: started in {time.time() - t0:.1f}s, takes {free - memory_plan.card_free()} MiB of the card", flush=True)
+    t0, n = time.time(), 0
+    while k := documents.prepare(folder):
+        n += k
+    print(f"{n} passages prepared in {time.time() - t0:.0f}s, {n / (time.time() - t0):.0f} a second, {free - memory_plan.card_free()} MiB of the card now", flush=True)
+for _ in range(2):
+    t0 = time.time()
+    documents.search(folder, "How long can the cooling go on when the power fails?")
+    print(f"one search: {1000 * (time.time() - t0):.0f} ms", flush=True)
 found, t0 = speedcheck.saved(path, gguf_engine.SYCL_BIN) or {}, time.time()
 engine = gguf_engine.Engine(path, Path(tempfile.gettempdir()) / "documents-card.log", found.get("switches"), context=32768)
 
@@ -85,3 +98,5 @@ try:
     print(f"{wrong} wrong")
 finally:
     engine.close()
+    if documents.helper:
+        documents.helper.stop()

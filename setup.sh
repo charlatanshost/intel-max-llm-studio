@@ -161,6 +161,15 @@ drafter() { # name for fetch_drafter.py, file name, what it does
     fi
 }
 
+meaning() {
+    [[ -f $ROOT/gguf/meaning/embeddinggemma-2-Q8_0.gguf ]] && return
+    step "Finding document passages by meaning (optional)"
+    echo "Questions about your documents then also find passages that use other words than the question. The download is 310 MB."
+    if ask "Download it?"; then
+        "$PY" "$ROOT/server/meaning.py" || echo "Everything else still works. You can also download it later, in the Documents window of a chat."
+    fi
+}
+
 clock() {
     [[ -r $MINCLOCK ]] && (( $(cat "$MINCLOCK") < 100 )) || return 0
     step "CPU clock (optional)"
@@ -214,6 +223,8 @@ engine
 drafter qwen3-8b Qwen3-8B "It makes Qwen3-8B reply about 60% faster in short chats. The download is about 2.3 GB."
 drafter inkling-2-mini Inkling-2-Mini "It makes Inkling 2 Mini reply about 20% faster on average. The download is about 1 GB."
 service
+meaning
+
 clock
 sandbox
 icon

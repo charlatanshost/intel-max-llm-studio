@@ -315,7 +315,7 @@
 </footer>
 <dialog id="docdlg" aria-labelledby="doctitle"><h2 id="doctitle" style="margin-top:0">Ask about your documents</h2>
   <p class="muted">Choose a folder and Studio finds the passages that matter for each question. PDF, Word and text files work. Only their text is copied into Studio, on this computer. Your files stay as they are. Everyone who can see the chats here can ask about them.</p>
-  <div id="docBox"></div><p class="note" id="docSay" role="status" hidden></p>
+  <div id="docNear"></div><div id="docBox"></div><p class="note" id="docSay" role="status" hidden></p>
   <div class="inline" style="margin-top:12px"><button class="pri" id="docfolder">Add a folder</button><button id="docfiles">Add files</button><span style="flex:1"></span><button id="docclose">Close</button></div>
   <input type="file" id="docdir" webkitdirectory multiple hidden><input type="file" id="docpick" multiple hidden></dialog>
 <dialog id="pickdlg"><input id="pickq" placeholder="Filter your models" aria-label="Filter your models"><div id="picklist" style="margin-top:8px"></div></dialog>
@@ -1046,8 +1046,9 @@ function useDocs(d) {
   save(); renderWeb(); renderDocs();
 }
 async function renderDocs() {
-  let list; try { list = (await docApi()).folders; } catch (e) { $('docfolder').disabled = $('docfiles').disabled = true; return $('docBox').replaceChildren(h('p', {className: 'note', textContent: e.status === 404 ? 'Restart Studio to use documents.' : e.message})); }
+  let list, near; try { ({folders: list, meaning: near} = await docApi()); } catch (e) { $('docfolder').disabled = $('docfiles').disabled = true; return $('docBox').replaceChildren(h('p', {className: 'note', textContent: e.status === 404 ? 'Restart Studio to use documents.' : e.message})); }
   $('docfolder').disabled = $('docfiles').disabled = docBusy;
+  renderNear(list, near);
   $('docBox').replaceChildren(...list.map(d => {
     const on = cur.docs?.id === d.id, inside = h('div'), b = (t, f, off) => h('button', {textContent: t, onclick: f, disabled: !!off});
     return h('div', {className: 'docset' + (on ? ' on' : '')}, h('div', {}, h('b', {textContent: d.name}), b(on ? 'Stop using' : 'Use in this chat', () => { useDocs(on ? null : d); if (!on) $('docdlg').close(); }),
@@ -1055,6 +1056,22 @@ async function renderDocs() {
       h('details', {ontoggle: async e => { if (!e.target.open) return; try { const f = (await docApi('/' + d.id)).list; inside.replaceChildren(h('ul', {className: 'weblist'}, ...f.map(x => h('li', {className: x.error ? 'bad' : '', textContent: x.name + (x.error ? `: not readable. ${x.error}` : '')})))); } catch (x) { inside.textContent = x.message; } }},
         h('summary', {className: 'muted', textContent: `${d.files.toLocaleString()} file${d.files === 1 ? '' : 's'}` + (d.unreadable ? `, ${d.unreadable} not readable` : '')}), inside));
   }), ...(list.length ? [] : [h('p', {className: 'muted', textContent: 'No documents yet.'})]));
+}
+// The small model that finds passages by meaning: offer it, and show how far it is.
+let nearTimer = 0;
+function renderNear(list, near) {
+  clearTimeout(nearTimer);
+  if (!near) return $('docNear').replaceChildren();
+  const parts = list.reduce((n, d) => n + d.parts, 0), ready = list.reduce((n, d) => n + d.ready, 0), loading = near.download !== null;
+  const go = async () => { try { await docApi('/meaning', {method: 'POST'}); } catch (e) { toast(e.message); } renderDocs(); }, b = t => h('button', {textContent: t, onclick: go});
+  const say = (t, ...more) => $('docNear').replaceChildren(h('p', {className: near.error || !near.installed && !loading ? 'note' : 'muted'}, t, ...more));
+  if (loading) say(`Downloading the search model, ${Math.floor(100 * near.download / near.size)}%`);
+  else if (near.error) say(`Passages are found by their words only. ${near.error} `, b('Try again'));
+  else if (!near.installed) say('Passages are found by their words only, so other words for the same thing can be missed. A small extra model finds them by meaning too. ', b(`Download it (${Math.round(near.size / 1e6)} MB)`));
+  else if (ready < parts) say(`Getting ready to search by meaning, ${Math.floor(100 * ready / parts)}%. You can ask already; until then some passages are found by their words only.`);
+  else say(parts ? 'Passages are found by their words and by their meaning.' : '');
+  if (near.installed && !near.error && !near.working && !loading && ready < parts) docApi('/meaning', {method: 'POST'}).catch(() => {});     // goes on after a restart
+  if ((loading || near.installed && !near.error && ready < parts) && $('docdlg').open) nearTimer = setTimeout(async () => { try { const d = await docApi(); renderNear(d.folders, d.meaning); } catch {} }, 1500);
 }
 $('docson').onclick = () => { $('docdlg').showModal(); renderDocs(); };
 $('docclose').onclick = () => $('docdlg').close();

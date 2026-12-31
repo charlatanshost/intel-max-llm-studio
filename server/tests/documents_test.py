@@ -12,7 +12,9 @@ os.environ["CHATS_DIR"] = tempfile.mkdtemp()
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import attachments                                                # noqa: E402
 import documents as d                                             # noqa: E402
+import meaning                                                    # noqa: E402
 import web                                                        # noqa: E402
+import numpy as np                                                # noqa: E402
 
 count = lambda t: len(t) // 4
 
@@ -46,7 +48,8 @@ for bad in ("../x", "", "0" * 16, F + "/", F.upper() + "g"):
 d.add(F, "lease.pdf", 10, 1, "The rent is 900 euros a month.\fThe tenant may keep one cat.\f")
 d.add(F, "sub/manual_v2.md", 20, 1, "# Pump\n\nThe pump must be oiled every 300 hours.\n\n" + "Filler text about nothing. " * 400 + "\n\nThe valve closes clockwise.")
 d.add(F, "scan.pdf", 30, 1, "", "It holds only pictures of text")
-assert d.about(F) | {"characters": 0} == {"id": F, "name": "My papers", "files": 2, "unreadable": 1, "characters": 0}
+x = d.about(F)
+assert x | {"characters": 0} == {"id": F, "name": "My papers", "files": 2, "unreadable": 1, "characters": 0, "parts": x["parts"], "ready": 0} and x["parts"] > 3
 assert [f["name"] for f in d.files(F)] == ["lease.pdf", "scan.pdf", "sub/manual_v2.md"] and d.listing()[0]["id"] == F
 top = lambda q: (d.search(F, q) or [{"name": None, "page": None}])[0]
 assert (top("How many cats can I have?")["name"], top("cats")["page"]) == ("lease.pdf", 2)
@@ -114,4 +117,58 @@ print(f"200 files in {took:.1f}s, search {1000 * (time.time() - t0):.0f} ms")
 d.delete(G)
 fails(d.Unknown, d.about, G)
 assert not (d._folder() / f"{G}.db").exists() and d.about(F)["files"] == 2
+
+
+# By meaning, with a made-up model: one number per idea, whatever the word for it.
+class Pretend:
+    ideas = [("cat", "pet", "animal"), ("rent", "price", "cost"), ("oil", "grease"), ("valve", "tap")]
+    broken, during = False, None
+
+    def _one(self, text):
+        v = np.array([sum(w in text.lower() for w in i) for i in self.ideas] + [0.1] + [0] * (meaning.LENGTH - 5), np.float32)
+        return v / np.linalg.norm(v)
+
+    def passages(self, texts):
+        if self.during:
+            self.during, f = None, self.during
+            f()
+        return np.array([self._one(t) for _, t in texts])
+
+    def question(self, text):
+        if self.broken:
+            raise meaning.Unavailable("it broke")
+        return self._one(text)
+
+    def log(self, kind, text):
+        said.append(text)
+
+
+said = []
+assert d.about(F)["ready"] == 0 and not d.search(F, "animals")
+d.helper = Pretend()
+assert not d.search(F, "animals")               # nothing prepared yet
+n = 0
+while k := d.prepare(F):
+    n += k
+a = d.about(F)
+assert n == a["parts"] == a["ready"] > 2, (n, a)
+assert "cat" in top("animals")["text"] and "900 euros" in top("what does it cost")["text"] and "oiled" in top("grease")["text"]
+assert "cat" in top("cat")["text"] and len(d.search(F, "animals")) <= d.FIRST
+ids = [r["id"] for r in d.search(F, "cat rent valve")]
+assert len(ids) == len(set(ids))
+d.helper.broken = True                          # then the words do it alone
+assert "cat" in top("cat")["text"] and not d.search(F, "animals") and "words only" in said[0]
+d.helper.broken = False
+# Replacing a file forgets its numbers, and numbers that arrive for a passage that changed meanwhile are not kept.
+d.add(F, "lease.pdf", 12, 3, "You may keep a dog.")
+assert d.about(F)["ready"] == a["ready"] - 2
+d.helper.during = lambda: d.add(F, "lease.pdf", 13, 4, "Nothing about that.")
+d.prepare(F)
+assert d.about(F)["ready"] == d.about(F)["parts"] - 1 and d.prepare(F) == 1 and d.prepare(F) == 0
+# A folder made before this existed gets the table when it is opened.
+with d._open(F) as db:
+    db.execute(f"drop table {d.NEAR}")
+assert d.about(F)["ready"] == 0 and d.search(F, "valve") and d.prepare(F) == d.about(F)["parts"]
+d.remove(F, [f["name"] for f in d.files(F)])
+assert (d.about(F)["ready"], d.about(F)["parts"], d.search(F, "valve")) == (0, 0, [])
 print("all passed")

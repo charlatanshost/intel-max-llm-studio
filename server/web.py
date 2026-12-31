@@ -32,6 +32,7 @@ MOST_BYTES = 4 * 1024 ** 2
 SECONDS = 20
 PAUSE = 6               # seconds before the one new try when a search service says there were too many
 RESULTS = 6
+CALL = re.compile(r"\s*<(tool_call|function)\b")
 ROUNDS = 6              # of tool calls before it has to answer
 PART = 12_000           # characters of a page given at once
 LONGEST_RESULT = 5000   # tokens
@@ -575,10 +576,10 @@ def converse(body: dict, ask, count, context: int, links=(), look=None):
         yield "web", {"id": 0, "kind": "search", "what": "", "state": "done", "found": first}
     answer_room = min(max(1024, body.get("max_tokens") or 0), context // 3)
 
-    last = False
-    for turn in range(ROUNDS + 1):
+    last = again = False
+    for turn in range(ROUNDS + 2):
         last = last or turn == ROUNDS
-        if last:
+        if last and not again:
             messages[-1]["content"] += "\n\n(You cannot search or read more now. Answer the user with what you have.)" \
                 if isinstance(messages[-1]["content"], str) else ""
         calls, said, thinking, done = {}, [], False, {}
@@ -611,6 +612,18 @@ def converse(body: dict, ask, count, context: int, links=(), look=None):
         if thinking:
             yield "text", "\n</think>\n\n"
         text = "".join(said).strip()
+        if last and CALL.match(text):
+            # It wrote one more call as its answer, although it was told that there are none left.
+            yield "web", {"fresh": True}
+            if again:
+                yield "text", "The model kept asking for more lookups instead of answering. Try a more precise question."
+                yield "done", done
+                return
+            yield "round", done
+            again = True
+            messages += [{"role": "assistant", "content": text},
+                         {"role": "user", "content": "That was not run. Answer my question now in plain words, with what you have found. If it was not there, say so."}]
+            continue
         if last or (not calls and (text or not turn or done.get("reason") == "length")):
             yield "done", done
             return
