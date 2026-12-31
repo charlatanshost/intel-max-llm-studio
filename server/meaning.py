@@ -40,9 +40,9 @@ def installed() -> bool:
 
 
 class Helper:
-    def __init__(self, log_path: Path, log=lambda kind, text: None, keep=lambda: False):
-        """keep() says whether it should go on running although nobody uses it. Starting takes some seconds."""
-        self.log_path, self.log, self.keep = log_path, log, keep
+    def __init__(self, log_path: Path, log=lambda kind, text: None, keep=lambda: False, blocked=lambda: False):
+        """blocked() says whether the card is needed for something else now. keep() says whether it should go on running although nobody uses it. Starting takes some seconds."""
+        self.log_path, self.log, self.keep, self.blocked = log_path, log, keep, blocked
         self._lock, self._proc, self._port, self._used, self._failed = threading.RLock(), None, 0, 0.0, 0.0
 
     def running(self) -> bool:
@@ -63,6 +63,8 @@ class Helper:
     def _start(self) -> None:
         if not installed():
             raise Unavailable("the model for searching by meaning is not installed")
+        if self.blocked():
+            raise Unavailable("the card is being tested")
         if time.time() - self._failed < 60:
             raise Unavailable("the model for searching by meaning did not start")
         with socket.socket() as s:

@@ -257,6 +257,10 @@
     <p class="muted" id="c_state"></p>
     <div class="hw" id="c_live" style="grid-template-columns:repeat(auto-fit,minmax(190px,1fr))"></div>
     <h2>Health</h2><div id="c_health"></div>
+    <h2>Test the card</h2>
+    <p class="muted">Runs Intel's own tests, with no model loaded. The quick check only makes the card calculate for a moment. The full test takes about three minutes. It also measures the speed of its memory, its slot connection and its calculations, and its power. It fills almost all of the card's memory and works the card as hard as it can.</p>
+    <div class="inline"><button id="ct_quick">Quick check</button><button id="ct_full">Full test</button><button id="ct_stop" hidden>Stop</button></div>
+    <div id="ct_out" aria-live="polite"></div>
     <h2>Programs using the card</h2><div id="c_programs"></div>
     <h2>Details</h2><div id="c_facts" class="muted num"></div>
     <h2>Computer</h2><div class="hw" id="hw"></div>
@@ -543,7 +547,7 @@ function show(t) {
   if (t === 'dev') { refreshDev(); refreshHw(); }
   if (t === 'settings') { renderAccess(); renderWebChoice(); }
   if (t === 'mytools') renderMine();
-  if (t === 'card') refreshCard();
+  if (t === 'card') { refreshCard(); refreshTest(); }
   if (t === 'discover' && !$('results').children.length) suggested();
   if (t === 'models') renderModels();
 }
@@ -1618,6 +1622,28 @@ async function refreshCard() {
   const gen = s => ({'2.5': 1, '5.0': 2, '8.0': 3, '16.0': 4, '32.0': 5})[(s || '').split(' ')[0]], l = c.link;
   $('c_facts').replaceChildren(...[l && `PCIe Gen ${gen(l.speed)} x${l.width}` + (l.speed !== l.max_speed ? ` (the card supports Gen ${gen(l.max_speed)} x${l.max_width})` : ''), `Slot address ${c.pci}`, `Driver ${c.driver}`].filter(Boolean).map(t => h('div', {textContent: t})));
 }
+let testing = false;
+async function refreshTest() {
+  let d; try { const r = await fetch('/card/test'); if (!r.ok) throw 0; d = await r.json(); } catch { $('ct_quick').disabled = $('ct_full').disabled = true; $('ct_out').replaceChildren(h('p', {className: 'note', textContent: 'Restart Studio to use the test.'})); return; }
+  const t = d.test, busy = d.running, model = !!(stats && (stats.loaded.length || stats.loading)); testing = busy;
+  $('ct_quick').disabled = $('ct_full').disabled = busy || model; $('ct_stop').hidden = !busy;
+  const line = (state, name, text) => h('div', {}, h('b', {className: 'dot' + ({ok: ' on', watch: ' busy', bad: ' bad', now: ' busy'}[state] || ''), style: 'display:inline-block;margin-right:9px'}), name && h('b', {textContent: name + ': '}), text);
+  const rows = [model && !busy && h('p', {className: 'muted', textContent: 'Eject the model first. The test needs the card to itself.'})];
+  if (t) {
+    const states = t.tests.map(x => x.state), when = new Date(t.started * 1000).toLocaleString([], {dateStyle: 'medium', timeStyle: 'short'}), kind = t.kind === 'quick' ? 'Quick check' : 'Full test';
+    const all = t.interrupted ? `did not finish. The computer or Studio stopped${t.now ? ` during "${t.now}"` : ''}` : states.includes('bad') ? 'found a problem' : t.note || states.length < t.total || states.includes('unknown') ? 'is not complete' : states.includes('watch') ? 'passed, with something to look at' : 'passed';
+    rows.push(h('p', {}, busy ? `${kind} is running, ${t.tests.length} of ${t.total} done` : `${kind} of ${when} ${all}.`), ...t.tests.map(x => line(x.state, x.name, x.text + ` (${x.seconds} s)`)));
+    if (busy) rows.push(line('now', t.now || 'Starting', t.stuck ? 'The test does not end. The driver may be busy with it for some minutes. Wait, and do not start anything on the card' : t.now ? 'running' : 'getting the card ready'));
+    else if (t.note) rows.push(h('p', {className: 'muted', textContent: t.note + (/[.]$/.test(t.note) ? '' : '.')}));
+  }
+  $('ct_out').replaceChildren(...rows.filter(Boolean));
+}
+async function startTest(kind) {
+  if (kind === 'full' && !confirm('The full test works the card as hard as it can, so its power draw jumps up and it gets warm. Save your work first: if the card, its cooling or its power supply has a problem, the computer can freeze. No model can run meanwhile. Start it?')) return;
+  const r = await post('/card/test', {kind}); if (!r.ok) toast(r.error); refreshTest();
+}
+$('ct_quick').onclick = () => startTest('quick'); $('ct_full').onclick = () => startTest('full');
+$('ct_stop').onclick = async () => { $('ct_stop').disabled = true; try { await post('/card/test/stop', {}); toast('Stopping the test'); } finally { $('ct_stop').disabled = false; } };
 async function refreshHw() {
   let d; try { d = await get('/system'); } catch { return; }
   defaults = d.defaults;
@@ -2023,7 +2049,7 @@ $('s_go').onclick = () => sw.ctl ? sw.ctl.abort() : runSwarm();
   (function poll() { setTimeout(async () => { if (!document.hidden) { await tick(); if (tab === 'dev') refreshDev(); } poll(); }, stats?.loading ? 1000 : 3000); })();
   setInterval(() => { if (tab === 'dev' && !document.hidden) refreshHw(); }, 10000);
   refreshCard();
-  setInterval(() => { if (!document.hidden) refreshCard(); }, 3000);
+  setInterval(() => { if (!document.hidden) { refreshCard(); if (tab === 'card' || testing) refreshTest(); } }, 3000);
 })();
 </script>
 </html>

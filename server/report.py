@@ -18,7 +18,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 UNIT = "local-llm-xpu"
 # Not in it: programs stopped at the memory limit of their own container, which is how the swarm's container is meant to work.
-EVENTS = ("error", "model", "speed")            # the kinds of Studio's activity that may go in
+EVENTS = ("error", "model", "speed", "card")           # the kinds of Studio's activity that may go in
 STARTS = 6                                      # of the computer, to look back at
 KERNEL = re.compile(r"Hardware Error|BERT: Error|AER:|\bmce:|\bBUG:|\bOops|\bRIP: 0010|(?<!cgroup )out of memory: Kill|lockup|blocked for more than|"
                     r"i915.*(\*ERROR\*|\berror|fail|hang|reset|timed? ?out|wedged)", re.I)

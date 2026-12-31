@@ -21,3 +21,4 @@ __pycache__/
 /server/memory-settings.json
 /server/llama-server*.control*
 /server/swarm-teams.json
+/server/card-test.json

@@ -1225,6 +1225,26 @@ card log had before. It also puts fatal PCIe records into words. On our machine 
 the card itself, which the card had marked as bad data ("poisoned"). Only listed kinds of lines go in, and names, addresses and keys are replaced. To read the
 system log, the account that runs Studio must be in the group `adm` or `systemd-journal`.
 
+**The card test** (`server/card_test.py`, also on the Card page) runs Intel's own tests one at a time with `xpu-smi diag --singletest`. The quick
+check only makes the card calculate for a moment. The full test also measures memory speed, slot speed, calculation speed and power, and compares
+them with Intel's values for the card in `/usr/lib/xpu-smi/config/diagnostics.conf`. For a Max 1100 (0x0bda) those are:
+
+| | At least | Usual | Our card |
+|---|---|---|---|
+| Memory | 560 GB/s | 690 GB/s | 686 GB/s |
+| Slot (PCIe) | 20 GB/s | 47 GB/s | 19 GB/s, on a Gen 4 slot |
+| Single precision | 16.0 TFLOPS | 21.8 TFLOPS | 21.9 TFLOPS |
+| Power | 240 W | 300 W | 289 W |
+
+- **The tests of calculation speed and power take 45.6 of the card's 48 GB.** That worked on an empty card. Studio does not start a test while another
+  program has more than 256 MB on the card.
+- **Studio does not use Intel's levels 2 and 3** (`-l 2`, `-l 3`), because they include the memory error test. By its source code that test aims for 90%
+  of the card's memory. Studio reads the error counters after each test instead.
+- No model can load during a test, and the rest is left out if the card calculates wrongly or counts a new error.
+- Which test is running is on disk before it starts. After a freeze, the Card page says which one it was.
+- All five tests work without root. The full test took three minutes. During the power test the clock was at 1,350 to 1,400 MHz, with `pl1`, the
+  sustained power limit, as one of the reasons. That is what this test is for.
+
 ### Open: computer freezes with a PCIe error from the card
 
 The test computer went down twice with the same fatal record in the next boot's kernel log: a memory write sent by the

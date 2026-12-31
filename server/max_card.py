@@ -188,6 +188,17 @@ def _bus_errors() -> dict | None:
     return total if seen else None
 
 
+def counters() -> dict:
+    """All error counters now, of the card and of its slot connection."""
+    _errors["at"] = 0.0
+    return {**(_error_counts() or {}), **{f"slot_{k}": v for k, v in (_bus_errors() or {}).items() if v}}
+
+
+def number() -> str:
+    """The kind of card as its device number, such as 0x0bda."""
+    return _read(CARD / "device/device", "") if CARD else ""
+
+
 # Where a Max 1100 starts to slow down, in Celsius, as xpu-smi gives it.
 HOT = {"core": 105, "memory": 85}
 POWER = {"pl1", "pl2", "pl4", "ratl"}       # at these limits it is only working hard

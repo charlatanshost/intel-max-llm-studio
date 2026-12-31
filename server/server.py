@@ -45,6 +45,7 @@ from pydantic import BaseModel, Field, StrictBool, model_validator
 
 import access
 import attachments
+import card_test
 import catalog as hub
 import chats
 import documents
@@ -244,7 +245,9 @@ def log(kind: str, text: str) -> None:
 
 
 _downloads = downloads.Downloads(log)
-documents.helper = meaning.Helper(Path(__file__).parent / "meaning.log", log, keep=lambda: bool(_loaded))
+documents.helper = meaning.Helper(Path(__file__).parent / "meaning.log", log, keep=lambda: bool(_loaded),
+                                  blocked=lambda: _card_tester.running)
+_card_tester = card_test.Tester(max_card.counters, log)
 
 # Applied when a chat request leaves them unset.
 DEFAULTS = {"temperature": 0.7, "top_p": 0.9, "max_tokens": 1024}
@@ -427,6 +430,11 @@ def _load_locked(name: str, path: Path, **choice):
     return _loaded[name]
 
 
+def _not_testing() -> None:
+    if _card_tester.running:
+        raise HTTPException(status_code=409, detail="The card is being tested. Wait until the test on the Card page is done, or stop it there")
+
+
 def get_models(wanted: dict[str, int]) -> dict:
     """Load several GGUF models side by side. `wanted` has how many chats each has to answer at once;
     a context or a smaller number chosen on the Models page is used instead."""
@@ -440,9 +448,11 @@ def get_models(wanted: dict[str, int]) -> dict:
 
     if got := ready():
         return got
+    _not_testing()
     with _turns.alone(), _load_lock:
         if got := ready():
             return got
+        _not_testing()
         models, memory = discover(), memory_plan.settings()
         # A model loaded alone may have taken all of the card for its context, so start again.
         for other in list(_loaded):
@@ -474,9 +484,11 @@ def get_model(name: str):
     if (entry := current()) is not None:
         return entry
 
+    _not_testing()
     with _load_lock:
         if (entry := current()) is not None:
             return entry
+        _not_testing()
 
         models = discover()
         if name not in models:
@@ -1334,6 +1346,59 @@ def card(request: Request):
         for p in d.get("programs") or []:
             p["user"] = None                # names of accounts stay on this computer
     return {**d, "cpu": _cpu()}
+
+
+@app.get("/card/test")
+def card_test_state():
+    return {"running": _card_tester.running, "test": _card_tester.state}
+
+
+@app.post("/card/test")
+def card_test_start(request: Request, kind: str):
+    """Run Intel's own tests on the card, with nothing else on it."""
+    _chat_owner(request)
+    if kind not in card_test.KINDS:
+        return {"ok": False, "error": f"choose one of {', '.join(card_test.KINDS)}"}
+    if max_card.CARD is None:
+        return {"ok": False, "error": "No Intel Max card was found"}
+    if _loading or _chats_here() or _checking:
+        return {"ok": False, "error": "The card is busy. Try again when it is done"}
+    if _loaded:
+        return {"ok": False, "error": "Eject the model first. The test needs the card to itself"}
+
+    def others():
+        # Two of the full tests take almost all of the card's memory.
+        if sum(p["memory"] for p in max_card.programs(os.getpid()) or [] if not p["ours"]) > 2 ** 28:
+            return "Another program is using the card. The Card page shows which one. Close it first"
+        return None
+
+    if why := others():
+        return {"ok": False, "error": why}
+    try:
+        _card_tester.claim(kind)
+    except card_test.Busy as exc:
+        return {"ok": False, "error": str(exc)}
+
+    def work():
+        try:
+            with _turns.alone(), _load_lock:
+                documents.helper.stop()
+                if why := "A model was loaded just before the test" if _loaded else others():
+                    return _card_tester.refuse(why)
+                _card_tester.run(_smi_id(), card_test.limits(max_card.number()))
+        except Exception as exc:                                    # noqa: BLE001
+            log("error", f"card test: {exc}")
+            _card_tester.refuse("The test could not start")
+
+    threading.Thread(target=work, daemon=True).start()
+    return {"ok": True}
+
+
+@app.post("/card/test/stop")
+def card_test_stop(request: Request):
+    _chat_owner(request)
+    _card_tester.stop()
+    return {"ok": True}
 
 
 @app.get("/report")
