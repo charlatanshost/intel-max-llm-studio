@@ -149,6 +149,7 @@
   .change pre { margin: 10px 0; max-height: 380px; overflow: auto; background: var(--side); border: 1px solid var(--line); border-radius: 6px; padding: 8px 0; font: 12.5px/1.5 var(--mono); }
   .change pre div { padding: 0 12px; white-space: pre-wrap; overflow-wrap: anywhere; min-height: 1.5em; } .change .add { background: color-mix(in srgb, var(--ok) 16%, transparent); } .change .del { background: color-mix(in srgb, var(--bad) 16%, transparent); } .change .at { color: var(--muted); }
   .change > div:last-child { display: flex; gap: 8px; } .change button { flex: none; } .did { font-size: 12px; color: var(--muted); margin-top: 6px; } .did div { overflow-wrap: anywhere; }
+  #s_mine { margin: 0 0 12px; } #s_mine summary { cursor: pointer; } #s_mine > div { max-width: 620px; padding: 8px 0 0 16px; }
   #swarm h1 button { float: right; font-size: 13px; font-weight: 400; } #s_runs { border: 1px solid var(--line); border-radius: 8px; padding: 12px 14px; margin: 10px 0 16px; }
   .run { display: flex; gap: 10px; align-items: center; padding: 6px 0; } .run > div { flex: 1; min-width: 0; } .run b { display: block; font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; } .run button { flex: none; } #runlist { max-height: 340px; overflow: auto; margin-bottom: 10px; }
   .versus { display: grid; gap: 14px; overflow-x: auto; } .versus > div { min-width: 0; overflow-wrap: anywhere; } .versus dt { font-size: 12px; color: var(--muted); } .versus dd { margin: 0 0 6px; } .versus .body { font-size: 13.5px; }
@@ -244,6 +245,7 @@
       <label id="s_thinkrow"><input type="checkbox" id="s_think"> Think before answering (slower)</label>
       <button class="pri" id="s_go">Run</button>
     </div>
+    <details id="s_mine" hidden><summary></summary><div></div></details>
     <p class="note" id="s_hint" hidden></p>
     <div id="s_roles" hidden></div>
     <p class="muted" id="s_where" hidden></p>
@@ -907,14 +909,14 @@ function toolsEl(m, live, wasOpen) {
   if (asking) out.push(askTool(asking));
   return out;
 }
-function askTool(w) {
+function askTool(w, who = 'The model') {
   const answer = async approved => {
     for (const b of box.querySelectorAll('button')) b.disabled = true;
     try { if (!(await api('', {method: 'POST', body: JSON.stringify({key: w.key, approved, note: approved ? '' : why.value})}, '/tools/answer')).ok) throw new Error('This call is no longer waiting.'); }
     catch (x) { toast(x.message); for (const b of box.querySelectorAll('button')) b.disabled = false; }
   };
   const why = h('input', {placeholder: 'What to do instead, if you decline', ariaLabel: 'Reason for declining', maxLength: 1000});
-  const box = h('div', {className: 'change'}, h('div', {}, 'The model wants to use ', h('b', {textContent: seen_(w.what)}), ` from ${w.server} with:`), h('pre', {}, h('div', {textContent: argsOf(w)})),
+  const box = h('div', {className: 'change'}, h('div', {}, who + ' wants to use ', h('b', {textContent: seen_(w.what)}), ` from ${w.server} with:`), w.warn && h('p', {className: 'note bad', textContent: w.warn}), h('pre', {}, h('div', {textContent: argsOf(w)})),
     h('div', {}, h('button', {className: 'pri', textContent: 'Approve', onclick: () => answer(true)}), h('button', {textContent: 'Decline', onclick: () => answer(false)}), why));
   return box;
 }
@@ -1637,7 +1639,7 @@ const sw = {ctl: null, job: '', tasks: [], agents: {}, asking: false, note: '', 
 const opts = recall('studio.swarmopts', {});
 $('s_n').append(...[2, 3, 4, 6, 8].map(n => h('option', {value: n, textContent: n})));
 $('s_n').value = opts.n || 4; $('s_check').checked = !!opts.check; $('s_review').checked = opts.review !== false; $('s_think').checked = !!opts.think; $('s_job').value = sw.job; $('s_turn').value = opts.turn || ''; $('s_prog').checked = !!opts.prog; $('s_web').checked = !!opts.web;
-const keep = () => { store('studio.swarmopts', {n: +$('s_n').value, check: $('s_check').checked, review: $('s_review').checked, think: $('s_think').checked, turn: $('s_turn').value, team: opts.team || '', folder: opts.folder || '', prog: $('s_prog').checked, web: $('s_web').checked}); swarmHint(); };
+const keep = () => { store('studio.swarmopts', {n: +$('s_n').value, check: $('s_check').checked, review: $('s_review').checked, think: $('s_think').checked, turn: $('s_turn').value, team: opts.team || '', folder: opts.folder || '', prog: $('s_prog').checked, web: $('s_web').checked, mine: opts.mine || []}); swarmHint(); };
 for (const k of ['s_n', 's_check', 's_review', 's_think', 's_turn', 's_prog']) $(k).onchange = () => { keep(); if (k === 's_prog') showFolder(); };
 $('s_turn').addEventListener('change', () => { if (sw.asking) renderSwarm(); });
 
@@ -1645,9 +1647,30 @@ $('s_turn').addEventListener('change', () => { if (sw.asking) renderSwarm(); });
 let folders = null;
 // Text on a web page could talk a worker into changing files, so a swarm gets one or the other.
 const onWeb = () => !!folders?.web && $('s_web').checked && !opts.folder;
+/* The user's own tools, see the Tools page. Used with neither files nor the web, so that nothing private from one ends up in another. */
+let ownTools = null;
+const onMine = () => folders?.own_tools && !opts.folder && !onWeb() ? (opts.mine || []).filter(id => ownTools?.servers.some(s => s.id === id)) : [];
+const noMine = () => { if (onMine().length) toast('Your own tools are off now. A swarm uses files, the web or your tools, one at a time.'); opts.mine = []; };
+async function getMine() {
+  if (!folders?.own_tools) return $('s_mine').hidden = true;
+  try { ownTools = await mineApi(); } catch { ownTools = null; return $('s_mine').hidden = true; }
+  opts.mine = (opts.mine || []).filter(id => ownTools.servers.some(s => s.id === id && (!s.program || ownTools.programs)));
+  $('s_mine').hidden = false; showMine();
+}
+function showMine() {
+  if (!ownTools) return;
+  const on = onMine(), names = ownTools.servers.filter(s => on.includes(s.id)).map(s => s.name);
+  $('s_mine').firstElementChild.textContent = `Your own tools: ${names.join(', ') || 'none'}`;
+  $('s_mine').lastElementChild.replaceChildren(...ownTools.servers.map(s => { const no = s.program && !ownTools.programs, some = s.tools.filter(t => t.on);
+    return h('label', {className: 'choice'}, h('input', {type: 'checkbox', checked: on.includes(s.id), disabled: no || !some.length, onchange: e => {
+      const set = new Set(onMine()); e.target.checked ? set.add(s.id) : set.delete(s.id);
+      if (set.size && (opts.folder || onWeb())) { opts.folder = ''; $('s_web').checked = false; toast('Files and the web are off now. A swarm uses files, the web or your tools, one at a time.'); }
+      opts.mine = [...set]; showFolder(); }}), h('span', {}, s.name, h('span', {className: 'muted', textContent: some.map(t => seen_(t.title)).slice(0, 12).join(', ') || 'All its tools are off'}), no && h('span', {className: 'muted', textContent: 'A program: only for the account that Studio runs as'}))); }),
+    h('p', {className: 'muted'}, ownTools.servers.length ? 'The workers can use these. You are asked before each call, except for tools you marked with "Do not ask me".' : 'You have not added any tools yet. ', !ownTools.servers.length && h('button', {textContent: 'Open Tools', onclick: () => show('mytools')})));
+}
 $('s_web').onchange = async () => {
   if ($('s_web').checked) {
-    let w; try { w = await get('/web'); } catch {}
+    noMine(); let w; try { w = await get('/web'); } catch {}
     if (w?.service === 'off') { $('s_web').checked = false; show('settings'); return toast('Choose a search service first.'); }
     if (opts.folder) { opts.folder = ''; toast('No folder is used now. A swarm can use files or the web, not both.'); return showFolder(); }
   }
@@ -1658,18 +1681,18 @@ async function getFolders() {
   try { folders = await get('/swarm/folders'); } catch { return; }
   if (!folders.folders?.includes(opts.folder)) opts.folder = '';
   $('s_folder').replaceChildren(h('option', {value: '', textContent: 'none'}), ...(folders.folders || []).map(f => h('option', {value: f, textContent: f})), h('option', {value: '\n', textContent: 'New folder…'}));
-  showFolder();
+  await getMine(); showFolder();
 }
 function showFolder() {
   $('s_webrow').hidden = !folders?.web; $('s_folder').value = opts.folder || ''; $('s_where').hidden = !opts.folder;
   $('s_where').textContent = opts.folder ? `Put files in ${folders.base}/${opts.folder}. The workers can read them by themselves. You approve every change they want to make, and they cannot reach anything else.` + (folders.no_programs ? ` They cannot run programs: ${folders.no_programs}` : programs() ? ' Programs run on a copy of the folder, without internet, without asking you each time.' : '') : '';
   $('s_progrow').hidden = !opts.folder || !!folders.no_programs;
-  keep();
+  showMine(); keep();
 }
 $('s_folder').onchange = async () => {
-  if ($('s_folder').value !== '\n') { opts.folder = $('s_folder').value; if (opts.folder && $('s_web').checked) { $('s_web').checked = false; toast('The web is off now. A swarm can use files or the web, not both.'); } return showFolder(); }
+  if ($('s_folder').value !== '\n') { opts.folder = ''; if ($('s_folder').value) noMine(); opts.folder = $('s_folder').value; if (opts.folder && $('s_web').checked) { $('s_web').checked = false; toast('The web is off now. A swarm can use files or the web, not both.'); } return showFolder(); }
   const name = prompt('Name of the new folder');
-  if (name) { const d = await post('/swarm/folders', {name}); if (d.name) { opts.folder = d.name; $('s_web').checked = false; } else toast(d.error); }
+  if (name) { const d = await post('/swarm/folders', {name}); if (d.name) { noMine(); opts.folder = d.name; $('s_web').checked = false; } else toast(d.error); }
   getFolders();
 };
 // One card for each change that waits. Everything the worker wrote is only ever shown as text.
@@ -1695,10 +1718,10 @@ const runApi = (path, opt) => api(path, opt, '/swarm/runs');
 const HOW = {'': 'side by side', 1: 'one at a time', build: 'building on each other'};
 const when = t => new Date(t * 1000).toLocaleString([], {dateStyle: 'medium', timeStyle: 'short'});
 const took = a => a.seconds == null ? '' : `${a.seconds} s` + (a.planned ? ' without planning' : '');
-const summary = a => [a.models?.join(' and '), `${a.workers} worker${a.workers === 1 ? '' : 's'}, ${HOW[a.turn] || ''}`, a.review ? 'with review' : 'no review', a.web && 'with web', took(a), a.state !== 'Done' && a.state].filter(Boolean).join(' · ');
+const summary = a => [a.models?.join(' and '), `${a.workers} worker${a.workers === 1 ? '' : 's'}, ${HOW[a.turn] || ''}`, a.review ? 'with review' : 'no review', a.web && 'with web', a.mine && 'with own tools', took(a), a.state !== 'Done' && a.state].filter(Boolean).join(' · ');
 async function saveRun(started, planned, models) {
   if (!Object.entries(sw.agents).some(([k, a]) => k !== 'plan' && a.text)) return;
-  const about = {models, workers: sw.tasks.length, turn: sw.set.turn, review: sw.set.review, think: sw.set.think, folder: sw.set.folder, programs: sw.set.programs, web: sw.set.web, planned, started,
+  const about = {models, workers: sw.tasks.length, turn: sw.set.turn, review: sw.set.review, think: sw.set.think, folder: sw.set.folder, programs: sw.set.programs, web: sw.set.web, mine: !!sw.set.mine?.length, planned, started,
     seconds: sw.end?.seconds ?? null, tokens: sw.end?.tokens ?? null, state: sw.end ? 'Done' : sw.error === 'Stopped.' ? 'Stopped' : 'Failed'};
   const body = {title: sw.job.replace(/\s+/g, ' ').slice(0, 120), about, set: sw.set, job: sw.job, model: sw.model, team: sw.team, tasks: sw.tasks, note: sw.note, error: sw.error, end: sw.end, agents: plainAgents()};
   try { await runApi('/' + newId(), {method: 'PUT', body: JSON.stringify(body)}); } catch (e) { return toast('This run is not saved: ' + e.message); }
@@ -1745,7 +1768,8 @@ async function reuseRun(r) {
   $('s_job').value = r.job; $('s_n').value = s.n; $('s_turn').value = s.turn; $('s_review').checked = s.review; $('s_think').checked = s.think; $('s_prog').checked = !!s.programs; $('s_web').checked = !!s.web;
   if (stats.models.some(m => m.name === s.model)) { picked = s.model; store('studio.model', picked); } else toast(`${s.model} is not installed any more. Choose another model.`);
   if (s.folder && !folders?.folders?.includes(s.folder)) toast(`The folder ${s.folder} is gone. No folder is chosen.`);
-  opts.folder = folders?.folders?.includes(s.folder) ? s.folder : '';
+  opts.folder = folders?.folders?.includes(s.folder) ? s.folder : ''; opts.mine = s.mine || [];
+  if (opts.mine.length && onMine().length < opts.mine.length) toast('Some tools of this run are not in Studio any more.');
   if (teams && r.team) {
     const same = t && JSON.stringify(t) === JSON.stringify(r.team), plain = JSON.stringify(r.team) === JSON.stringify(blankTeam());
     pickTeam(same ? t.name : '');
@@ -1895,6 +1919,7 @@ function renderSwarm() {
   if (sw.asking) out.push(planEditor());
   else {
     if (sw.end?.changes?.length) out.push(h('h2', {textContent: 'Files'}), ...sw.end.changes.map(c => h('div', {}, h('span', {className: 'mono', textContent: c.path}), h('span', {className: 'tag' + (c.result === 'saved' ? ' ok' : ''), textContent: c.result}))));
+    if (sw.end?.calls?.length) out.push(h('h2', {textContent: 'Calls of your tools'}), ...sw.end.calls.map(c => h('div', {style: 'overflow-wrap:anywhere'}, seen_(c.what), ' ', h('span', {className: 'mono muted', textContent: c.given === '{}' ? '' : seen_(c.given)}), h('span', {className: 'tag' + (c.wrong ? '' : ' ok'), textContent: !c.wrong ? 'done' : c.wrong.startsWith('declined') ? 'declined' : 'failed'}))));
     if (sw.end?.open?.length) out.push(h('h2', {textContent: 'Not finished, or to check'}), h('p', {className: 'muted', textContent: 'Checked by the program itself. Trust this more than the answer below.'}), ...sw.end.open.map(o => h('div', {className: 'note bad', textContent: `${o.part}: ${o.text}`})));
     if (f) {
       const body = h('div', {className: 'body'}), st = h('span', {className: 'st'});
@@ -1929,6 +1954,8 @@ function swarmEvent(e) {
     else if (e.type === 'fresh') { a.text = ''; a.calling = ''; a.read = null; }
     else if (e.type === 'tool') (a.did ||= []).push(e.text);
     else if (e.type === 'change') { a.asking = true; askChange(e); }
+    else if (e.type === 'ask') { a.asking = true; const box = askTool(e, seen_(sw.tasks[e.id]?.title || 'A worker')); box.dataset.key = e.key; box.dataset.tool = 1; $('s_ask').append(box); if (tab !== 'swarm') toast('The swarm waits for your OK to use a tool.'); }
+    else if (e.type === 'answered' && [...$('s_ask').children].some(b => b.dataset.key === e.key && b.dataset.tool)) { a.asking = false; [...$('s_ask').children].find(b => b.dataset.key === e.key).remove(); }
     else if (e.type === 'answered') { a.asking = false; const box = [...$('s_ask').children].find(b => b.dataset.key === e.key), path = box?.querySelector('b').textContent || ''; box?.remove();
       (a.did ||= []).push(e.result === 'failed' ? `Not saved: ${e.error}` : `${e.result === 'saved' ? 'Saved' : 'Declined'}: ${path}`); }
     else if (e.type === 'thinking') a.thinking = true;
@@ -1949,6 +1976,7 @@ async function runSwarm(tasks = null) {
   if (list.some(m => m.engine !== 'llama.cpp')) return toast('A swarm needs compressed (GGUF) models.');
   if (team?.roles.some(r => !r.name.trim())) return toast('Give every role a name, or remove it.');
   if (opts.folder) { const w = (team?.roles.length ? team.roles : [team?.worker || noRole()]).map(r => r.model || picked), no = list.find(m => w.includes(m.name) && !m.can_use_tools); if (no) return toast(`${no.name} was not made to use tools, so it cannot work with files.`); }
+  if (onMine().length) { const w = (team?.roles.length ? team.roles : [team?.worker || noRole()]).map(r => r.model || picked), no = list.find(m => w.includes(m.name) && !m.can_use_tools); if (no) return toast(`${no.name} was not made to use tools.`); }
   if (onWeb()) { const w = [...(team?.roles.length ? team.roles : [team?.worker || noRole()]), ...($('s_review').checked && team ? [team.reviewer] : [])].map(r => r.model || picked), no = list.find(m => w.includes(m.name) && !canWeb(m)); if (no) return toast(`${no.name} was not made to use tools, so it cannot use the web.`); }
   if (!list.every(m => m.loaded)) {
     if (stats.loading) return toast(`${stats.loading.name} is still loading.`);
@@ -1958,13 +1986,13 @@ async function runSwarm(tasks = null) {
   }
   const only = !tasks && $('s_check').checked, ctl = new AbortController();
   Object.assign(sw, {ctl, job, model: names.length === 1 ? names[0] : team.checker.model || picked, team: structuredClone(team), tasks: tasks || [], agents: tasks ? {} : {plan: fresh()}, asking: false, note: '', error: '', end: null, opened: null, compare: null,
-    set: {model: picked || names[0], n: +$('s_n').value, turn: $('s_turn').value, review: $('s_review').checked, think: $('s_think').checked, folder: opts.folder || '', programs: programs(), web: onWeb()}});
+    set: {model: picked || names[0], n: +$('s_n').value, turn: $('s_turn').value, review: $('s_review').checked, think: $('s_think').checked, folder: opts.folder || '', programs: programs(), web: onWeb(), mine: onMine()}});
   const started = Date.now() / 1000;
   renderSwarm();
   let last = '';
   try {
     const r = await fetch('/swarm', {method: 'POST', signal: ctl.signal, headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({model: picked || names[0], team, folder: opts.folder || '', programs: programs(), web: onWeb(), in_turn: !!$('s_turn').value, build: $('s_turn').value === 'build', job, workers: tasks ? 8 : +$('s_n').value, tasks, plan_only: only, thinking: $('s_think').checked, review: $('s_review').checked})});
+      body: JSON.stringify({model: picked || names[0], team, folder: opts.folder || '', programs: programs(), web: onWeb(), own_tools: onMine(), in_turn: !!$('s_turn').value, build: $('s_turn').value === 'build', job, workers: tasks ? 8 : +$('s_n').value, tasks, plan_only: only, thinking: $('s_think').checked, review: $('s_review').checked})});
     if (!r.ok) throw new Error((await r.json().catch(() => ({}))).detail || r.statusText);
     const rd = r.body.getReader(), dec = new TextDecoder(); let buf = '';
     for (;;) {

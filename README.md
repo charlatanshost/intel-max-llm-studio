@@ -126,6 +126,8 @@ that off for single tools you trust. If a tool's description changes, you are as
 Studio cannot check it. It needs a model marked "Tools". Servers that need a login in the browser (OAuth) do not work yet.
 A program is added by its command, or by the JSON block from its instructions. **It can do anything your account can**, and Studio cannot limit that, so it
 shows the exact command before it starts anything. Only the account that Studio runs as, or someone logged in with the password, can add and use programs.
+The workers of a swarm can use your tools too: choose them on the **Swarm** page under **Your own tools**. You are asked before each call there as well, and the
+result lists every call that was made, declined or failed. A swarm uses files, the web or your tools, one at a time.
 
 **Security:** by default only the computer it runs on can use Studio. Under Settings you can set a password,
 turn it on and off, and reset it. It can also ask on this computer, for every account on it. To use Studio from a phone or another

@@ -2063,6 +2063,7 @@ class SwarmRequest(BaseModel):
     build: bool = False                 # and each sees the results before its own
     folder: str = ""                    # the workers may use the files in it, see swarm_files.py
     programs: bool = False              # and run programs on a copy of it, see sandbox.py
+    own_tools: list[str] = Field(default=[], max_length=own_tools.MOST_SERVERS)     # the workers may use these, see own_tools.py
     web: StrictBool = False             # the workers and the reviewer may use the web, see web.py
 
 
@@ -2077,7 +2078,7 @@ class Answer(BaseModel):
 
 @app.get("/swarm/folders")
 def swarm_folders():
-    return {"base": str(swarm_files.BASE), "folders": swarm_files.folders(), "no_programs": sandbox.problem(), "web": True}
+    return {"base": str(swarm_files.BASE), "folders": swarm_files.folders(), "no_programs": sandbox.problem(), "web": True, "own_tools": True}
 
 
 @app.post("/swarm/folders")
@@ -2234,7 +2235,7 @@ def delete_team(name: str):
 
 
 @app.post("/swarm")
-def run_swarm(req: SwarmRequest):
+def run_swarm(req: SwarmRequest, request: Request):
     """Several agents on one job (swarm.py). The events of all of them share one connection."""
     found, team = discover(), swarm.clean_team(req.team)
     wanted = swarm.models_of(team, req.model, 1 if req.in_turn or req.build else max(1, min(swarm.MOST, req.workers)), req.review)
@@ -2266,6 +2267,19 @@ def run_swarm(req: SwarmRequest):
                 raise HTTPException(status_code=400, detail=f"{name} was not made to use tools, so it cannot use the web")
         if web.settings()["service"] == "off":
             raise HTTPException(status_code=400, detail="Choose a search service under Settings first")
+    mine = None
+    if req.own_tools:
+        _chat_owner(request)
+        if files or req.web:
+            raise HTTPException(status_code=400, detail="Your own tools work without files and without the web, so that nothing private from one ends up in another")
+        if any(_known_tools(own_tools.is_program, t) for t in req.own_tools) and not _program_user(request):
+            raise HTTPException(status_code=403, detail=f"{PROGRAMS_FOR} Turn those tools off for this swarm")
+        for name in {r["model"] or req.model for r in [*team["roles"], team["worker"]]}:
+            if not facts[name].get("can_use_tools"):
+                raise HTTPException(status_code=400, detail=f"{name} was not made to use tools")
+        mine = _known_tools(own_tools.Reader, req.own_tools, _approvals, lambda text: count(text), 0)       # swarm.run knows the length of the chats
+        if not mine.by:
+            raise HTTPException(status_code=400, detail="Every tool chosen for this swarm is turned off. Turn some on under Tools")
     engines = get_models(wanted)
 
     def can_choose(name):
@@ -2321,7 +2335,7 @@ def run_swarm(req: SwarmRequest):
         it = swarm.run(req.job, req.workers, contexts.get(req.model) or min(contexts.values()), ask,
                        count, req.tasks, req.plan_only,
                        req.thinking or not all(map(can_choose, engines)), req.review, team, contexts, req.in_turn, files, _approvals, req.build,
-                       sandbox.run if req.programs else None, web.Browser(count) if req.web else None)
+                       sandbox.run if req.programs else None, web.Browser(count) if req.web else None, mine)
         try:
             async for event in iterate_in_threadpool(it):
                 if event["type"] in ("failed", "error"):

@@ -55,6 +55,11 @@ class NoKey(Failed):
     pass
 
 
+class Declined(Failed):
+    """The user said no to a call. `note` is what they want instead."""
+    note = ""
+
+
 # ---------- talking to a server ----------
 def _origin(url: str) -> tuple:
     p = urlsplit(url)
@@ -559,12 +564,14 @@ REMINDER = "\n\n(If a tool can look this up or do it, call it first. Without a t
 
 
 class Reader:
-    """What web.converse needs: tools, begin, step, permission and use."""
+    """What web.converse needs: tools, begin, step, permission and use. The workers of a swarm share one, so a server or program
+    gets one call at a time."""
     rounds = 12
     enough = "You cannot use tools any more now."
 
     def __init__(self, chosen: list[str], approvals, count, context: int):
         self.approvals, self.count, self.context, self.lines, self.by = approvals, count, context, {}, {}
+        self.closed, self._lock, self._busy = False, threading.Lock(), {}
         servers = _saved()
         for s in (_find(servers, c) for c in dict.fromkeys(chosen)):
             for t in s["tools"]:
@@ -577,12 +584,17 @@ class Reader:
                     self.by[name] = (s, t)
         self.tools = [_function(name, t) for name, (_, t) in self.by.items()]
 
-    def begin(self, messages: list[dict]) -> None:
+    def size(self, context: int) -> int:
+        """The tokens the descriptions take. Fails if that is too much for a chat of this length."""
         if not self.by:
             raise Failed("Every tool chosen for this chat is turned off. Turn some on under Tools")
         size = self.count(json.dumps(self.tools))
-        if size > self.context // 3:
-            raise Failed(f"The descriptions of these {len(self.tools)} tools take {size:,} tokens, too much for this chat's {self.context:,}. Turn some off under Tools")
+        if size > context // 3:
+            raise Failed(f"The descriptions of these {len(self.tools)} tools take {size:,} tokens, too much for a chat of {context:,}. Turn some off under Tools")
+        return size
+
+    def begin(self, messages: list[dict]) -> None:
+        self.size(self.context)
         if messages and messages[0]["role"] == "system":
             messages[0]["content"] = f"{messages[0]['content']}\n\n{RULES}"
         else:
@@ -614,12 +626,34 @@ class Reader:
                 self.approvals.drop(key)
             approved, note = answer
             if not approved:
-                raise Failed("nothing was done, because the user declined this call" + (f" and says: {note}" if note else ". Do not try it again"))
+                no = Declined("nothing was done, because the user declined this call" + (f" and says: {note}" if note else ". Do not try it again"))
+                no.note = note
+                raise no
         yield "web", {**step, "state": "running"}
 
     def use(self, name: str, args: dict, room: int) -> tuple[str, str]:
         s, t = self.by[name]
-        line = self.lines.get(s["id"]) or self.lines.setdefault(s["id"], _connect(s))
+        with self._lock:
+            busy = self._busy.setdefault(s["id"], threading.Lock())
+        with busy:
+            return self._use(s, t, args, room)
+
+    def _line(self, s: dict):
+        """The connection for this answer. None is opened or kept once the answer has ended."""
+        if self.closed:
+            raise Failed("the answer was stopped")
+        if not (line := self.lines.get(s["id"])):
+            line = _connect(s)
+            with self._lock:
+                if not self.closed:
+                    self.lines[s["id"]] = line
+                    return line
+            line.close()
+            raise Failed("the answer was stopped")
+        return line
+
+    def _use(self, s: dict, t: dict, args: dict, room: int) -> tuple[str, str]:
+        line = self._line(s)
         heads = {f"Mcp-Param-{h}": _plain(args[k]) for k, h in t.get("heads", {}).items() if args.get(k) is not None}
         try:
             got = line.ask("tools/call", {"name": t["name"], "arguments": args}, CALL, heads)
@@ -627,7 +661,8 @@ class Reader:
             raise
         except Failed:
             if s.get("command"):                # it ended or hangs, so the next call starts it again
-                self.lines.pop(s["id"]).close()
+                if self.lines.pop(s["id"], None):
+                    line.close()
             raise
         if got.get("resultType", "complete") != "complete":
             raise Failed("this tool asks for more information in a way that Studio does not support")
@@ -637,7 +672,10 @@ class Reader:
         return _shorten(text, room, self.count), text[:KEPT] + ("\n(The rest is not shown.)" if len(text) > KEPT else "")
 
     def close(self) -> None:
-        for line in self.lines.values():
+        with self._lock:
+            self.closed, lines = True, list(self.lines.values())
+            self.lines.clear()
+        for line in lines:
             line.close()
 
 

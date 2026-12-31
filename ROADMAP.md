@@ -32,7 +32,7 @@ The aim stays the same: run models as their authors designed them, as fast as a 
 - [x] Finding passages by meaning too, with a small second model
 - [x] Your own tools in chats, through MCP: add a server by its web address, and approve each call. Tested with Qwen4 on the Max
 - [x] Your own tools that run as programs on this computer, with a clear warning, since they can do anything your account can. Tested with Qwen4 on the Max
-- [ ] Your own tools for swarm workers
+- [x] Your own tools for swarm workers, with every call in the result. Tested with Qwen4 on the Max
 - [x] A plain health check on the Card page, and which programs use the card and how much of its memory
 - [x] A problem report in one click: the card, versions, how the computer's last runs ended, and recent errors, without private details
 - [ ] A "Test my card" button that runs Intel's diagnostics (`xpu-smi diag`)

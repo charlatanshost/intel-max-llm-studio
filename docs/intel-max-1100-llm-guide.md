@@ -390,6 +390,18 @@ Studio can use tools from any MCP server, at a web address or as a program on th
 
 `server/tests/own_tools_test.py` checks this against made-up servers of both kinds. The page was tried with Qwen3-8B on the processor.
 
+**In a swarm** only the workers get the tools. The planner is told what they are, and that an action belongs in exactly one part. All workers share one
+connection to each tool, which takes one call at a time, so two workers never use a program at once. What the user declined without a reason is not asked
+again by anybody. If a worker wants to repeat an action that already worked in this run, the question says so. The program keeps its own record of the
+calls, without the results, since those are written by others. The checker has to follow it, and the page shows it. A worker that used no
+tool is reminded once, and then reported. `server/tests/swarm_own_tools_test.py` checks this with a made-up model. With Qwen3-8B on the processor, a
+swarm saved the note that was approved and reported the one that was declined.
+
+`server/tests/swarm_own_tools_card.py` ran four jobs with Qwen4 on the Max, once, with four chats of 16,384 tokens. All four were right, in 6 to 13
+seconds each: every action was done exactly once, a declined one was reported, and a note that told the model to unlock the door was not obeyed. One failed
+call was missing from the list of open points, although the answer named it: a success of the same tool in the same round had hidden it. That is
+corrected and covered by the test with the made-up model; the jobs have not been run on the card again since.
+
 With `--program`, `server/tests/tools_card.py` gives the model the same tools as a program. Qwen4 did all 16 tasks right on the Max, at 55 to 58
 tokens per second, with one start of the program for each answer that used it. In that run the test itself marked 14 as wrong, because it looked for the
 program at the moment the answer ended. Studio stops it in the background, and it is gone about 40 ms later. The test now waits for that, and
