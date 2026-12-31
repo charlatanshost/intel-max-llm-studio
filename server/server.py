@@ -51,6 +51,7 @@ import documents
 import downloads
 import full_models
 import gguf_engine
+import gguf_file
 import memory_plan
 import turns
 import older_engine
@@ -1546,6 +1547,17 @@ _downloads.find(INCOMING, _finish_gguf)
 _downloads.find(MODELS_DIR, _finish_full)
 
 
+def _odd_formats(repo: str, files: list[str]) -> list[int]:
+    """Formats in this version that the engine cannot read, from the start of its first and last file."""
+    used = set()
+    for name in dict.fromkeys((files[0], files[-1])):
+        try:
+            used |= gguf_file.remote(*downloads._address(repo, name, "main"))
+        except Exception:                                        # noqa: BLE001
+            pass                            # the download says what is wrong, and loading checks again
+    return gguf_file.unknown(used)
+
+
 @app.post("/admin/install")
 def admin_install(repo: str, version: str = ""):
     """Download a Hugging Face model. version is the first file of a GGUF version. A model that can
@@ -1567,6 +1579,9 @@ def admin_install(repo: str, version: str = ""):
             return {"ok": False, "error": "this version is already installed"}
         note = {"repo": repo, "wanted": [], "size": 0}
         if not v["installed"]:
+            if odd := _odd_formats(repo, v["files"]):
+                other = next((x["label"] for x in r["versions"] if not x["problem"] and x is not v), None)
+                return {"ok": False, "error": f"{gguf_file.problem(version, odd)}. " + (f"Try {other} instead" if other else "This model cannot run here")}
             note.update(wanted=v["files"], size=v["size"])
         if see:
             note.update(wanted=[*note["wanted"], see["file"]], size=note["size"] + see["size"],

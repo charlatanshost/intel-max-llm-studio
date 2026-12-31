@@ -19,12 +19,12 @@ import math
 import os
 import re
 import socket
-import struct
 import subprocess
 import time
 from pathlib import Path
 
 import catalog
+import gguf_file
 import memory_plan
 import pictures
 
@@ -123,47 +123,27 @@ def describe(path: Path) -> dict:
     key = (str(path), st.st_mtime_ns, st.st_size)
     if key not in _info_cache:
         try:
-            meta = _header(path)
+            meta, used = {}, set()
+            for p in parts(path):
+                with open(p, "rb") as f:
+                    facts, more = gguf_file.read(f)
+                meta, used = meta or facts, used | more
         except Exception:                                        # noqa: BLE001
-            meta = {}
+            pass                            # what was read so far still counts
+        odd = gguf_file.unknown(used)
         arch = meta.get("general.architecture")
         _info_cache[key] = {
             "arch": arch,
             "context": meta.get(f"{arch}.context_length"),
             "layers": meta.get(f"{arch}.block_count"),
             "custom_code": False,
+            "problem": f"{gguf_file.problem(path.name, odd)}. Look for another version of this model" if odd else None,
             "can_toggle_thinking": any(
                 k in str(meta.get("tokenizer.chat_template", ""))
                 for k in ("enable_thinking", "reasoning_effort")),
             "can_use_tools": "tools" in str(meta.get("tokenizer.chat_template", "")),
         }
     return dict(_info_cache[key])
-
-
-def _header(path: Path) -> dict:
-    sizes = {0: "B", 1: "b", 2: "H", 3: "h", 4: "I", 5: "i", 6: "f",
-             7: "?", 10: "Q", 11: "q", 12: "d"}
-    with open(path, "rb") as f:
-        def num(fmt):
-            return struct.unpack("<" + fmt, f.read(struct.calcsize("<" + fmt)))[0]
-
-        def value(kind):
-            if kind == 8:
-                return f.read(num("Q")).decode("utf-8", "replace")
-            if kind == 9:
-                inner, count = num("I"), num("Q")
-                if inner in sizes:
-                    f.seek(count * struct.calcsize("<" + sizes[inner]), 1)
-                else:
-                    for _ in range(count):
-                        value(inner)
-                return None
-            return num(sizes[kind])
-
-        if f.read(4) != b"GGUF":
-            raise ValueError("not a GGUF file")
-        num("I"), num("Q")
-        return {value(8): value(num("I")) for _ in range(num("Q"))}
 
 
 class _InklingThoughts:
@@ -219,6 +199,8 @@ class Engine:
         self.chats = max(1, chats)              # answered at once
         facts = describe(path)
         self.arch = facts["arch"]
+        if facts["problem"]:
+            raise RuntimeError(facts["problem"])
         with socket.socket() as s:
             s.bind(("127.0.0.1", 0))
             self.port = s.getsockname()[1]

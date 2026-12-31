@@ -10,6 +10,7 @@ llama.cpp's llama-fit-params does the arithmetic. It reads the model's header an
 
 import json
 import os
+import re
 import shlex
 import subprocess
 from pathlib import Path
@@ -182,6 +183,9 @@ def runner(binary: Path, model: Path, setvars: str, env: dict):
                             str(binary), "-m", str(model), "-np", "1", *args],
                            capture_output=True, text=True, timeout=60, env=env)
         if r.returncode:
-            raise RuntimeError("the memory planner failed: " + " ".join(r.stderr.split()[-30:])[:300])
+            # A crash prints a debugger's report around the one line that says why.
+            said = [x for x in r.stderr.splitlines() if re.search(r"what\(\):|\berror\b|invalid|unsupported|failed to", x, re.I)
+                    and not re.search(r"gdb|debuginfo|bug report|No such file", x)]
+            raise RuntimeError("the memory planner failed: " + " ".join(" ".join(said[:3] or [r.stderr[-300:]]).split())[:300])
         return r.stdout
     return run

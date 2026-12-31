@@ -13,6 +13,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import full_models
+import gguf_file
 
 # Popular models that the engine supports and that fit a 48 GB card, chosen 2026-12-29 by
 # downloads. TESTED ones have been run on a Max 1100 by this project; the others have not.
@@ -169,7 +170,10 @@ def describe(m, vram: int, disk: int, transformers_arches, system: int = 0) -> d
         for v in out["versions"]:
             over = v["size"] + HEADROOM - vram if vram else 0
             v["spill"] = max(0, over)       # goes in system memory, if the owner allows that much
-            v["problem"] = ("Too large for this card" if over > system
+            # By name, which is all the list has. The file itself is looked at before a download.
+            v["odd"] = bool(gguf_file.odd_name(v["files"][0]))
+            v["problem"] = (gguf_file.problem(v["files"][0]) if v["odd"]
+                            else "Too large for this card" if over > system
                             else "Not enough free disk space" if v["size"] > disk else None)
         if not out["versions"]:
             out["problem"] = "No complete GGUF model in this repository"
@@ -178,7 +182,7 @@ def describe(m, vram: int, disk: int, transformers_arches, system: int = 0) -> d
         elif known and arch not in known:
             out["problem"] = f"Model type {arch} is not supported by the engine"
         elif all(v["problem"] for v in out["versions"]):
-            out["problem"] = out["versions"][0]["problem"]
+            out["problem"] = next((v for v in out["versions"] if not v["odd"]), out["versions"][0])["problem"]
         out["size"] = min((v["size"] for v in out["versions"]), default=0)
     else:
         st = m.safetensors

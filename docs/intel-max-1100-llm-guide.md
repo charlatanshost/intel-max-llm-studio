@@ -368,6 +368,19 @@ Times vary from run to run: a later run of the question in other words took 7.5 
 
 In one run the model used up its lookups and then wrote one more tool call as its answer. Studio now drops such an answer and asks once more.
 
+### Files the engine cannot read
+
+A GGUF file names its model type and the number format of every weight. Some makers use formats of their own, which only their changed llama.cpp
+reads. Studio first checked only the type and the size, so it offered Ternary Bonsai 2.5 27B in the format `PTQ1_0` and failed when loading it. Now
+(`server/gguf_file.py`) such versions are marked by their name in the list, the start of the file is read on Hugging Face before a download (about 4
+seconds), and installed files are checked before loading. The known formats come from the engine's own source. `Q2_0`, which the makers offer for the
+standard llama.cpp, passes this check. `server/tests/gguf_file_test.py` covers this.
+
+`server/tests/new_model_card.py` takes a first look at a new model. Ternary Bonsai 2.5 27B as `Q2_0` gave the right answer to all 10 questions on the
+Max, once: facts, a sum, code, a tool call, a code word in a prompt of 9,396 tokens and a picture. The seven that also ran on the processor started with the same words.
+It is slow for its 7.7 GB: 12.6 tokens per second in replies and 357 in the long prompt (the processor alone gave 6.2 in replies). The engine has no fast
+Intel kernel (ESIMD) for `Q2_0`, which is the likely reason, but we have not profiled it.
+
 ### People's own tools
 
 Studio can use tools from any MCP server, at a web address or as a program on the computer (`server/own_tools.py`). It is the same loop as for web search, with these differences:
