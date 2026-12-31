@@ -1620,6 +1620,128 @@ index 3062341..b4f0a79 100644
 +                                           ggml_sycl_mmid_shared & shared, dpct::queue_ptr stream);
  
  #endif // GGML_SYCL_FUSED_GEMM_HPP
+diff --git a/ggml/src/ggml-sycl/gated_delta_net.cpp b/ggml/src/ggml-sycl/gated_delta_net.cpp
+index a3873b5..bca1c6a 100644
+--- a/ggml/src/ggml-sycl/gated_delta_net.cpp
++++ b/ggml/src/ggml-sycl/gated_delta_net.cpp
+@@ -8,6 +8,12 @@
+ #ifdef GGML_SYCL_DMMV_HAS_ESIMD
+ #    include <sycl/ext/intel/esimd.hpp>
+ 
++// A thread runs GDN_COLS state columns: with one, the 4096 threads of 32 heads do not fit on a Max 1100 at once and the
++// whole prompt takes two rounds. It loads the inputs of GDN_TOKENS tokens together, so that the loads overlap.
++// More of either was slower.
++static constexpr int GDN_COLS   = 2;
++static constexpr int GDN_TOKENS = 2;
++
+ static void launch_gated_delta_net_esimd(const float *   q,
+                                          const float *   k,
+                                          const float *   v,
+@@ -38,40 +44,81 @@ static void launch_gated_delta_net_esimd(const float *   q,
+                                          int             K,
+                                          dpct::queue_ptr stream) {
+     constexpr int S_v = 128;
++    constexpr int C   = GDN_COLS;
++    constexpr int TB  = GDN_TOKENS;
++    static_assert(S_v / C % 16 == 0);
+     stream->parallel_for(
+-        sycl::nd_range<3>(sycl::range<3>((size_t) n_seqs, (size_t) H, S_v), sycl::range<3>(1, 1, 16)),
++        sycl::nd_range<3>(sycl::range<3>((size_t) n_seqs, (size_t) H, S_v / C), sycl::range<3>(1, 1, 16)),
+         [=](sycl::nd_item<3> it) [[intel::sycl_explicit_simd]] {
+             using namespace sycl::ext::intel::esimd;
+-            const int col      = it.get_global_id(2);
++            const int col      = (int) it.get_global_id(2) * C;
+             const int h_idx    = it.get_group(1);
+             const int sequence = it.get_group(0);
+             const int iq1      = h_idx % (int) neqk1;
+             const int iq3      = sequence / (int) rq3;
++            const int n_tok    = n_tokens;
++
++            const int64_t head      = sequence * H + h_idx;
++            float *       state_col = state + head * S_v * S_v + col * S_v;
++            float *       attn      = dst + (sequence * n_tokens * H + h_idx) * S_v + col;
++
++            const float * q_h = q + iq3 * sq3 + iq1 * sq1;
++            const float * k_h = k + iq3 * sk3 + iq1 * sk1;
++            const float * v_h = v + sequence * sv3 + h_idx * sv1 + col;
++            const float * g_h = g + sequence * sb3 + h_idx * sb1;
++            const float * b_h = beta + sequence * sb3 + h_idx * sb1;
++
++            simd<float, S_v> s[C];
++#pragma unroll
++            for (int c = 0; c < C; ++c) {
++                s[c] = block_load<float, S_v>(curr_state + head * S_v * S_v + (col + c) * S_v);
++            }
++
++            // one token, its inputs are in registers
++            auto step = [&](int t, simd<float, S_v> q_t, simd<float, S_v> k_t, simd<float, C> v_t, float g_val,
++                            float beta_val) SYCL_ESIMD_FUNCTION {
++                simd<float, C> out;
++#pragma unroll
++                for (int c = 0; c < C; ++c) {
++                    // kv = S^T k, delta = (v - g kv) beta, S = g S + k delta, attn = S^T q
++                    const float kv    = reduce<float>(s[c] * k_t, std::plus<>());
++                    const float delta = ((float) v_t[c] - g_val * kv) * beta_val;
++                    s[c]              = g_val * s[c] + k_t * delta;
++                    out[c]            = reduce<float>(s[c] * q_t, std::plus<>()) * scale;
++                }
++                block_store<float, C>(attn + (int64_t) t * S_v * H, out, element_aligned_tag{});
+ 
+-            const int64_t    head      = sequence * H + h_idx;
+-            simd<float, S_v> s         = block_load<float, S_v>(curr_state + head * S_v * S_v + col * S_v);
+-            float *          state_col = state + head * S_v * S_v + col * S_v;
+-            float *          attn      = dst + (sequence * n_tokens * H + h_idx) * S_v + col;
+-
+-            for (int t = 0; t < n_tokens; ++t) {
+-                const simd<float, S_v> q_t      = block_load<float, S_v>(q + iq3 * sq3 + t * sq2 + iq1 * sq1);
+-                const simd<float, S_v> k_t      = block_load<float, S_v>(k + iq3 * sk3 + t * sk2 + iq1 * sk1);
+-                const float            v_val    = v[sequence * sv3 + t * sv2 + h_idx * sv1 + col];
+-                const int64_t          gb       = sequence * sb3 + t * sb2 + h_idx * sb1;
+-                const float            g_val    = exp(g[gb]);
+-                const float            beta_val = beta[gb];
+-
+-                // kv = S^T k, delta = (v - g kv) beta, S = g S + k delta, attn = S^T q
+-                const float kv              = reduce<float>(s * k_t, std::plus<>());
+-                const float delta           = (v_val - g_val * kv) * beta_val;
+-                s                           = g_val * s + k_t * delta;
+-                attn[(int64_t) t * S_v * H] = reduce<float>(s * q_t, std::plus<>()) * scale;
+-
+-                const int slot = (int) n_tokens - 1 - t;
++                const int slot = n_tok - 1 - t;
+                 if (slot < K) {
+-                    block_store<float, S_v>(state_col + slot * state_slot_stride, s);
++#pragma unroll
++                    for (int c = 0; c < C; ++c) {
++                        block_store<float, S_v>(state_col + c * S_v + slot * state_slot_stride, s[c]);
++                    }
++                }
++            };
++
++            int t = 0;
++            for (; t + TB <= n_tok; t += TB) {
++                simd<float, S_v> q_t[TB], k_t[TB];
++                simd<float, C>   v_t[TB];
++                float            g_t[TB], b_t[TB];
++#pragma unroll
++                for (int i = 0; i < TB; ++i) {
++                    q_t[i] = block_load<float, S_v>(q_h + (t + i) * sq2);
++                    k_t[i] = block_load<float, S_v>(k_h + (t + i) * sk2);
++                    v_t[i] = block_load<float, C>(v_h + (t + i) * sv2, element_aligned_tag{});
++                    g_t[i] = exp(g_h[(t + i) * sb2]);
++                    b_t[i] = b_h[(t + i) * sb2];
++                }
++#pragma unroll
++                for (int i = 0; i < TB; ++i) {
++                    step(t + i, q_t[i], k_t[i], v_t[i], g_t[i], b_t[i]);
+                 }
+             }
++            for (; t < n_tok; ++t) {
++                step(t, block_load<float, S_v>(q_h + t * sq2), block_load<float, S_v>(k_h + t * sk2),
++                     block_load<float, C>(v_h + t * sv2, element_aligned_tag{}), exp(g_h[t * sb2]), b_h[t * sb2]);
++            }
+         });
+ }
+ #endif
 diff --git a/ggml/src/ggml-sycl/gemm.hpp b/ggml/src/ggml-sycl/gemm.hpp
 index f6e153c..7ed8f27 100644
 --- a/ggml/src/ggml-sycl/gemm.hpp
@@ -5971,7 +6093,7 @@ index 0000000..59fe406
 +    res->t_logits = cur;
 +}
 diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
-index 7e6c63a..0bd57e5 100644
+index 7e6c63a..f7df027 100644
 --- a/tests/test-backend-ops.cpp
 +++ b/tests/test-backend-ops.cpp
 @@ -2663,26 +2663,27 @@ struct test_mul_mat_reorder_then_big_batch : public test_case {
@@ -6574,7 +6696,7 @@ index 7e6c63a..0bd57e5 100644
          }
      }
  
-@@ -15969,6 +16406,20 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+@@ -15969,8 +16406,29 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
      test_cases.emplace_back(new test_moe_reduce(63,   12, 33, true,  true, true));
      test_cases.emplace_back(new test_moe_reduce(2048, 15, 40, false, true));
      test_cases.emplace_back(new test_moe_reduce(2048, 16, 32, false, true));
@@ -6594,7 +6716,16 @@ index 7e6c63a..0bd57e5 100644
 +    test_cases.emplace_back(new test_attn_cache(128, 8, 3, 256, 5)); // several tokens
  
      test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 32, 128, 1, 1));
++    // S_v = 128 has its own SYCL kernel: odd and even token counts, several sequences, repeated and strided inputs
++    for (int64_t n_tokens : { 2, 3, 64, 65, 257 }) {
++        for (int64_t n_seqs : { 1, 3 }) {
++            test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 32, 128, n_tokens, n_seqs));
++            test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32,  4, 128, n_tokens, n_seqs, 2, true, false, false, true));
++        }
++    }
      for (bool keep : { true, false }) {
+         test_cases.emplace_back(new test_gated_delta_net_replay(4, 32,  4, 1, 1, false, 4, keep));
+         test_cases.emplace_back(new test_gated_delta_net_replay(4, 64,  2, 3, 3, false, 4, keep));
 diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
 index 78d385e..3fffc6b 100644
 --- a/tools/server/server-context.cpp

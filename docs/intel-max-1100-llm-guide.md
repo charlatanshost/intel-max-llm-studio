@@ -669,6 +669,27 @@ values per thread and small registers, 512 tokens took 430 instead of 470 us for
 This changes no maths, so the output has to be the same bits, and it is: all 57 million scores compared on Qwen4 and 46 million on
 Inkling. Reply speed did not change, and Qwen3-8B and Ouro, which have no experts, kept their speed.
 
+### Linear attention started more threads than the card has
+
+Most of Qwen4's layers use linear attention (gated delta net). Its kernel started one thread per state column: 128 columns for each of
+32 heads is 4,096 threads. The Max 1100 runs 3,584 at once, so the last 512 threads needed a second round, almost as long as the first,
+with most of the card idle.
+
+Each thread now works on two columns and loads the input of two tokens at a time. That makes 2,048 threads, which fit in one round.
+
+| Measured | Before | After |
+|---|---|---|
+| The kernel alone, 512 tokens of one chat | 863 us | 469 us |
+| The kernel alone, 128 tokens of each of four chats | 567 us | 341 us |
+| Qwen4-35B-A3B Q4_K_M, 2,048 tokens in a test program | 2,516 tok/s | 2,678 tok/s |
+| Qwen4-35B-A3B Q4_K_M, 9,167 tokens through the server | 2,219 tok/s | 2,342 tok/s |
+
+The output is the same bits as before, on all 57 million scores compared. Some variants we tried changed the last digits, because they
+computed the exponential in a different way, so we kept the original one. Reply speed did not change.
+
+When a kernel is slower than its work suggests, compare its thread count with what the card can run at once: 3,584 threads with 128
+registers each, or 1,792 with 256. Going slightly over can almost double the time.
+
 ### 64-bit division is very slow
 
 The Max has no hardware for 64-bit integer division, so it is emulated. In a SYCL kernel it is easy to write by accident, because
