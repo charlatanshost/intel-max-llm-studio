@@ -47,9 +47,10 @@ SETVARS = "/opt/intel/oneapi/setvars.sh"
 # full 65536 would need over 100 GB. This cap takes about 26 GB.
 CONTEXT_CAP = {"ouro": 16384}
 # Tokens of a long prompt read in one step, where it is not llama.cpp's 512. Every step can read nearly all
-# experts' weights again, so Qwen4 reads faster with fewer steps. A step needs working memory on the card, and
+# experts' weights again, so these read faster with fewer steps. A step needs working memory on the card, and
 # one that is too large has hung the driver: only add a model after measuring it. The first that fits is used.
-READ_STEP = {"qwen4exp": (2048, 1024)}
+# The fast expert multiply takes 64 tokens per expert on average: Inkling's 128 experts end at 1,024.
+READ_STEP = {"qwen4exp": (2048, 1024), "inkling2_loop": (1024,)}
 
 
 # Draft models: gguf/draft/<model name>.<type>.gguf is used with every model file whose

@@ -839,6 +839,19 @@ Through Studio, a prompt of 9,167 tokens was read at 2,854 instead of 2,389 tok/
 Reply speed did not change. The mean loss over 10,240 positions was 1.3658, 1.3678 and 1.3682. The differences are smaller than their standard
 error (0.003 to 0.004).
 
+Inkling 2 Mini Q8_0 has 128 experts, 8 per token:
+
+| Inkling 2 Mini Q8_0, reading in a test program | `-ub 512` | `-ub 1024` |
+|---|---|---|
+| One chat, 2,048 tokens | 1,787 tok/s | 2,057 tok/s |
+| Four chats, 512 tokens each | 1,797 tok/s | 2,090 tok/s |
+| One chat reads 2,045 tokens, three write | 1,664 tok/s | 1,902 tok/s |
+| One chat, 512 tokens | 1,915 tok/s | 1,903 tok/s |
+| Working memory on the card | 787 MiB | 1,584 MiB |
+
+Through Studio with its draft model, a prompt of 9,790 tokens was read at 1,612 instead of 1,455 tok/s, and one of 2,633 tokens at about 1,555
+instead of 1,375. With the larger step, 1.2 GB less of the card was free. The mean loss was 1.2154 and 1.2153.
+
 To do this by hand:
 
 - Set `GGML_SYCL_XMX_MAX_COLS` to the same number as `-ub`. The engine's limit on this card is 512, and wider ordinary multiplies leave the
@@ -849,8 +862,8 @@ To do this by hand:
 - The fast expert multiply takes up to 64 tokens per expert on average. With 8 experts per token that is 2,048 tokens per step for a model with
   256 experts, and 1,024 for one with 128.
 
-Studio does this for Qwen4 only, the one model we measured. It tries 2,048, then 1,024, and stays at 512 if neither fits with 4 GB of the card left
-free, or if part of the model is in system memory. A context length you chose is kept. An automatic one gets slightly shorter.
+Studio does this for the two models we measured. It tries 2,048 and then 1,024 for Qwen4, and 1,024 for Inkling. It stays at 512 if that does not
+fit with 4 GB of the card left free, or if part of the model is in system memory. A context length you chose is kept. An automatic one gets slightly shorter.
 
 ### Linear attention started more threads than the card has
 
