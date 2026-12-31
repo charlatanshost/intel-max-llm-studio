@@ -790,6 +790,38 @@ values per thread and small registers, 512 tokens took 430 instead of 470 us for
 This changes no maths, so the output has to be the same bits, and it is: all 57 million scores compared on Qwen4 and 46 million on
 Inkling. Reply speed did not change, and Qwen3-8B and Ouro, which have no experts, kept their speed.
 
+### Expert multiplies converted weights twice and multiplied empty columns
+
+Reading the machine code of the grouped multiply showed two kinds of wasted work:
+
+1. Weights went from 32-bit to half precision, back to 32-bit and then to BF16, the format the matrix units use here. They now go to BF16
+   directly, which also rounds once instead of twice.
+2. A tile holds 32 tokens of one expert. With 256 experts and 8 per token, an expert gets 16 of 512 tokens on average. Tiles with 16 or fewer
+   now skip the empty half.
+
+| Instructions per step of the loop | Before | After |
+|---|---|---|
+| IQ4_XS | 418 | 299 |
+| Q4_K | 471 | 325 |
+| Q5_K | 506 | 362 |
+| Q6_K | 531 | 405 |
+
+| Qwen4-35B-A3B Q4_K_M, reading in a test program | Before | After |
+|---|---|---|
+| One chat, 2,048 tokens | 2,670 tok/s | 2,728 tok/s |
+| One chat, 512 tokens | 2,670 tok/s | 2,746 tok/s |
+| One chat, 128 tokens | 1,462 tok/s | 1,547 tok/s |
+
+The gain is much smaller than the instruction counts suggest: these steps took 187 instead of 212 ms per 2,048 tokens. The likely reason is
+memory. Each 512 tokens read up to all 20.7 GB of expert weights again, as much as 443 GB/s over the whole step, and we have measured about 700 GB/s
+at best. Reading more tokens per step should therefore help more than a faster kernel, but we have not tried it.
+
+The mean loss over 10,240 positions was 1.36528 before and 1.36575 after. All 1,684 expert multiply cases of `test-backend-ops` match the processor.
+Reply speed did not change on Qwen4, Inkling 2 Mini, Qwen3-8B, Ouro or Ternary Bonsai.
+
+The machine code can be read without using the card: build one source file with `-fsycl-targets=spir64_gen` and `-device pvc`, with
+`IGC_ShaderDumpEnable=1` and `IGC_DumpToCustomDir` set.
+
 ### Linear attention started more threads than the card has
 
 Most of Qwen4's layers use linear attention (gated delta net). Its kernel started one thread per state column: 128 columns for each of
