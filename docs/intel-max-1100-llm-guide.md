@@ -979,6 +979,43 @@ Inkling 2 Mini, Qwen3-8B and Ouro, which have no such steps, stayed within about
 
 If a combined step exists but a model does not get faster, time the steps (`PROFILE 1` in the file named by `GGML_SYCL_CONTROL`) and check that it runs at all.
 
+### Stream mixing: more outputs per thread
+
+In the step timing, Qwen4's largest "normalizations" were really its stream mixing, 80 times per token. A combined step is listed under the name
+of its first part. Each mix reads 4.5 MB of weights in two dependent jobs. Kernels with block reads (`GGML_SYCL_HC_BLOCK`, 0 turns them off) were
+compared in a separate test:
+
+| One mix, both jobs | Before | After |
+|---|---|---|
+| 1 token | 25.6 us | 19.8 us |
+| 4 tokens | 35.7 us | 24.9 us |
+
+- **What helped** was more work per thread in the second job: 8 outputs for one token, 2 for four tokens. Both jobs use large registers.
+- **What did not help:** asking for all weights before the first sum, which had sped up the 2-bit multiply, changed little by itself. Fetching the
+  second job's weights into the cache during the first was often slower. Two empty jobs take 4.7 us.
+- **Query and key norms.** Linear attention normalizes two tensors of the same shape one after the other. They now run as one job
+  (`GGML_SYCL_FUSE_NORM_PAIR`), which gives the same numbers as before.
+
+| Same load, switches off and on | Before | After |
+|---|---|---|
+| Qwen4-35B-A3B Q4_K_M, 1 token | 16.13 ms | 15.79 ms |
+| Qwen4-35B-A3B Q4_K_M, 4 tokens at once | 24.28 ms | 23.59 ms |
+| Ternary Bonsai 2.5 27B Q2_0, 1 token | 22.82 ms | 22.70 ms |
+
+The new mixing adds in another order, so the last digits differ, and Qwen4 then words some replies differently. To tell rounding from a mistake,
+both versions were compared with the separate steps on the same text:
+
+| Compared with the separate steps | Before | After |
+|---|---|---|
+| Other best word, 1,024 tokens one at a time | 4.2% | 3.8% |
+| Other best word, 3,072 tokens in groups of 8 | 7.0% | 6.4% |
+| Loss, one at a time | +0.005 +- 0.014 | +0.006 +- 0.013 |
+| Loss, groups of 8 | -0.010 +- 0.012 | +0.002 +- 0.012 |
+
+Compared directly, the new version's loss was 0.012 +- 0.010 higher than the previous one's in groups of 8, and level one token at a time.
+Qwen4 sometimes refuses to repeat a code word from a message. Over 40 such messages it repeated 25 with the separate steps, 28 before and 27 after,
+so judge a change like this by many prompts, not by one.
+
 ### 64-bit division is very slow
 
 The Max has no hardware for 64-bit integer division, so it is emulated. In a SYCL kernel it is easy to write by accident, because

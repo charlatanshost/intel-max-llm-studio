@@ -50,7 +50,8 @@ The aim stays the same: run models as their authors designed them, as fast as a 
       and reads long prompts 3 times faster
 - [x] Faster replies for the 2-bit format `Q2_0`. Ternary Bonsai 27B writes about 20% faster in Studio, 39.5 tokens per second
 - [x] Combine the short convolution's three steps, and Bonsai's sign flips with its Hadamard steps. Bonsai writes 7% faster, Qwen4 4%
-- [ ] Combine more of the small steps in each layer, next the normalizations in Qwen4
+- [x] Faster stream mixing in Qwen4 and paired normalizations in linear attention: replies about 2% faster, 3% with four chats
+- [ ] Combine more of the small steps in each layer
 - [x] Make the expert multiplies themselves faster in prompts. Qwen4 reads long prompts 2% faster and short ones 6%. Memory speed is
       now the likely limit
 - [x] Larger reading steps for long prompts on Qwen4: 2,048 tokens instead of 512, which reads long prompts 14 to 19% faster in Studio. It falls
