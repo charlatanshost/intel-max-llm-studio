@@ -1154,6 +1154,35 @@ word about as often (130 against 137 times), so this is rounding. Qwen4 repeated
 
 To see which mode the compiler gave a kernel, look for `grf_count` in the driver's saved kernels (`~/.cache/neo_compiler_cache`).
 
+### Expert multiplies of a few tokens: fewer rows per thread
+
+The grouped multiply of the experts was made for prompts. Each thread takes 32 rows of one expert and 256 registers. 8-bit Inkling uses it for every
+step with 2 or more tokens, so for several chats and for each pass with its draft model. Qwen4 uses it there only in its 8 layers with IQ4_XS weights, the
+others have their own kernel for up to 8 tokens. With few tokens, 32 rows per thread leave too few threads. A version with 8 rows also fits 128 registers, so
+the register mode stays the same (`GGML_SYCL_MMID_FEW_ROWS`, 0 turns it off). It takes up to 64 routed rows, 8 tokens with 8 experts each, with
+Q8_0 and IQ4_XS weights. More tokens and other formats were not measured and keep the old version.
+
+| Separate test, a small step after each | Tokens | 32 rows, 256 registers | 32 rows, 128 | 16 rows, 128 | 8 rows, 128 |
+|---|---|---|---|---|---|
+| Inkling gate and up, 2,304 x 2,304 Q8_0 | 2 | 194.5 us | 289.3 us | 190.9 us | 183.1 us |
+| | 4 | 336.8 us | 471.4 us | 333.7 us | 319.6 us |
+| | 8 | 558.7 us | 687.9 us | 563.6 us | 552.2 us |
+| Inkling down, 1,152 x 2,304 Q8_0 | 4 | 165.9 us | 205.9 us | 162.7 us | 153.2 us |
+| Qwen4 gate or up, 2,048 x 512 IQ4_XS | 2 | 106.6 us | 101.1 us | 68.3 us | 68.4 us |
+| | 4 | 131.3 us | 124.5 us | 114.6 us | 88.0 us |
+
+Changing only the register mode would have made Inkling slower.
+
+| Same load | Tokens at once | Before | After |
+|---|---|---|---|
+| Inkling | 2 | 35.57 ms | 34.23 ms (3.9% faster) |
+| Inkling | 4 | 43.74 ms | 42.59 ms (2.7% faster) |
+| Inkling | 8 | 55.65 ms | 54.39 ms (2.3% faster) |
+| Qwen4 | 2 | 18.64 ms | 18.00 ms (3.5% faster) |
+| Qwen4 | 4 | 21.97 ms | 21.43 ms (2.5% faster) |
+
+The results are the same bits: both models had the same loss over 640 tokens, and Qwen4 answered 40 test prompts with the same words.
+
 ### 64-bit division is very slow
 
 The Max has no hardware for 64-bit integer division, so it is emulated. In a SYCL kernel it is easy to write by accident, because

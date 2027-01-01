@@ -57,6 +57,7 @@ The aim stays the same: run models as their authors designed them, as fast as a 
 - [x] Faster expert picking, and a fast kernel for small 32-bit matrices. Qwen4 writes about 3% faster
 - [x] Stream mixing without changes of register mode. Qwen4 writes about 2% faster with one chat, with the same words
 - [x] The same for steps of several chats at once. Qwen4 is about 1.5% faster with 2 to 4 chats
+- [x] Expert multiplies of a few tokens with more threads. Inkling is 2-4% faster, Qwen4 about 3% with 2 to 4 chats, with the same words
 - [ ] Combine more of the small steps in each layer
 - [x] Make the expert multiplies themselves faster in prompts. Qwen4 reads long prompts 2% faster and short ones 6%. Memory speed is
       now the likely limit

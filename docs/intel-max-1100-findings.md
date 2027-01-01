@@ -78,6 +78,10 @@ work per thread it used 2,048 threads, and went from 863 to 469 us.
 **Too few threads are as bad.** A packing kernel with 256 values per thread left much of the card idle. With 32 values per thread and 128 registers, the
 whole step went from 737 to 537 us.
 
+**But more than one round can win.** A matrix multiply of 32 blocks of 2,304 x 2,304 8-bit weights, a different one for each of a few vectors, was fastest
+with 8 rows per thread, about 9,200 threads or two and a half rounds: 320 us. With 32 rows and 256 registers, 2,304 threads, it took 337 us, and with 32
+rows and 128 registers 471 us. So measure the share of a thread and the registers together.
+
 **A launch is never free.** Each thread in this kernel reads and writes 64 bytes and does nothing else:
 
 | Threads | Time per launch |
