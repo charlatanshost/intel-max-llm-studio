@@ -50,7 +50,7 @@ Single user, one reply at a time, temperature 0.
 | Qwen3-8B | Q8_0 | 58 tok/s (56 before) |
 | Inkling 2 Mini | Q8_0 | 36.5 tok/s without drafting (22 before the patch) |
 | Ouro 2.6B Thinking | Q8_0 | 27.6 tok/s (24.5 before) |
-| Qwen4-35B-A3B | Q4_K_M | 60 tok/s (52 before the changes to its mixing, expert and 16-bit steps below) |
+| Qwen4-35B-A3B | Q4_K_M | 62 tok/s (52 before the changes to its mixing, expert and 16-bit steps below) |
 | Ternary Bonsai 2.5 27B | Q2_0 | 42.5 tok/s (12.6 before it had a fast kernel) |
 
 Ouro needed new architecture support in llama.cpp, which is part of the patch. It runs its 48 layers four times per
@@ -1038,6 +1038,31 @@ and the large Q8_0 ones at 450 to 575, against about 700 for plain reads.
 
 A note on testing: the CPU rounds the input of a BF16 multiply to 16 bits first. With a single output row the sum is sometimes near zero, and then even
 a correct kernel misses the error limit of `test-backend-ops`, about 4% of the time in a simulation. Use three rows or more there.
+
+### The shared expert: four launches for one small sum
+
+A Qwen4 layer ends by scoring its shared expert, turning the score into a weight with a sigmoid, multiplying the shared expert's output by it and adding
+the result to the other experts. That is one sum over 2,048 values and a multiply-add, but it took four launches, and each launch costs more than its
+maths. Now it is one launch (`GGML_SYCL_FUSE_SHARED_GATE`, 0 turns it off). Each token gets one work-group of eight threads. A thread reads its 256
+columns of all four inputs at once, the threads add up the score in shared local memory, and each then writes its own columns.
+
+| The four steps, separate test | Four launches | One launch |
+|---|---|---|
+| 1 token | 14.2 us | 2.9 us |
+| 4 tokens | 14.7 us | 3.0 us |
+| 512 tokens | 35.4 us | 10.7 us |
+
+The four launches in this table are a simple stand-in, not the engine's own kernels. 64 to 512 columns per thread were all within 10% of each other.
+
+| Qwen4 | Separate | Combined |
+|---|---|---|
+| 1 token at a time | 15.42 ms | 14.76 ms (4.4% faster) |
+| 4 tokens at once | 23.69 ms | 23.08 ms (2.6% faster) |
+
+The loss over 640 tokens did not change measurably (0.863 before, 0.847 after, +-0.024), and the best next word was the same for 613 of them. Rounding
+differs slightly, so replies can be worded differently. With the combined step Qwen4 repeated 25 of 40 code words instead of 27 (6 lost, 4 gained, which
+is within chance) and got 23 of 24 sums right both ways. Any model whose layers end in the same four steps uses it, if its width is a multiple of 256 up
+to 8,192.
 
 ### 64-bit division is very slow
 
