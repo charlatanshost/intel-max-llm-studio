@@ -50,7 +50,7 @@ Single user, one reply at a time, temperature 0.
 | Qwen3-8B | Q8_0 | 58 tok/s (56 before) |
 | Inkling 2 Mini | Q8_0 | 36.5 tok/s without drafting (22 before the patch) |
 | Ouro 2.6B Thinking | Q8_0 | 27.6 tok/s (24.5 before) |
-| Qwen4-35B-A3B | Q4_K_M | 57 tok/s (52 before the changes to its mixing and expert steps below) |
+| Qwen4-35B-A3B | Q4_K_M | 60 tok/s (52 before the changes to its mixing, expert and 16-bit steps below) |
 | Ternary Bonsai 2.5 27B | Q2_0 | 42.5 tok/s (12.6 before it had a fast kernel) |
 
 Ouro needed new architecture support in llama.cpp, which is part of the patch. It runs its 48 layers four times per
@@ -1015,6 +1015,29 @@ both versions were compared with the separate steps on the same text:
 Compared directly, the new version's loss was 0.012 +- 0.010 higher than the previous one's in groups of 8, and level one token at a time.
 Qwen4 sometimes refuses to repeat a code word from a message. Over 40 such messages it repeated 25 with the separate steps, 28 before and 27 after,
 so judge a change like this by many prompts, not by one.
+
+### Small 16-bit matrices: one thread per row waits 32 times
+
+Comparing each multiply with the speed of the card's memory showed a surprise in Qwen4. A 0.5 MB BF16 multiply took as long as an 18 MB Q8_0 one. The
+general kernel for one token gives each row one thread, which reads 64 values two at a time, waits, and repeats that 32 times for 2,048 columns. So
+128 rows take as long as 512. The new kernel puts four threads on a row and reads 1 KB at a time (`GGML_SYCL_MMV_16BIT_BLOCK`, 0 turns it off).
+
+| BF16 matrix, one token, separate test | Before | After |
+|---|---|---|
+| 2,048 x 128 | 27.1 us | 4.3 us |
+| 2,048 x 512 | 26.6 us | 7.2 us |
+| 2,048 x 2,048 | 30.9 us | 20.8 us |
+| 2,048 x 8,192 | 71.1 us | 51.9 us |
+
+Qwen4 has 20 of the two small sizes per token. Its replies went from 15.77 to 15.31 ms per token, 3% faster. Four tokens at once take another path and
+did not change. Qwen4 repeated 27 of 40 code words and got 23 of 24 sums right both with and without it. F16 matrices use the same kernel, checked
+for correctness but not timed.
+
+To find such cases, divide the bytes each step reads by its time. What is left in Qwen4's multiplies by that measure: the experts run at about 290 GB/s
+and the large Q8_0 ones at 450 to 575, against about 700 for plain reads.
+
+A note on testing: the CPU rounds the input of a BF16 multiply to 16 bits first. With a single output row the sum is sometimes near zero, and then even
+a correct kernel misses the error limit of `test-backend-ops`, about 4% of the time in a simulation. Use three rows or more there.
 
 ### 64-bit division is very slow
 
