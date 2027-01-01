@@ -22,6 +22,7 @@ driver step has not been done on a new machine.
   not read. The page shows how many tokens a file takes and how much of it the model has read
 - Pictures in chats, for compressed models that have a vision part. Studio downloads that part with the model. Tried on the Max with Qwen4
 - Chats saved on the computer, so they are the same in every browser. You can search them, save one as a Markdown or JSON file, and open the JSON file again
+- Formulas in replies drawn as formulas: fractions, roots, powers, sums, matrices and the usual symbols. It works offline. What Studio cannot draw stays as the model wrote it
 - An OpenAI-compatible API, with tool calls and structured answers (JSON or your own schema) for GGUF models. Tested with Qwen3-8B,
   Qwen4 and Inkling 2 Mini. The OpenCode coding assistant works with Qwen4. Ouro has no tool support, but does structured answers. Studio passes tool calls to your program and never
   runs them itself. Coding assistants need long contexts, which you can set for each model under Models
@@ -144,3 +145,6 @@ not encrypt anything: chats still cross your network as plain text. To change th
 
 [MIT](LICENSE). The llama.cpp patch changes [llama.cpp](https://github.com/ggml-org/llama.cpp), which is also MIT-licensed, by the
 ggml authors. Models and Intel's packages have their own licenses.
+
+The font for formulas is [STIX Two Math](https://github.com/stipub/stixfonts), under the
+[SIL Open Font License](server/fonts/STIX2Math-LICENSE.txt).

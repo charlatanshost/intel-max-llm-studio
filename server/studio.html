@@ -96,6 +96,10 @@
   .code pre, pre.block { margin: 0; padding: 11px 13px; overflow: auto; font: 13px/1.5 var(--mono); }
   .code pre code { background: none; padding: 0; font-size: 13px; }
   .tw { overflow: auto; margin-bottom: 12px; } .tw table { border-collapse: collapse; } .tw th, .tw td { border: 1px solid var(--line); padding: 5px 10px; text-align: left; }
+  @font-face { font-family: 'Studio Math'; src: url(fonts/STIX2Math.woff2) format('woff2'); font-display: swap; }
+  math { font-family: 'Studio Math', 'STIX Two Math', 'Latin Modern Math', 'Cambria Math', math; font-size: 1.1em; } .maths { display: block; overflow-x: auto; overflow-y: hidden; padding: 3px 0; } .maths math { width: fit-content; min-width: 100%; }
+  .boxed { border: 1px solid; padding: 4px 6px; } .struck { background: linear-gradient(to top right, transparent 47%, currentColor 47%, currentColor 53%, transparent 53%); }
+  mtable.left > mtr > mtd, mtable.eqs > mtr > mtd:nth-child(even) { text-align: left; } mtable.eqs > mtr > mtd:nth-child(odd) { text-align: right; } mtable.eqs.one > mtr > mtd { text-align: center; } mtable.eqs > mtr > mtd { padding-inline: 1px; }
   blockquote { margin: 0 0 10px; padding-left: 12px; border-left: 2px solid var(--line); color: var(--muted); }
   #empty { text-align: center; padding-top: 18vh; } #empty h2 { font-weight: 600; margin: 0 0 6px; }
   #compose { padding: 0 20px 14px; }
@@ -618,15 +622,200 @@ document.addEventListener('keydown', e => {
   if (e.key === 'l') { e.preventDefault(); openPicker(); }
 });
 
+/* ---------- maths (the LaTeX that models write, as MathML, which the browser draws itself) ---------- */
+const TEX = (() => {
+  const words = s => Object.fromEntries(s.trim().split(/\s+/).map(p => p.split('=')));
+  const LETTERS = words(`alpha=α beta=β gamma=γ delta=δ epsilon=ϵ varepsilon=ε zeta=ζ eta=η theta=θ vartheta=ϑ iota=ι kappa=κ lambda=λ mu=μ nu=ν xi=ξ
+    omicron=ο pi=π varpi=ϖ rho=ρ varrho=ϱ sigma=σ varsigma=ς tau=τ upsilon=υ phi=ϕ varphi=φ chi=χ psi=ψ omega=ω Gamma=Γ Delta=Δ Theta=Θ Lambda=Λ
+    Xi=Ξ Pi=Π Sigma=Σ Upsilon=Υ Phi=Φ Psi=Ψ Omega=Ω infty=∞ partial=∂ nabla=∇ hbar=ℏ ell=ℓ Re=ℜ Im=ℑ aleph=ℵ emptyset=∅ varnothing=∅ degree=°
+    angle=∠ triangle=△ square=□ Box=□ blacksquare=■ checkmark=✓ imath=ı jmath=ȷ top=⊤ bot=⊥ dagger=† ddagger=‡ prime=′ ldots=… dots=… dotsc=… vdots=⋮
+    ddots=⋱ cdots=⋯ dotsb=⋯ S=§ P=¶ pounds=£ euro=€ star=⋆ bigstar=★ clubsuit=♣ diamondsuit=♦ heartsuit=♥ spadesuit=♠`);
+  const SIGNS = words(`times=× div=÷ cdot=⋅ pm=± mp=∓ ast=∗ circ=∘ bullet=∙ oplus=⊕ ominus=⊖ otimes=⊗ odot=⊙ leq=≤ le=≤ geq=≥ ge=≥ leqslant=⩽
+    geqslant=⩾ neq=≠ ne=≠ approx=≈ equiv=≡ sim=∼ simeq=≃ cong=≅ propto=∝ ll=≪ gg=≫ prec=≺ succ=≻ doteq=≐ triangleq=≜ coloneqq=≔ in=∈ notin=∉ ni=∋
+    subset=⊂ subseteq=⊆ subsetneq=⊊ supset=⊃ supseteq=⊇ cup=∪ cap=∩ setminus=∖ backslash=\\ land=∧ wedge=∧ lor=∨ vee=∨ neg=¬ lnot=¬ forall=∀ exists=∃
+    nexists=∄ to=→ rightarrow=→ leftarrow=← gets=← leftrightarrow=↔ Rightarrow=⇒ Leftarrow=⇐ Leftrightarrow=⇔ iff=⟺ implies=⟹ impliedby=⟸
+    longrightarrow=⟶ longleftarrow=⟵ Longrightarrow=⟹ mapsto=↦ longmapsto=⟼ hookrightarrow=↪ uparrow=↑ downarrow=↓ updownarrow=↕ nearrow=↗ searrow=↘
+    rightleftharpoons=⇌ leftrightarrows=⇆ therefore=∴ because=∵ mid=∣ nmid=∤ parallel=∥ perp=⊥ vdash=⊢ models=⊨ colon=: lbrace={ rbrace=} vert=| Vert=‖
+    lvert=| rvert=| lVert=‖ rVert=‖ langle=⟨ rangle=⟩ lfloor=⌊ rfloor=⌋ lceil=⌈ rceil=⌉ lbrack=[ rbrack=]`);
+  const BIG = words(`sum=∑ prod=∏ coprod=∐ bigcup=⋃ bigcap=⋂ bigoplus=⨁ bigotimes=⨂ bigvee=⋁ bigwedge=⋀`), INT = words(`int=∫ iint=∬ iiint=∭ oint=∮`);
+  const FUNCS = 'sin cos tan cot sec csc arcsin arccos arctan sinh cosh tanh coth log ln lg exp det dim ker deg gcd arg hom Pr'.split(' ');
+  const LIMS = {lim: 'lim', max: 'max', min: 'min', sup: 'sup', inf: 'inf', limsup: 'lim sup', liminf: 'lim inf', argmax: 'arg max', argmin: 'arg min'};
+  const ACCENTS = words(`bar=¯ overline=¯ hat=^ widehat=^ tilde=~ widetilde=~ vec=→ overrightarrow=→ dot=˙ ddot=¨ overbrace=⏞ underbrace=⏟ underline=_`);
+  const SPACES = {',': .17, ':': .22, '>': .22, ';': .28, '!': -.17, ' ': .33, quad: 1, qquad: 2, enspace: .5, thinspace: .17};
+  const FENCES = {pmatrix: '()', bmatrix: '[]', Bmatrix: '{}', vmatrix: '||', Vmatrix: '‖‖', cases: '{'};
+  const IGNORED = ['displaystyle', 'textstyle', 'scriptstyle', 'limits', 'nolimits', 'nonumber', 'notag', 'hline', 'hfill', 'centering', 'allowbreak'];
+  const SIZED = /^(big|Big|bigg|Bigg)[lrm]?$/;
+  // Bold, blackboard and script letters are characters of their own
+  const ALPHABETS = {mathbf: [0x1D400, 0x1D41A, 0x1D7CE], mathbb: [0x1D538, 0x1D552, 0x1D7D8], mathcal: [0x1D49C, 0x1D4B6], mathscr: [0x1D49C, 0x1D4B6], mathfrak: [0x1D504, 0x1D51E], mathsf: [0x1D5A0, 0x1D5BA, 0x1D7E2], mathtt: [0x1D670, 0x1D68A, 0x1D7F6]};
+  const HOLES = {mathbb: 'CℂHℍNℕPℙQℚRℝZℤ', mathcal: 'BℬEℰFℱHℋIℐLℒMℳRℛeℯgℊoℴ', mathfrak: 'CℭHℌIℑRℜZℨ'}; HOLES.mathscr = HOLES.mathcal;
+  const styled = (s, kind) => [...s].map(c => {
+    const [A, a, n] = ALPHABETS[kind], hole = [...(HOLES[kind] || '')], at = hole.indexOf(c);
+    if (at >= 0 && at % 2 === 0) return hole[at + 1];
+    return /[A-Z]/.test(c) ? String.fromCodePoint(A + c.charCodeAt() - 65) : /[a-z]/.test(c) ? String.fromCodePoint(a + c.charCodeAt() - 97) : n && /\d/.test(c) ? String.fromCodePoint(n + +c) : c;
+  }).join('');
+  const el = (tag, attrs, ...kids) => { const e = document.createElementNS('http://www.w3.org/1998/Math/MathML', tag); for (const k in attrs) e.setAttribute(k, attrs[k]); e.append(...kids); return e; };
+  const row = kids => kids.length === 1 ? kids[0] : el('mrow', {}, ...kids);
+  const space = em => el('mspace', {width: em + 'em'}), upright = s => el('mi', {mathvariant: 'normal'}, s);
+  const fence = (c, form, stretchy) => c ? [el('mo', {form, fence: 'true', stretchy: String(stretchy)}, c)] : [];
+
+  function parse(src) {
+    let at = 0;
+    const fail = why => { throw new Error(why); };
+    const skip = () => { while (at < src.length && /\s/.test(src[at])) at++; };
+    const command = () => { const m = /^\\([A-Za-z]+\*?|[\s\S])/.exec(src.slice(at, at + 40)); return m ? m[1] : null; };
+    // {...} as it stands, for text and names
+    const raw = () => {
+      skip(); if (src[at] !== '{') fail('{ expected');
+      let depth = 0; const from = at + 1;
+      for (; at < src.length; at++) {
+        if (src[at] === '\\') at++; else if (src[at] === '{') depth++; else if (src[at] === '}' && !--depth) return src.slice(from, at++);
+      }
+      fail('} missing');
+    };
+    const option = () => { skip(); if (src[at] !== '[') return null; const end = src.indexOf(']', at); if (end < 0) fail('] missing'); const s = src.slice(at + 1, end); at = end + 1; return s; };
+    const arg = () => {
+      skip(); if (at >= src.length) fail('argument missing');
+      if (/\d/.test(src[at])) return el('mn', {}, src[at++]);
+      return atom() || fail('argument missing');
+    };
+    const delimiter = () => {
+      skip(); const c = command();
+      if (c) { at += c.length + 1; return c === '{' || c === '}' ? c : c === '|' ? '‖' : SIGNS[c] || fail('unknown bracket'); }
+      const ch = src[at++]; return ch === '.' ? '' : ch === '<' ? '⟨' : ch === '>' ? '⟩' : /[()[\]|/]/.test(ch || '') ? ch : fail('unknown bracket');
+    };
+    const plain = s => s.replace(/\\([$%#&_{} ])/g, '$1').replace(/\$/g, '').replace(/\s+/g, ' ').replace(/^ | $/g, '\u00a0');
+
+    // One thing without its powers and indices. null: the row ends here.
+    function atom() {
+      skip(); const ch = src[at];
+      if (ch === undefined || ch === '}' || ch === '&') return null;
+      if (ch === '{') { at++; const k = items(); if (src[at] !== '}') fail('} missing'); at++; return el('mrow', {}, ...k); }
+      if (ch === '^' || ch === '_') return el('mrow', {});
+      if (ch !== '\\') {
+        const n = /^(\d+(,\d{3})+(?!\d)|\d+)(\.\d+)?|^\.\d+/.exec(src.slice(at, at + 60));
+        if (n) { at += n[0].length; return el('mn', {}, n[0]); }
+        const c = String.fromCodePoint(src.codePointAt(at)); at += c.length;
+        if (/\p{L}/u.test(c)) return el(/[\u0370-\u03ffA-Za-z]/.test(c) ? 'mi' : 'mtext', {}, c);
+        if (c === '~') return space(.33);
+        if (/[()[\]|]/.test(c)) return el('mo', {stretchy: 'false', ...(c === '|' ? {lspace: '0.05em', rspace: '0.05em'} : {})}, c);
+        return el('mo', c === '/' ? {lspace: '0', rspace: '0'} : {}, c === '-' ? '−' : c === '*' ? '∗' : c);
+      }
+      let c = command(); if (!c) fail('\\ at the end');
+      if (c === '\\' || c === 'right' || c === 'end' || c === 'middle' || c === 'cr') return null;
+      at += c.length + 1; c = /^\s$/.test(c) ? ' ' : c.replace(/\*$/, '');
+      if (c in SPACES) return space(SPACES[c]);
+      if (Object.hasOwn(LETTERS, c)) return /^[A-Z]/.test(c) || !/[α-ϵ]/.test(LETTERS[c]) ? upright(LETTERS[c]) : el('mi', {}, LETTERS[c]);
+      if (Object.hasOwn(SIGNS, c)) return el('mo', /[|‖⟨⟩⌊⌋⌈⌉{}[\]]/.test(SIGNS[c]) ? {stretchy: 'false'} : {}, SIGNS[c]);
+      if (Object.hasOwn(BIG, c)) return Object.assign(el('mo', {largeop: 'true', movablelimits: 'true'}, BIG[c]), {limits: true});
+      if (Object.hasOwn(INT, c)) return el('mo', {largeop: 'true'}, INT[c]);
+      if (Object.hasOwn(LIMS, c)) return Object.assign(el('mo', {movablelimits: 'true', lspace: '0.1em', rspace: '0.17em'}, LIMS[c]), {limits: true});
+      if (FUNCS.includes(c)) return Object.assign(upright(c), {func: true});
+      if (/^[$%#&_{}]$/.test(c)) return el('mo', {stretchy: 'false', ...('{}'.includes(c) ? {} : {lspace: '0', rspace: '0'})}, c);
+      if (c === '|') return el('mo', {stretchy: 'false'}, '‖');
+      if (/^[dtc]?frac$/.test(c)) { const a = arg(), b = arg(), f = el('mfrac', {}, a, b); return c === 'dfrac' || c === 'cfrac' ? el('mstyle', {displaystyle: 'true'}, f) : f; }
+      if (/^[dt]?binom$/.test(c)) { const a = arg(), b = arg(); return el('mrow', {}, ...fence('(', 'prefix', true), el('mfrac', {linethickness: '0'}, a, b), ...fence(')', 'postfix', true)); }
+      if (c === 'sqrt') { const n = option(), a = arg(); return n ? el('mroot', {}, a, parse(n)) : el('msqrt', {}, a); }
+      if (/^(text(rm|bf|it|sf|tt|normal)?|mbox|hbox)$/.test(c)) return el('mtext', c === 'textbf' ? {style: 'font-weight: bold'} : c === 'textit' ? {style: 'font-style: italic'} : {}, plain(raw()));
+      if (c === 'mathrm' || c === 'operatorname') { const s = raw(); return /^[\w\s'.-]*$/.test(s) ? Object.assign(upright(s.trim()), {func: c === 'operatorname'}) : parse(s); }
+      if (Object.hasOwn(ALPHABETS, c)) { skip(); const s = src[at] === '{' ? raw() : src[at++]; return /^[\w ]+$/.test(s) ? el('mi', {mathvariant: 'normal'}, styled(s, c)) : el('mrow', {style: 'font-weight: bold'}, parse(s)); }
+      if (c === 'boldsymbol' || c === 'bm') return el('mrow', {style: 'font-weight: bold'}, arg());
+      if (c === 'mathit' || c === 'mathnormal' || c === 'ensuremath') return arg();
+      if (Object.hasOwn(ACCENTS, c)) {
+        const a = arg(), mark = el('mo', {stretchy: String(!/^(hat|tilde|dot|ddot|bar|vec)$/.test(c))}, ACCENTS[c]);
+        return c.startsWith('under') ? Object.assign(el('munder', {accentunder: 'true'}, a, mark), {limits: c === 'underbrace'}) : Object.assign(el('mover', {accent: 'true'}, a, mark), {limits: c === 'overbrace'});
+      }
+      if (c === 'overset' || c === 'stackrel') { const a = arg(), b = arg(); return el('mover', {}, b, a); }
+      if (c === 'underset') { const a = arg(), b = arg(); return el('munder', {}, b, a); }
+      if (c === 'xrightarrow' || c === 'xleftarrow') { option(); return el('mover', {}, el('mo', {stretchy: 'true'}, c === 'xrightarrow' ? '→' : '←'), el('mpadded', {lspace: '0.4em', width: '+0.8em'}, arg())); }
+      if (c === 'boxed' || c === 'fbox') return el('mrow', {class: 'boxed'}, c === 'fbox' ? el('mtext', {}, plain(raw())) : arg());
+      if (/^[bx]?cancel$/.test(c)) return el('mrow', {class: 'struck'}, arg());
+      if (c === 'phantom') return el('mphantom', {}, arg());
+      if (c === 'color' || c === 'textcolor') { raw(); return c === 'color' ? el('mrow', {}) : arg(); }
+      if (c === 'substack') return parse(raw());
+      if (c === 'bmod') return el('mo', {lspace: '0.22em', rspace: '0.22em'}, 'mod');
+      if (c === 'pmod') return el('mrow', {}, space(.5), el('mo', {stretchy: 'false'}, '('), upright('mod'), space(.33), arg(), el('mo', {stretchy: 'false'}, ')'));
+      if (c === 'tag') return el('mrow', {}, space(2), el('mtext', {}, '(' + plain(raw()) + ')'));
+      if (c === 'not') { const a = arg(); a.textContent = (a.textContent + '\u0338').normalize('NFC'); return a; }
+      if (SIZED.test(c)) { const d = delimiter(), em = {b: 1.2, B: 1.8}[c[0]] * (/gg/.test(c) ? 1.6 : 1); return d ? el('mo', {stretchy: 'true', minsize: em + 'em', maxsize: em + 'em'}, d) : el('mrow', {}); }
+      if (c === 'left') {
+        const kids = [...fence(delimiter(), 'prefix', true), ...items()];
+        while (command() === 'middle') { at += 7; kids.push(el('mo', {stretchy: 'true', fence: 'true'}, delimiter()), ...items()); }
+        if (command() !== 'right') fail('\\right missing'); at += 6;
+        return el('mrow', {}, ...kids, ...fence(delimiter(), 'postfix', true));
+      }
+      if (c === 'begin') {
+        const name = raw().replace(/\*$/, '');
+        if (!/^([pbBvV]?matrix|smallmatrix|cases|array|aligned|align|alignat|alignedat|split|gathered|gather|equation|multline)$/.test(name)) fail('unknown environment');
+        if (name === 'array') option(); if (/^(array|aligned?at)$/.test(name)) raw();
+        const t = table(/^(align|split|alignat|alignedat|aligned)/.test(name) ? 'eqs' : name === 'cases' ? 'left' : '', true);
+        if (command() !== 'end') fail('\\end missing'); at += 4; if (raw().replace(/\*$/, '') !== name) fail('wrong \\end');
+        const f = [...(FENCES[name] || '')]; return f.length ? el('mrow', {}, ...fence(f[0], 'prefix', true), t, ...fence(f[1], 'postfix', true)) : t;
+      }
+      if (IGNORED.includes(c)) return el('mrow', {});
+      fail('unknown command ' + c);
+    }
+    function items() {
+      const out = [];
+      for (;;) {
+        let base = atom(); if (!base) return out;
+        let sub = null, sup = null;
+        for (;;) {
+          skip(); const c = command();
+          if (c === 'limits' || c === 'nolimits') { at += c.length + 1; if (c === 'limits') base.limits = true; continue; }
+          if (src[at] === "'") { let s = ''; while (src[at] === "'") { s += '′'; at++; } sup = sup ? el('mrow', {}, sup, el('mo', {}, s)) : el('mo', {}, s); }
+          else if (src[at] === '^') { at++; const a = arg(); sup = sup ? el('mrow', {}, sup, a) : a; }
+          else if (src[at] === '_') { at++; if (sub) fail('two indices'); sub = arg(); }
+          else break;
+        }
+        const {limits, func} = base, tag = limits ? ['munder', 'mover', 'munderover'] : ['msub', 'msup', 'msubsup'];
+        if (sub || sup) base = el(tag[sub && sup ? 2 : sup ? 1 : 0], {}, base, ...[sub, sup].filter(Boolean));
+        out.push(base);
+        if (func && src[at] !== undefined && !/[({[,.)\]}^_&]/.test(src[at]) && !/^\\(left|right|\\|end)/.test(src.slice(at, at + 6))) out.push(space(.17));
+      }
+    }
+    // Rows with \\ and cells with &. Without either it is just the row.
+    function table(kind, always) {
+      const rows = [[]];
+      for (;;) {
+        rows.at(-1).push(items()); const c = command();
+        if (src[at] === '&') { at++; continue; }
+        if (c === '\\' || c === 'cr') { at += c.length + 1; if (c === '\\') { const from = at; skip(); if (!/^\[\s*-?[\d.]+\s*[a-z]+\s*\]/.test(src.slice(at, at + 20))) at = from; else option(); } rows.push([]); continue; }
+        break;
+      }
+      if (!rows.at(-1).some(c => c.length) && rows.length > 1) rows.pop();
+      if (!always && rows.length === 1 && rows[0].length === 1) return row(rows[0][0]);
+      return el('mtable', {class: kind || (rows.some(r => r.length > 1) ? '' : 'eqs one'), ...(kind === 'eqs' || !always ? {displaystyle: 'true'} : {})}, ...rows.map(r => el('mtr', {}, ...r.map(c => el('mtd', {}, ...c)))));
+    }
+    const out = table(''); skip();
+    if (at < src.length) fail('unexpected ' + src[at]);
+    return out;
+  }
+  return parse;
+})();
+// The text between the signs as an element. What this cannot draw stays as the model wrote it.
+function maths(src, block, written) {
+  try {
+    const m = document.createElementNS('http://www.w3.org/1998/Math/MathML', 'math');
+    m.setAttribute('alttext', src.trim()); if (block) m.setAttribute('display', 'block');
+    m.append(TEX(src.replace(/\{,\}(?=\d)/g, ',')));
+    return block ? h('span', {className: 'maths'}, m) : m;
+  } catch { return written; }
+}
+// $5 and $HOME are not maths: between single signs there may be no plain words, unless it has a command in it.
+const isMaths = s => /\\[A-Za-z]/.test(s) || !(/(^|\s)[A-Za-z]{2,}(\s|$)/.test(s) && /\s/.test(s)) && !/[/:,;(+\-–—]$/.test(s);
+
 /* ---------- markdown (small, offline, builds DOM nodes) ---------- */
 function inline(text) {
-  const out = [], re = /(`+)([\s\S]+?)\1|\*\*([\s\S]+?)\*\*|(?<![\w*])\*(?!\s)([^*\n]+?)\*(?!\w)|\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)/g;
+  const out = [], re = /(`+)([\s\S]+?)\1|\*\*([\s\S]+?)\*\*|(?<![\w*])\*(?!\s)([^*\n]+?)\*(?!\w)|\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)|\$\$((?:\\[\s\S]|[^$\\])+)\$\$|\\\[([\s\S]+?)\\\]|\\\(([\s\S]+?)\\\)|(?<![\w$\\])\$(?![\s$])((?:\\.|[^$\\\n])*(?:\\.|[^$\\\s]))\$(?![\d$])|\\(\$)/g;
   let at = 0, m;
   while ((m = re.exec(text))) {
+    if (m[10] != null && !isMaths(m[10])) { re.lastIndex = m.index + 1; continue; }
     out.push(text.slice(at, m.index)); at = re.lastIndex;
     if (m[2] != null) out.push(h('code', {textContent: m[2]}));
     else if (m[3] != null) out.push(h('strong', {}, ...inline(m[3])));
     else if (m[4] != null) out.push(h('em', {}, ...inline(m[4])));
+    else if (m[11] != null) out.push('$');
+    else if (m[6] == null) out.push(maths(m[7] ?? m[8] ?? m[9] ?? m[10], m[7] != null || m[8] != null, m[0]));
     else out.push(h('a', {href: m[6], target: '_blank', rel: 'noopener noreferrer', textContent: m[5]}));
   }
   out.push(text.slice(at));
@@ -638,9 +827,19 @@ function markdown(src) {
   const cells = r => r.trim().replace(/^\||\|$/g, '').split('|').map(c => c.trim());
   const isTable = i => L[i].includes('|') && i + 1 < L.length && /^\s*\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)*\|?\s*$/.test(L[i + 1]) && L[i + 1].includes('-');
   const starts = i => fence.test(L[i]) || /^#{1,6}\s/.test(L[i]) || item.test(L[i]) || /^\s*>/.test(L[i]) || isTable(i);
+  // maths that starts a line and can go on over the next ones, up to an empty line
+  const mathsAt = i => {
+    const open = L[i].match(/^\s*(\$\$|\\\[|\\begin\{(?:equation|align|gather|multline|aligned|cases|[pbv]matrix)\*?\})/); if (!open) return null;
+    const close = open[1] === '$$' ? '$$' : open[1] === '\\[' ? '\\]' : open[1].replace('begin', 'end'), whole = close[1] === 'e';
+    let text = L[i].trimStart().slice(open[1].length), n = i;
+    while (!text.includes(close)) { if (++n >= L.length || !L[n].trim()) return null; text += '\n' + L[n]; }
+    const end = text.indexOf(close), src = text.slice(0, end), written = open[1] + src + close;
+    return src.trim() ? {el: maths(whole ? written : src, true, written), next: n + 1, rest: text.slice(end + close.length).trim()} : null;
+  };
   let i = 0, m;
   while (i < L.length) {
     if (!L[i].trim()) { i++; continue; }
+    if ((m = mathsAt(i))) { out.push(h('p', {}, m.el, ...(m.rest ? [' ', ...inline(m.rest)] : []))); i = m.next; continue; }
     if ((m = L[i].match(fence))) {
       const code = []; i++;
       while (i < L.length && !L[i].trim().startsWith(m[1])) code.push(L[i++]);
@@ -656,6 +855,8 @@ function markdown(src) {
     } else if ((m = L[i].match(item))) {
       const stack = [];
       while (i < L.length && (m = L[i].match(item) || (stack.length && /^\s+\S/.test(L[i]) && !fence.test(L[i]) ? 'more' : null))) {
+        const sum = m === 'more' && mathsAt(i);
+        if (sum) { stack.at(-1).el.lastChild.append(' ', sum.el, ' ', ...inline(sum.rest)); i = sum.next; continue; }
         if (m === 'more') { stack.at(-1).el.lastChild.append(' ', ...inline(L[i++].trim())); continue; }
         const depth = m[1].length;
         while (stack.length > 1 && depth < stack.at(-1).depth) stack.pop();
@@ -670,7 +871,7 @@ function markdown(src) {
       const q = []; while (i < L.length && /^\s*>/.test(L[i])) q.push(L[i++].replace(/^\s*>\s?/, ''));
       out.push(h('blockquote', {}, ...markdown(q.join('\n'))));
     } else {
-      const p = [L[i++]]; while (i < L.length && L[i].trim() && !starts(i)) p.push(L[i++]);
+      const p = [L[i++]]; while (i < L.length && L[i].trim() && !starts(i) && !mathsAt(i)) p.push(L[i++]);
       out.push(h('p', {}, ...inline(p.join('\n'))));
     }
   }

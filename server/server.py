@@ -37,7 +37,7 @@ from urllib.parse import unquote, urlsplit
 import torch
 import uvicorn
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
+from fastapi.responses import HTMLResponse, JSONResponse, Response, StreamingResponse
 from http.cookies import CookieError, SimpleCookie
 from starlette.datastructures import Headers
 from starlette.concurrency import iterate_in_threadpool, run_in_threadpool
@@ -2437,6 +2437,13 @@ def loader():
 def studio():
     """The main app: chat, model discovery, installed models, developer tools."""
     return (Path(__file__).parent / "studio.html").read_text()
+
+
+@app.get("/fonts/STIX2Math.woff2")
+def math_font():
+    """The font for formulas in replies. Other fonts often cannot stretch brackets and roots."""
+    return Response((Path(__file__).parent / "fonts/STIX2Math.woff2").read_bytes(), media_type="font/woff2",
+                    headers={"Cache-Control": "private, max-age=604800"})
 
 
 @app.get("/dashboard", response_class=HTMLResponse)
