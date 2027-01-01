@@ -822,17 +822,17 @@ Reply speed did not change on Qwen4, Inkling 2 Mini, Qwen3-8B, Ouro or Ternary B
 The machine code can be read without using the card: build one source file with `-fsycl-targets=spir64_gen` and `-device pvc`, with
 `IGC_ShaderDumpEnable=1` and `IGC_DumpToCustomDir` set.
 
-### Larger reading steps for mixture-of-experts models
+### Larger reading steps
 
 llama.cpp reads a long prompt in steps of 512 tokens (`-ub 512`). With 8 of 256 experts per token, every step can need nearly all experts, so
 their weights are read again each time. Larger steps read them fewer times:
 
 | Qwen4-35B-A3B Q4_K_M, reading in a test program | `-ub 512` | `-ub 1024` | `-ub 2048` |
 |---|---|---|---|
-| One chat, 2,048 tokens | 2,746 tok/s | 3,150 tok/s | 3,295 tok/s |
-| Four chats, 512 tokens each | 2,770 tok/s | 3,289 tok/s | 3,397 tok/s |
-| One chat reads 2,045 tokens, three write | 2,645 tok/s | 2,979 tok/s | 3,120 tok/s |
-| One chat, 512 tokens | 2,773 tok/s | 2,737 tok/s | 2,748 tok/s |
+| One chat, 2,048 tokens | 2,748 tok/s | 3,132 tok/s | 3,292 tok/s |
+| Four chats, 512 tokens each | 2,765 tok/s | 3,222 tok/s | 3,394 tok/s |
+| One chat reads 2,045 tokens, three write | 2,629 tok/s | 2,978 tok/s | 3,133 tok/s |
+| One chat, 512 tokens | 2,772 tok/s | 2,762 tok/s | 2,767 tok/s |
 | Working memory on the card | 516 MiB | 1,032 MiB | 2,063 MiB |
 
 Through Studio, a prompt of 9,167 tokens was read at 2,854 instead of 2,389 tok/s, and one of 2,530 tokens at about 2,650 instead of 2,330.
@@ -843,14 +843,28 @@ Inkling 2 Mini Q8_0 has 128 experts, 8 per token:
 
 | Inkling 2 Mini Q8_0, reading in a test program | `-ub 512` | `-ub 1024` |
 |---|---|---|
-| One chat, 2,048 tokens | 1,787 tok/s | 2,057 tok/s |
-| Four chats, 512 tokens each | 1,797 tok/s | 2,090 tok/s |
-| One chat reads 2,045 tokens, three write | 1,664 tok/s | 1,902 tok/s |
-| One chat, 512 tokens | 1,915 tok/s | 1,903 tok/s |
+| One chat, 2,048 tokens | 1,739 tok/s | 2,026 tok/s |
+| Four chats, 512 tokens each | 1,753 tok/s | 2,068 tok/s |
+| One chat reads 2,045 tokens, three write | 1,618 tok/s | 1,860 tok/s |
+| One chat, 512 tokens | 1,902 tok/s | 1,898 tok/s |
 | Working memory on the card | 787 MiB | 1,584 MiB |
 
 Through Studio with its draft model, a prompt of 9,790 tokens was read at 1,612 instead of 1,455 tok/s, and one of 2,633 tokens at about 1,555
 instead of 1,375. With the larger step, 1.2 GB less of the card was free. The mean loss was 1.2154 and 1.2153.
+
+Qwen3-8B has no experts and gains less:
+
+| Qwen3-8B, one chat, 2,048 tokens in a test program | `-ub 512` | `-ub 1024` | `-ub 2048` |
+|---|---|---|---|
+| Q4_K_M | 3,051 tok/s | 3,223 tok/s | 3,192 tok/s |
+| Q8_0 | 3,644 tok/s | not measured | 3,823 tok/s |
+
+The mean loss of Q4_K_M is the same at all three sizes. Through Studio with `-ub 2048` and the draft model, Q4_K_M read 8,958 tokens at 2,815 instead of
+2,650 tok/s.
+
+**A trap when you measure this yourself:** the engine changes ordinary weights to its fast layout at the first pass with 8 tokens or fewer. Our first
+test program only read long prompts, so it never did. It showed Qwen3-8B Q4_K_M at 1,267 tok/s, less than half its real speed, and a 15% gain that does not
+exist in use. Write a few single tokens first. `llama-server` and Studio do this by themselves once they have written a reply.
 
 To do this by hand:
 
@@ -862,7 +876,7 @@ To do this by hand:
 - The fast expert multiply takes up to 64 tokens per expert on average. With 8 experts per token that is 2,048 tokens per step for a model with
   256 experts, and 1,024 for one with 128.
 
-Studio does this for the two models we measured. It tries 2,048 and then 1,024 for Qwen4, and 1,024 for Inkling. It stays at 512 if that does not
+Studio does this for the kinds of models we measured. It tries 2,048 and then 1,024 for Qwen4, and 1,024 for Inkling and Qwen3. It stays at 512 if that does not
 fit with 4 GB of the card left free, or if part of the model is in system memory. A context length you chose is kept. An automatic one gets slightly shorter.
 
 ### Linear attention started more threads than the card has

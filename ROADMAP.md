@@ -53,7 +53,7 @@ The aim stays the same: run models as their authors designed them, as fast as a 
 - [x] Larger reading steps for long prompts on Qwen4: 2,048 tokens instead of 512, which reads long prompts 14 to 19% faster in Studio. It falls
       back to smaller steps when the card has too little room
 - [x] The same for Inkling with 1,024 tokens per step: long prompts read 11 to 13% faster in Studio
-- [ ] Measure larger reading steps on models without experts
+- [x] The same for Qwen3, which has no experts: about 5% faster with 1,024 tokens per step
 - [ ] Port more of the [CUDA shortcuts missing on Intel](docs/cuda-shortcuts-missing-on-intel.md), and measure the finished ones on
       more models
 

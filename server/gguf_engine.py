@@ -50,7 +50,8 @@ CONTEXT_CAP = {"ouro": 16384}
 # experts' weights again, so these read faster with fewer steps. A step needs working memory on the card, and
 # one that is too large has hung the driver: only add a model after measuring it. The first that fits is used.
 # The fast expert multiply takes 64 tokens per expert on average: Inkling's 128 experts end at 1,024.
-READ_STEP = {"qwen4exp": (2048, 1024), "inkling2_loop": (1024,)}
+# Qwen3 has no experts and gains about 5%, all of it at 1,024.
+READ_STEP = {"qwen4exp": (2048, 1024), "inkling2_loop": (1024,), "qwen3": (1024,)}
 
 
 # Draft models: gguf/draft/<model name>.<type>.gguf is used with every model file whose
