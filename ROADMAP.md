@@ -48,6 +48,8 @@ The aim stays the same: run models as their authors designed them, as fast as a 
 - [x] Run the linear attention step in one round of threads instead of two. Qwen4 reads prompts another 5-6% faster
 - [x] A fast kernel for the 2-bit format `Q2_0`. Ternary Bonsai 27B writes 2.6 times faster, 32.6 instead of 12.6 tokens per second,
       and reads long prompts 3 times faster
+- [x] Faster replies for the 2-bit format `Q2_0`. Ternary Bonsai 27B writes about 20% faster in Studio, 39.5 tokens per second
+- [ ] Combine more of the small steps in each layer. In Bonsai about 1,400 of them take much of the time of every token
 - [x] Make the expert multiplies themselves faster in prompts. Qwen4 reads long prompts 2% faster and short ones 6%. Memory speed is
       now the likely limit
 - [x] Larger reading steps for long prompts on Qwen4: 2,048 tokens instead of 512, which reads long prompts 14 to 19% faster in Studio. It falls

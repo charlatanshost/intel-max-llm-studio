@@ -30,18 +30,8 @@ import pictures
 
 ROOT = Path(__file__).resolve().parent.parent
 GGUF_DIR = Path(os.environ.get("GGUF_DIR", ROOT / "gguf"))
-# build-one: small-multiply kernel, combined loop controllers, layer mixing, short convolutions, expert sum and
-# expert selection, faster single-token attention, a softmax fix, the experts' activation, long-chat flash attention, rotary
-# position into the cache, repeatable oneDNN. build-situ is the same without the last two speedups.
-# build-bias: all of the above, faster prompts and Inkling's position bias inside flash attention
-# build-wide: all of the above, Inkling's controllers and convolutions combined for long passes, wide XMX launches
-# build-check: all of the above, and speed switches that can change while a model is loaded
-# Fallbacks, newest first: build-wide, build-bias, build-prompt (no position bias in flash attention), build-conv (results vary slightly per run), build-mix (no convolutions), build-dev (no layer
-# mixing), build-next (small-multiply kernel only), build-sycl (none of them)
-# build-experts: gate, up and activation of the chosen experts in one job, and no 64-bit divisions in hot kernels
-# build-q8: the same, 16 threads for long 8-bit rows, and the memory planner (llama-fit-params)
-# build-narrow: the same, and prompts read many tokens at a time through weights with short rows
-SYCL_BIN = ROOT / "llama.cpp/build-tile/bin/llama-server"
+# llama.cpp with server/ouro-llama.cpp.patch, made by setup.sh. setup.sh reads the folder's name from this line.
+SYCL_BIN = ROOT / "llama.cpp/build-reply/bin/llama-server"
 SETVARS = "/opt/intel/oneapi/setvars.sh"
 # Ouro caches every loop separately, about 1.6 MB per token of context, so its
 # full 65536 would need over 100 GB. This cap takes about 26 GB.

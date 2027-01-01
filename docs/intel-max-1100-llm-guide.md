@@ -51,7 +51,7 @@ Single user, one reply at a time, temperature 0.
 | Inkling 2 Mini | Q8_0 | 36.5 tok/s without drafting (22 before the patch) |
 | Ouro 2.6B Thinking | Q8_0 | 27.6 tok/s (24.5 before) |
 | Qwen4-35B-A3B | Q4_K_M | 57 tok/s (52 before the changes to its mixing and expert steps below) |
-| Ternary Bonsai 2.5 27B | Q2_0 | 32.6 tok/s (12.6 before it had a fast kernel) |
+| Ternary Bonsai 2.5 27B | Q2_0 | 39.5 tok/s (12.6 before it had a fast kernel) |
 
 Ouro needed new architecture support in llama.cpp, which is part of the patch. It runs its 48 layers four times per
 token, so it is slow for its size on any hardware.
@@ -380,7 +380,7 @@ standard llama.cpp, passes this check. `server/tests/gguf_file_test.py` covers t
 `server/tests/new_model_card.py` takes a first look at a new model. Ternary Bonsai 2.5 27B as `Q2_0` gave the right answer to all 10 questions on the
 Max, once: facts, a sum, code, a tool call, a code word in a prompt of 9,396 tokens and a picture. The seven that also ran on the processor started with the same words.
 It was slow for its 7.7 GB at first: 12.6 tokens per second in replies and 357 in the long prompt (the processor alone gave 6.2 in replies). See
-"The 2-bit format Q2_0 had no fast kernel" for what changed that.
+"The 2-bit format Q2_0 had no fast kernel" and "Fewer instructions did not make 2-bit replies faster" for what changed that.
 
 ### People's own tools
 
@@ -920,6 +920,41 @@ The figures come from `server/tests/new_model_card.py`, one run before and two a
 out different, as the new kernels round differently. All 375 `Q2_0` cases of `test-backend-ops` that the card supports match the processor.
 The first load took 109 seconds, most likely to compile the new kernels, and the second 36. Qwen3-8B, Qwen4, Ouro and Inkling 2 Mini ran at the same
 speed as before, within about 2%.
+
+### Fewer instructions did not make 2-bit replies faster
+
+With that kernel, Bonsai's replies used about 250 GB/s of the roughly 700 the card can read. Timed step by step, about half of a token went to the
+large multiplies, which ran at 330 to 430 GB/s, and most of the rest to about 1,400 small steps of a few microseconds each.
+
+The kernel turns every 2-bit weight into a 32-bit number. PVC has a packed dot product (`dp4a`) that multiplies 64 small integers in one
+instruction, so that looked like the answer. The first version needed about half the instructions per row, gave correct results, and was up to
+twice as **slow**. It read one row's weights, summed them, then read the next row, and every thread rounded the incoming numbers again.
+
+What helped was less waiting for memory:
+
+- Ask for all weights a thread needs, two rows of 512 weights each, before the first sum.
+- Round the incoming numbers once per multiply, in a small job of its own, instead of in every thread. They become two signed bytes each, which
+  `dp4a` can use. The error is about 3 parts in 100,000. With one byte it would be 7 in 1,000.
+
+| Multiply alone, 2-bit weights | Before | After |
+|---|---|---|
+| 5120 to 17408 | 58.5 us | 45.8 us |
+| 17408 to 5120 | 55.9 us | 47.8 us |
+| 6144 to 5120 | 25.4 us | 21.6 us |
+| 5120 to 1024 | 12.2 us | 9.2 us |
+
+| Ternary Bonsai 2.5 27B Q2_0, one chat | Before | After |
+|---|---|---|
+| Time per token, same load, switch off and on | 29.8 ms | 24.4 ms |
+| Replies in Studio's loader | 32.9 tok/s | 39.5 tok/s |
+| Loss over 640 tokens, one token at a time | 1.32316 | 1.32315 |
+
+Both versions put the same token first all 640 times, and all 10 questions were answered correctly again. All 375 supported `Q2_0` cases of `test-backend-ops`
+match the processor. Prompts use the matrix units and did not change. This works for every model in `Q2_0`, and for no other format.
+Qwen4, Inkling 2 Mini, Qwen3-8B and Ouro, which use other formats, ran at the same single-chat speed as before, within about 2%.
+`GGML_SYCL_Q2_0_ROUND=0` brings the old kernel back.
+
+Doing the sign flips and the Hadamard transform in one job instead of two gained nothing in a separate test: about 6 us either way.
 
 ### 64-bit division is very slow
 
