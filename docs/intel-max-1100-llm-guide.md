@@ -1064,6 +1064,45 @@ differs slightly, so replies can be worded differently. With the combined step Q
 is within chance) and got 23 of 24 sums right both ways. Any model whose layers end in the same four steps uses it, if its width is a multiple of 256 up
 to 8,192.
 
+### Picking the experts, and small 32-bit matrices
+
+Before a layer with experts can run them, it scores all of them with a small 32-bit matrix, turns the scores into percentages and picks the best few.
+Both parts now have their own kernels for these cards, in `small-block.cpp`:
+
+- **Picking** (`GGML_SYCL_TOPK_BLOCK`, 0 turns it off): one thread handles all of a token's scores in its registers. It covers 32 to 512 experts in
+  the common sizes, with up to 32 picked. Larger counts and models with expert groups use the older code.
+- **Small 32-bit matrices** (`GGML_SYCL_F32_BLOCK`, 0 turns it off): up to 256 rows of 1,024 to 8,192 columns, for 1 to 8 tokens. Eight threads share
+  a row, and each reads 256 columns at once. The older kernel already read in blocks, so the gain is smaller than for 16-bit matrices.
+
+| Separate test | Before | After |
+|---|---|---|
+| Picking, Qwen4's kind | 12.3 us | 4.9 us |
+| Picking, Inkling's kind | 11.8 us | 4.8 us |
+| Qwen4's score matrix, 1 token | 9.4 us | 7.0 us |
+| Qwen4's score matrix, 4 tokens | 16.3 us | 9.6 us |
+
+The new picking chose the same expert in all 47,212 comparisons.
+
+| Qwen4, both parts together | Before | After |
+|---|---|---|
+| 1 token at a time | 14.75 ms | 14.37 ms (2.6% faster) |
+| 4 tokens at once | 23.09 ms | 22.32 ms (3.5% faster) |
+
+The loss over 640 tokens did not change measurably (0.847 before, 0.842 after, +-0.016), and the best next word was the same for 618 of them.
+
+**Do not judge a model with a drafter by one reply.** In the usual test, one 128-token reply, Inkling fell from 59.5 to 52.0 tokens per second with these
+kernels. They were not slower. Rounding had changed the wording, and the drafter's guesses fitted the new wording less well. Twelve prompts in one load,
+with the kernels switched off and on:
+
+| Inkling with its drafter, 12 prompts | Off | On |
+|---|---|---|
+| Time per pass | 45.98 ms | 45.19 ms |
+| Tokens per pass | 2.55 | 2.56 |
+| Tokens per second | 55.4 | 56.7 |
+
+Single prompts moved by up to 12% down and 19% up, so the 2% between the averages is within chance. Compare the time per pass, which does not depend on
+the guesses, and use many prompts.
+
 ### 64-bit division is very slow
 
 The Max has no hardware for 64-bit integer division, so it is emulated. In a SYCL kernel it is easy to write by accident, because

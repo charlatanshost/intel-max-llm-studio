@@ -54,6 +54,7 @@ The aim stays the same: run models as their authors designed them, as fast as a 
 - [x] Faster stream mixing in Qwen4 and paired normalizations in linear attention: replies about 2% faster, 3% with four chats
 - [x] A fast kernel for small 16-bit matrices. Qwen4 writes another 3% faster with one chat
 - [x] The last four steps of a layer with a shared expert run as one. Qwen4 writes about 4% faster
+- [x] Faster expert picking, and a fast kernel for small 32-bit matrices. Qwen4 writes about 3% faster
 - [ ] Combine more of the small steps in each layer
 - [x] Make the expert multiplies themselves faster in prompts. Qwen4 reads long prompts 2% faster and short ones 6%. Memory speed is
       now the likely limit
