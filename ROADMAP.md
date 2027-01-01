@@ -56,6 +56,7 @@ The aim stays the same: run models as their authors designed them, as fast as a 
 - [x] The last four steps of a layer with a shared expert run as one. Qwen4 writes about 4% faster
 - [x] Faster expert picking, and a fast kernel for small 32-bit matrices. Qwen4 writes about 3% faster
 - [x] Stream mixing without changes of register mode. Qwen4 writes about 2% faster with one chat, with the same words
+- [x] The same for steps of several chats at once. Qwen4 is about 1.5% faster with 2 to 4 chats
 - [ ] Combine more of the small steps in each layer
 - [x] Make the expert multiplies themselves faster in prompts. Qwen4 reads long prompts 2% faster and short ones 6%. Memory speed is
       now the likely limit

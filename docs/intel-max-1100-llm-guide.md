@@ -1124,8 +1124,33 @@ Repeated, both look the same, which is why we had not noticed.
 | 1 token at a time | 14.43 ms | 14.16 ms (1.9% faster) |
 | 4 tokens at once | 22.40 ms | 22.29 ms (0.5% faster) |
 
-In the engine the gain is less than half of what the separate test suggests. With several tokens at once, other steps still use 256. Qwen4's replies to 40 test prompts
+In the engine the gain is less than half of what the separate test suggests. With several tokens at once, other steps still used 256, see below. Qwen4's replies to 40 test prompts
 had the same words in both modes, and the loss over 640 tokens was identical. The other four models do not use this mixing and kept their speed.
+
+**Several tokens at once.** Several chats, or a draft model, put 2 to 8 tokens in one step. Two more kinds of steps used 256 registers then
+(`GGML_SYCL_BATCH_SMALL_GRF`, 0 goes back): the expert scores, and gate, up and activation of a feed-forward in one job. Each was timed with a small step
+after it, as in the engine:
+
+| Step | Tokens | 256 registers | 128 registers |
+|---|---|---|---|
+| Qwen4 expert scores, 2,048 x 256 | 2 / 4 | 12.5 / 13.1 us | 6.9 / 7.0 us |
+| Inkling expert scores, 2,304 x 128 | 2 / 4 / 8 | 11.5 / 12.2 / 15.7 us | 6.1 / 6.3 / 7.9 us |
+| Qwen4 shared expert, 2,048 x 512 Q8_0 | 2 / 4 | 15.3 / 15.8 us | 10.0 / 13.3 us |
+| Ouro feed-forward, 2,048 x 5,632 Q8_0 | 4 | 58.3 us | 57.0 us |
+| Qwen3-8B feed-forward, 4,096 x 12,288 Q4_K | 5 | 95.7 us | 107.1 us |
+| Qwen3-8B feed-forward, 4,096 x 12,288 Q8_0 | 5 | 186.2 us | 211.2 us |
+
+So the scores now always use 128. The feed-forward does up to 2 million weights and 4 tokens, and larger ones keep 256.
+
+| Same load | Tokens at once | 256 registers | 128 registers |
+|---|---|---|---|
+| Qwen4 | 2 | 18.91 ms | 18.61 ms (1.6% faster) |
+| Qwen4 | 4 | 22.21 ms | 21.94 ms (1.3% faster) |
+| Inkling | 2 / 4 / 8 | 35.70 / 43.91 / 55.81 ms | 35.47 / 43.75 / 55.57 ms (within the noise) |
+
+The scores are added in another order, so the last digits differ and Qwen4 words some replies differently. A first test of 640 tokens had its loss 0.015 +- 0.015
+higher, on the edge of chance. A second one of 1,920 tokens of other text gave -0.001 +- 0.010, and a third way of adding the same numbers changed the best
+word about as often (130 against 137 times), so this is rounding. Qwen4 repeated 32 of 40 code words instead of 31 and got all 24 sums right both ways.
 
 To see which mode the compiler gave a kernel, look for `grf_count` in the driver's saved kernels (`~/.cache/neo_compiler_cache`).
 

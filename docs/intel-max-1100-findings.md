@@ -115,7 +115,9 @@ kernel with 256 registers between kernels with 128 costs 5.8 us extra, often mor
 | In turn | 5.3 us |
 
 The cost per change was 2.89 to 2.93 us in all eight combinations of 64 to 7,168 threads and zero or four reads from memory. So keep kernels with 256
-registers together, or use 128 for short kernels. In long kernels the cost hardly matters.
+registers together, or use 128 for short kernels. In long kernels the cost hardly matters, and
+256 can be faster: with a tiny kernel after each, a 2,048 x 256 multiply of four tokens took 13.1 us with 256 and 7.0 us with 128, but a feed-forward of 2 x 50
+million 4-bit weights and five tokens took 95.7 us with 256 and 107.1 us with 128.
 
 ## 64-bit division is very slow
 
