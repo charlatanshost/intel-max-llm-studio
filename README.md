@@ -45,6 +45,7 @@ driver step has not been done on a new machine.
 
 - [Roadmap](ROADMAP.md): what comes next
 - [Running LLMs fast on the Max 1100](docs/intel-max-1100-llm-guide.md): results, fixes, testing and known problems
+- [How the Max 1100 performs and behaves](docs/intel-max-1100-findings.md): measurements of the card itself, for developers
 - [CUDA shortcuts missing on Intel](docs/cuda-shortcuts-missing-on-intel.md): what to port next
 - [Running it as a service](deploy/README.md)
 
