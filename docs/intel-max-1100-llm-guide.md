@@ -51,7 +51,7 @@ Single user, one reply at a time, temperature 0.
 | Inkling 2 Mini | Q8_0 | 36.5 tok/s without drafting (22 before the patch) |
 | Ouro 2.6B Thinking | Q8_0 | 27.6 tok/s (24.5 before) |
 | Qwen4-35B-A3B | Q4_K_M | 57 tok/s (52 before the changes to its mixing and expert steps below) |
-| Ternary Bonsai 2.5 27B | Q2_0 | 39.5 tok/s (12.6 before it had a fast kernel) |
+| Ternary Bonsai 2.5 27B | Q2_0 | 42.5 tok/s (12.6 before it had a fast kernel) |
 
 Ouro needed new architecture support in llama.cpp, which is part of the patch. It runs its 48 layers four times per
 token, so it is slow for its size on any hardware.
@@ -954,7 +954,30 @@ match the processor. Prompts use the matrix units and did not change. This works
 Qwen4, Inkling 2 Mini, Qwen3-8B and Ouro, which use other formats, ran at the same single-chat speed as before, within about 2%.
 `GGML_SYCL_Q2_0_ROUND=0` brings the old kernel back.
 
-Doing the sign flips and the Hadamard transform in one job instead of two gained nothing in a separate test: about 6 us either way.
+A first attempt at doing the sign flips and the Hadamard transform in one job gained nothing, about 6 us either way, because it also changed how the
+transform was calculated. The next section keeps the old calculation.
+
+### Small steps: state read and written in the same place
+
+Two groups of small steps in linear attention layers now run as one job each:
+
+- **Short convolution.** Joining the saved state with the new token, storing the new state and filtering were three jobs, and the join alone took
+  26 us for one token. llama.cpp already had a combined version, but it refused whenever the state is read from the memory it is saved to. That is
+  always so while a reply is written, so it never ran there. It is safe when one thread handles a whole channel, because that thread reads the
+  state before it stores the new one. This holds for up to eight tokens. For more, the state is copied first. `GGML_SYCL_FUSE_CONV_STATE=0` turns it off.
+- **Signs and Hadamard.** Models with folded weights, such as Ternary Bonsai, flip signs and transform the input of almost every multiply, 258 times per
+  token. The transform now applies the signs while it reads, and the change of head order where there is one. `GGML_SYCL_FUSE_HADAMARD=0` turns it off.
+
+| One chat, same load, switches off and on | Before | After |
+|---|---|---|
+| Ternary Bonsai 2.5 27B Q2_0 | 24.5 ms per token | 22.8 ms |
+| Qwen4-35B-A3B Q4_K_M | 16.6 ms per token | 16.0 ms |
+
+The loss over 640 tokens was the same to five decimals for both models, with the same first token every time. `test-backend-ops` has new cases for both.
+In Studio's loader Bonsai writes 42.5 instead of 39.5 tok/s, reads a prompt of 9,396 tokens at 1,185 instead of 1,133 tok/s, and gave the same 10 answers.
+Inkling 2 Mini, Qwen3-8B and Ouro, which have no such steps, stayed within about 3%.
+
+If a combined step exists but a model does not get faster, time the steps (`PROFILE 1` in the file named by `GGML_SYCL_CONTROL`) and check that it runs at all.
 
 ### 64-bit division is very slow
 
