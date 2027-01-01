@@ -101,7 +101,7 @@ Neither is always better:
 - Small 32-bit products got slower with 256.
 
 **Check that you really get 256.** When we built ESIMD kernels ahead of time (`-fsycl-targets=spir64_gen`, `-device pvc`, oneAPI 2026.1), the property
-`grf_size<256>` was ignored without a warning, and every kernel used 128. To check, build with `IGC_ShaderDumpEnable=1` and `IGC_DumpToCustomDir` set, and
+`grf_size<256>` was ignored without a warning. Most of our kernels that asked for 256 got 128. To check, build with `IGC_ShaderDumpEnable=1` and `IGC_DumpToCustomDir` set, and
 look for `grf_count` in the `.zeinfo` files.
 
 **Changing between the two costs 2.9 us.** Every time a kernel uses another register count than the one before it, the card needs 2.9 us more. So one

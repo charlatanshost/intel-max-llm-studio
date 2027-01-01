@@ -50,7 +50,7 @@ Single user, one reply at a time, temperature 0.
 | Qwen3-8B | Q8_0 | 58 tok/s (56 before) |
 | Inkling 2 Mini | Q8_0 | 36.5 tok/s without drafting (22 before the patch) |
 | Ouro 2.6B Thinking | Q8_0 | 27.6 tok/s (24.5 before) |
-| Qwen4-35B-A3B | Q4_K_M | 62 tok/s (52 before the changes to its mixing, expert and 16-bit steps below) |
+| Qwen4-35B-A3B | Q4_K_M | 66 tok/s (52 before the changes to its mixing, expert and 16-bit steps below) |
 | Ternary Bonsai 2.5 27B | Q2_0 | 42.5 tok/s (12.6 before it had a fast kernel) |
 
 Ouro needed new architecture support in llama.cpp, which is part of the patch. It runs its 48 layers four times per
@@ -990,7 +990,8 @@ compared in a separate test:
 | 1 token | 25.6 us | 19.8 us |
 | 4 tokens | 35.7 us | 24.9 us |
 
-- **What helped** was more work per thread in the second job: 8 outputs for one token, 2 for four tokens. Both jobs use large registers.
+- **What helped** was more work per thread in the second job: 8 outputs for one token, 2 for four tokens. Both jobs used large registers. That
+  has changed since, see Changing the register mode below.
 - **What did not help:** asking for all weights before the first sum, which had sped up the 2-bit multiply, changed little by itself. Fetching the
   second job's weights into the cache during the first was often slower. Two empty jobs take 4.7 us.
 - **Query and key norms.** Linear attention normalizes two tensors of the same shape one after the other. They now run as one job
@@ -1102,6 +1103,31 @@ with the kernels switched off and on:
 
 Single prompts moved by up to 12% down and 19% up, so the 2% between the averages is within chance. Compare the time per pass, which does not depend on
 the guesses, and use many prompts.
+
+### Changing the register mode
+
+Every change between kernels with 128 and 256 registers costs 2.9 us on this card (measured in
+[how the card behaves](intel-max-1100-findings.md#registers)). Qwen4's stream mixing used 256, 80 times per token, and the steps around it use 128. Both
+mixing kernels now use 128 as well, with one output per thread in the second (`GGML_SYCL_HC_SMALL_GRF`, 0 goes back to 256). Models with more than 8,192
+values over all streams keep 256, because their weights do not fit in the smaller registers.
+
+| One mix, separate test | 256 registers | 128 registers |
+|---|---|---|
+| 1 token, mixes repeated | 19.9 us | 20.1 us |
+| 1 token, a small step after each mix | 25.3 us | 17.8 us |
+| 4 tokens, a small step after each mix | 30.7 us | 27.8 us |
+
+Repeated, both look the same, which is why we had not noticed.
+
+| Qwen4, same load | 256 registers | 128 registers |
+|---|---|---|
+| 1 token at a time | 14.43 ms | 14.16 ms (1.9% faster) |
+| 4 tokens at once | 22.40 ms | 22.29 ms (0.5% faster) |
+
+In the engine the gain is less than half of what the separate test suggests. With several tokens at once, other steps still use 256. Qwen4's replies to 40 test prompts
+had the same words in both modes, and the loss over 640 tokens was identical. The other four models do not use this mixing and kept their speed.
+
+To see which mode the compiler gave a kernel, look for `grf_count` in the driver's saved kernels (`~/.cache/neo_compiler_cache`).
 
 ### 64-bit division is very slow
 
