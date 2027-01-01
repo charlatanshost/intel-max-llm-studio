@@ -1173,6 +1173,19 @@ Q8_0 and IQ4_XS weights. More tokens and other formats were not measured and kee
 
 Changing only the register mode would have made Inkling slower.
 
+With more tokens the gain is gone, so the limit of 64 rows stays. Separate test, change in time against 32 rows and 256 registers:
+
+| Multiply | Tokens | 16 rows, 256 registers | 16 rows, 128 | 8 rows, 128 |
+|---|---|---|---|---|
+| Inkling gate and up, Q8_0 | 16 | -1.5% | +0.3% | -0.8% |
+| | 1,024 | +22% | +3% | +31% |
+| Qwen4 gate or up, IQ4_XS | 16 | 0% | 0% | +12% |
+| | 2,048 | +10% | +4% | +23% |
+| Qwen4 gate or up, Q4_K | 16 | +24% | +25% | +28% |
+| | 2,048 | +40% | +18% | +55% |
+| Qwen4 down, Q5_K | 16 | +11% | -1% | +11% |
+| | 2,048 | +46% | +9% | +58% |
+
 | Same load | Tokens at once | Before | After |
 |---|---|---|---|
 | Inkling | 2 | 35.57 ms | 34.23 ms (3.9% faster) |
