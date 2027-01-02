@@ -47,6 +47,8 @@ The aim stays the same: run models as their authors designed them, as fast as a 
 - [x] The same for 4-bit models. Qwen3-8B went from about 3,200 to 4,800 tokens/s. Qwen4 is not affected, its 4-bit weights are in the expert layers
 - [x] Build the activation into the large multiplies. Qwen3-8B 8-bit went from about 5,800 to 6,400 tokens/s, 4-bit from 4,800 to 4,900, Ouro from 1,780 to 1,940
 - [x] Cheaper copies around the attention. Qwen3-8B 8-bit reads about 6,900 tokens/s, Ouro about 2,000
+- [x] Query, key and value in one multiply for 8-bit models. Qwen3-8B reads about 7,200 tokens/s, Ouro about 2,100
+- [ ] The same for 4-bit models
 - [ ] Pass 16-bit results between the other steps too
 - [ ] Using several Max cards together. Now models run on the first one
 

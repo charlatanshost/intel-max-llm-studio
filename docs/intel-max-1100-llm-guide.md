@@ -1629,6 +1629,36 @@ What did not help, in the same separate test:
 - **Attention from separate steps** (multiply, softmax, multiply, all with oneDNN's matrix-unit multiplies) was slower than the fused kernel everywhere, and took more
   than twice as long with 4,096 or more cells.
 
+### Query, key and value in one multiply
+
+These three multiplies of an attention layer read the same input, but each converted it to 16 bits for itself, and smaller multiplies use the card less
+well. From 256 tokens on, the engine now copies the three Q8_0 matrices next to each other in temporary memory and does one multiply when the first
+of them comes up. The results of the other two wait in temporary memory until their own step, because other steps may still be using the memory they
+will be written to. Time per layer in a separate test:
+
+| | Qwen3-8B, 1,024 tokens | Qwen3-8B, 512 | Ouro 2.6B, 512 | Extra memory |
+|---|---|---|---|---|
+| one by one | 0.779 ms | 0.440 ms | 0.297 ms | |
+| input converted once | 0.634 ms | 0.352 ms | 0.227 ms | |
+| key and value joined | 0.524 ms | 0.369 ms | 0.225 ms | temporary |
+| **all three joined** | 0.581 ms | 0.297 ms | 0.178 ms | temporary |
+| all three, joined copy kept | 0.443 ms | 0.220 ms | 0.130 ms | 0.9 GB for Qwen3-8B |
+
+In the engine, same load, switched back and forth:
+
+| Tokens read | Qwen3-8B Q8_0 before | after | Ouro 2.6B Q8_0 before | after |
+|---|---|---|---|---|
+| 4,096 | 6,233 tok/s | 6,499 tok/s | 1,776 tok/s | 1,828 tok/s |
+| 1,024 | 6,872 tok/s | 7,242 tok/s | | |
+| 512 | 5,724 tok/s | 6,051 tok/s | 2,013 tok/s | 2,124 tok/s |
+| 300 | 3,930 tok/s | 4,178 tok/s | 1,641 tok/s | 1,744 tok/s |
+| 256 | 3,777 tok/s | 4,083 tok/s | 1,688 tok/s | 1,731 tok/s |
+
+Results repeat exactly, and the loss over 11,520 tokens of text came out the same. Ouro gained about half of what the separate test suggested. Keeping the joined copy would
+be faster still, but takes memory from long chats, so it is not built in. The joined versions were timed with 16-bit results. The engine keeps 32 bits,
+which was about as fast with the kept copy and does not add to the error. Q4_K and Q6_K matrices are still multiplied one by one.
+`GGML_SYCL_QKV_DNN_MIN_COLS` sets the smallest group, and 0 turns it off.
+
 ## The automatic speed check
 
 The first time a GGUF model is loaded, the server checks it in the background and saves the result. It runs again when the model
