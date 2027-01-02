@@ -8,6 +8,10 @@ driver step has not been done on a new machine.
 
 ## Screenshots
 
+**Chat:** Qwen4-35B-A3B on a Max 1100, at about 66 tokens per second
+
+![A chat in which Qwen4 writes a short Python function](docs/images/chat.png)
+
 **Discover:** popular models and Hugging Face search, checked against the card's memory
 
 ![The Discover page with a list of models, filters and download buttons](docs/images/discover.png)
@@ -17,7 +21,11 @@ driver step has not been done on a new machine.
 ![The Card page for a Max 1100 with its health check and test results](docs/images/card.png)
 
 <details>
-<summary>More: Models and Swarm</summary>
+<summary>More: formulas, Models and Swarm</summary>
+
+**Formulas** in replies are drawn as formulas, also offline
+
+![A reply by Qwen4 with fractions, powers and indices drawn as formulas](docs/images/formulas.png)
 
 **Models:** what is installed, with the context length and the number of chats at once for each model
 

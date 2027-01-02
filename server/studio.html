@@ -802,7 +802,14 @@ function maths(src, block, written) {
   } catch { return written; }
 }
 // $5 and $HOME are not maths: between single signs there may be no plain words, unless it has a command in it.
-const isMaths = s => /\\[A-Za-z]/.test(s) || !(/(^|\s)[A-Za-z]{2,}(\s|$)/.test(s) && /\s/.test(s)) && !/[/:,;(+\-–—]$/.test(s);
+// In an equation two or three letters can be a product, as in v = v_0 - gt, if they are no common English word.
+const ENGLISH = new Set('a an and any are as at be but by can do for had has he her his how if in is it its may me my no not of off on one or our out per she so the to two up us via was we who you'.split(' '));
+const isMaths = s => {
+  if (/\\[A-Za-z]/.test(s)) return true;
+  if (/[/:,;(+\-–—]$/.test(s)) return false;
+  const words = /\s/.test(s) ? s.split(/\s+/).filter(w => /^[A-Za-z]{2,}$/.test(w)) : [];
+  return !words.length || /[=^_]/.test(s) && words.every(w => w.length < 4 && !ENGLISH.has(w.toLowerCase()));
+};
 
 /* ---------- markdown (small, offline, builds DOM nodes) ---------- */
 function inline(text) {
