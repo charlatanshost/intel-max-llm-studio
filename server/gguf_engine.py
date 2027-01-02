@@ -31,7 +31,7 @@ import pictures
 ROOT = Path(__file__).resolve().parent.parent
 GGUF_DIR = Path(os.environ.get("GGUF_DIR", ROOT / "gguf"))
 # llama.cpp with server/ouro-llama.cpp.patch, made by setup.sh. setup.sh reads the folder's name from this line.
-SYCL_BIN = ROOT / "llama.cpp/build-rows/bin/llama-server"
+SYCL_BIN = ROOT / "llama.cpp/build-wide/bin/llama-server"
 SETVARS = "/opt/intel/oneapi/setvars.sh"
 # Ouro caches every loop separately, about 1.6 MB per token of context, so its
 # full 65536 would need over 100 GB. This cap takes about 26 GB.

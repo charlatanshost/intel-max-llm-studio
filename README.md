@@ -6,6 +6,29 @@ and chat, all in one browser window. The aim is to run models as their authors d
 **Early work in progress.** It has only been tested on one machine with a Max 1100. Other Max cards have not been tried, and the kernel
 driver step has not been done on a new machine.
 
+## Screenshots
+
+**Discover:** popular models and Hugging Face search, checked against the card's memory
+
+![The Discover page with a list of models, filters and download buttons](docs/images/discover.png)
+
+**Card:** live memory, power and temperature, a health check, and Intel's own card tests
+
+![The Card page for a Max 1100 with its health check and test results](docs/images/card.png)
+
+<details>
+<summary>More: Models and Swarm</summary>
+
+**Models:** what is installed, with the context length and the number of chats at once for each model
+
+![The Models page with four installed models](docs/images/models.png)
+
+**Swarm:** several agents work on one job
+
+![The Swarm page with a box for the job and options for the team](docs/images/swarm.png)
+
+</details>
+
 ## What works
 
 - Loading, chatting with and unloading models, with live card memory, power, temperature, a health check, a list of the programs that use the card, Intel's own card tests, and a problem report in one click

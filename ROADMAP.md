@@ -39,6 +39,8 @@ The aim stays the same: run models as their authors designed them, as fast as a 
 - [x] A card test on the Card page that runs Intel's diagnostics (`xpu-smi diag`) one by one and says what the results mean. Tested
       on the Max
 - [ ] Make that small model faster on the card. Starting its many small steps takes longer than the maths in them
+- [ ] Try vLLM as an optional second engine, for full-size models and many chats at once. Studio would pick the engine for each model, only
+      where we have checked it on the Max, and you could choose yourself
 - [ ] Using several Max cards together. Now models run on the first one
 
 ## Speed
@@ -58,6 +60,8 @@ The aim stays the same: run models as their authors designed them, as fast as a 
 - [x] Stream mixing without changes of register mode. Qwen4 writes about 2% faster with one chat, with the same words
 - [x] The same for steps of several chats at once. Qwen4 is about 1.5% faster with 2 to 4 chats
 - [x] Expert multiplies of a few tokens with more threads. Inkling is 2-4% faster, Qwen4 about 3% with 2 to 4 chats, with the same words
+- [x] Larger groups for expert multiplies in long prompts. Qwen4 reads them about 2% faster, Inkling 1-1.5%
+- [x] Qwen4 gives the same scores every time in chats over 2,048 tokens. Before, equal scores were chosen by timing
 - [ ] Combine more of the small steps in each layer
 - [x] Make the expert multiplies themselves faster in prompts. Qwen4 reads long prompts 2% faster and short ones 6%. Memory speed is
       now the likely limit

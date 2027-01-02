@@ -21,7 +21,8 @@ and what went wrong on the way.
   (Q8_0) and from 74 to 125 (Q4_K_M) in short chats. Inkling
   gains less, from 35 to 43 tok/s on average over eight questions, and needs a confidence limit so that wrong guesses do not cost time.
 - oneDNN gives slightly different results from run to run unless its deterministic mode is on. llama.cpp does not turn
-  it on. With it on, all three models tested repeat exactly, with prompt reading at most about 5% slower.
+  it on. With it on, all three models tested repeat exactly, with prompt reading at most about 5% slower. Qwen4 needed one more fix for
+  chats over 2,048 tokens, where the choice between equal scores depended on timing.
 - The llama.cpp version used here gives wrong SYCL softmax results for rows of 481-496 and 961-1008 values. The patch fixes
   it, and so does newer llama.cpp. Normal chats do not reach those sizes.
 
@@ -1195,6 +1196,40 @@ With more tokens the gain is gone, so the limit of 64 rows stays. Separate test,
 | Qwen4 | 4 | 21.97 ms | 21.43 ms (2.5% faster) |
 
 The results are the same bits: both models had the same loss over 640 tokens, and Qwen4 answered 40 test prompts with the same words.
+
+### Expert multiplies of long prompts: 48 tokens per group
+
+For prompts the grouped multiply sorts the tokens by expert and cuts each expert's tokens into groups of 32. Every group reads the expert's weights
+again. With at least 32 routed rows per expert on average, groups of 48 read them less often and still fit 256 registers
+(`GGML_SYCL_MMID_WIDE_TILES`, 0 turns it off). Groups of 64 were slower. It covers Q8_0, Q4_K, Q5_K, Q6_K and IQ4_XS weights. In separate tests
+the multiply itself was 7-12% faster at 1,024 to 2,048 tokens and about the same at 512.
+
+| Same load | Tokens read | Groups of 32 | Groups of 48 |
+|---|---|---|---|
+| Qwen4, steps of 2,048 | 2,048 | 3,479 tok/s | 3,543 tok/s (1.9% faster) |
+| | 4,096 | 3,390 tok/s | 3,451 tok/s (1.8% faster) |
+| | 300 | 2,335 tok/s | 2,338 tok/s |
+| Inkling, steps of 1,024 | 1,024 | 2,162 tok/s | 2,195 tok/s (1.5% faster) |
+| | 4,096 | 1,766 tok/s | 1,783 tok/s (1.0% faster) |
+| | 300 | 1,462 tok/s | 1,463 tok/s |
+
+The scores after each test prompt were the same bits with both: 13 prompts with Inkling, 22 with Qwen4 (with the fix below).
+
+### Qwen4 did not repeat itself in chats over 2,048 tokens
+
+Past 2,048 tokens, Qwen4's sparse attention only looks at the blocks of the chat with the highest scores. A score cannot go below zero, so many
+blocks can score exactly 0. When the cut-off fell between equal scores, llama.cpp's SYCL `TOP_K` kept those that a thread reached first, and that
+changes from run to run. llama.cpp's own test noted that SYCL "is not deterministic yet". The patch now keeps the earliest of the equal ones
+(`GGML_SYCL_TOP_K_ORDERED`, 0 turns it off). It does extra work only in rows with such a tie.
+
+| | Before | After |
+|---|---|---|
+| One prompt of 2,307 tokens, read 8 times | 6 different results | 1 |
+| 22 prompts of 2,048 to 2,825 tokens, read at least twice | 2 did not repeat | all repeat |
+| llama.cpp's `TOP_K` tests, with the check for repeating switched on | 37 failed | all 535 passed |
+| Reading 4,096 tokens | 3,386 tok/s | 3,386 tok/s |
+
+Lists of up to 8 winners use another kernel, which was not changed or checked for this.
 
 ### 64-bit division is very slow
 
