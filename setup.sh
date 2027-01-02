@@ -22,6 +22,7 @@ BUILD=$ROOT/$(sed -nE 's#^SYCL_BIN = ROOT / "(.*)/bin/llama-server"#\1#p' "$ROOT
 PY=$ROOT/xpu-env/bin/python
 # The container the server runs programs in, also from the server itself.
 BOX=$(sed -nE 's/^IMAGE = "([^"]*)".*/\1/p' "$ROOT/server/sandbox.py")
+VLLM=$(sed -nE 's/^IMAGE = "([^"]*)".*/\1/p' "$ROOT/server/vllm_engine.py")
 
 missing=0
 ok()   { printf '  ok       %s\n' "$1"; }
@@ -97,6 +98,7 @@ check() {
     if engine_ready; then ok "Patched llama.cpp"; else todo "Patched llama.cpp"; fi
     if [[ -f $UNIT ]]; then ok "Service"; else todo "Service"; fi
     if sandbox_ready; then ok "Sealed container for programs"; else note "The sealed container for programs is not set up. It is optional."; fi
+    if vllm_ready; then ok "vLLM for several chats at once"; else note "vLLM is not set up. It is optional."; fi
 }
 
 python_env() {
@@ -200,6 +202,23 @@ sandbox() {
     fi
 }
 
+vllm_ready() {
+    command -v podman >/dev/null && [[ -e /var/lib/systemd/linger/$(id -un) ]] && podman image exists "$VLLM" 2>/dev/null
+}
+
+vllm() {
+    vllm_ready && return
+    step "vLLM, a second engine for several chats at once (optional)"
+    echo "Full-size models answer one chat at a time without it. With it, eight chats with Qwen3-8B together ran 7 times as fast."
+    echo "It needs Podman and about 17 GB of disk space, and lets your account keep background services without being logged in."
+    if ask "Add it?"; then
+        { command -v podman >/dev/null || sudo apt install -y podman uidmap dbus-user-session; } &&
+            { [[ -e /var/lib/systemd/linger/$(id -un) ]] || sudo loginctl enable-linger "$(id -un)"; } &&
+            { podman image exists "$VLLM" || podman pull "$VLLM"; } ||
+            echo "That did not work. Everything else still does; run this again to retry."
+    fi
+}
+
 icon() {
     local f=$HOME/.local/share/applications/local-llm-studio.desktop
     [[ -f $f ]] && return
@@ -227,6 +246,7 @@ meaning
 
 clock
 sandbox
+vllm
 icon
 if [[ -f $UNIT ]]; then
     printf '\nDone. Open Local LLM Studio from your apps, or go to http://localhost:8001\n'

@@ -1563,13 +1563,13 @@ function renderModels() {
   if (document.activeElement !== $('ramgb') && !$('ramgb').dataset.edited) $('ramgb').value = stats.system_gb;
   $('ramgb').max = stats.system_gb_max;
   $('ramnote').textContent = `0 turns it off. This computer can allow up to ${stats.system_gb_max} GB. Used the next time a model loads.` + (stats.mglru ? ' It stays off while the Linux setting MGLRU is on, because that combination crashed our test machine.' : '');
-  const key = JSON.stringify([stats.models, stats.loading?.name, stats.disk_free >> 20, stats.checking]);
+  const key = JSON.stringify([stats.models, stats.loading?.name, stats.disk_free >> 20, stats.checking, stats.vllm_problem]);
   if (key === modelsKey && $('mlist').children.length) return;   // keep focus between polls
   modelsKey = key;
   $('msum').textContent = `${stats.models.length} installed, ${gb(stats.models.reduce((a, m) => a + m.size, 0))} on disk, ${gb(stats.disk_free)} free. One model is loaded at a time.`;
   $('mlist').replaceChildren(...stats.models.map(m => {
-    const facts = [m.engine === 'llama.cpp' ? 'Compressed (GGUF)' + (m.device ? ', on the ' + m.device : '') : m.engine === 'max' ? 'Full size, tuned for Intel Max cards' : 'Full size', m.arch, m.context && m.context.toLocaleString() + ' token context' + (m.chats > 1 ? ` for each of ${m.chats} chats` : ''), m.layers && m.layers + ' layers', gb(m.size), m.system_bytes && mem(m.system_bytes) + ' in system memory'].filter(Boolean).join(', ');
-    return h('div', {className: 'item'}, h('div', {}, h('b', {textContent: m.name}), m.loaded && h('span', {className: 'tag ok', textContent: 'Loaded'}), m.can_see && h('span', {className: 'tag', textContent: 'Sees pictures', title: 'You can attach photos and screenshots'}), m.can_use_tools && m.engine === 'llama.cpp' && h('span', {className: 'tag', textContent: 'Tools', title: 'Can call tools that a program offers it through the API'}), m.custom_code && h('span', {className: 'tag warn', textContent: 'Runs its own code', title: 'This model ships Python code that runs on this machine when loaded'}), h('div', {className: 'sub', textContent: facts}), h('div', {className: 'sub mono', textContent: m.path}), ...(m.problem ? [h('div', {className: 'sub', style: 'color:var(--warn)', textContent: m.problem + '.'})] : [contextPicker(m), chatsPicker(m), speedEl(m)])),
+    const facts = [m.engine === 'llama.cpp' ? 'Compressed (GGUF)' + (m.device ? ', on the ' + m.device : '') : m.in_vllm ? 'Full size, running in vLLM' : m.engine === 'max' ? 'Full size, tuned for Intel Max cards' : 'Full size', m.arch, m.context && m.context.toLocaleString() + ' token context' + (m.chats > 1 ? ` for each of ${m.chats} chats` : ''), m.layers && m.layers + ' layers', gb(m.size), m.system_bytes && mem(m.system_bytes) + ' in system memory'].filter(Boolean).join(', ');
+    return h('div', {className: 'item'}, h('div', {}, h('b', {textContent: m.name}), m.loaded && h('span', {className: 'tag ok', textContent: 'Loaded'}), m.can_see && h('span', {className: 'tag', textContent: 'Sees pictures', title: 'You can attach photos and screenshots'}), m.can_use_tools && m.engine === 'llama.cpp' && h('span', {className: 'tag', textContent: 'Tools', title: 'Can call tools that a program offers it through the API'}), m.custom_code && h('span', {className: 'tag warn', textContent: 'Runs its own code', title: 'This model ships Python code that runs on this machine when loaded'}), h('div', {className: 'sub', textContent: facts}), h('div', {className: 'sub mono', textContent: m.path}), ...(m.problem ? [h('div', {className: 'sub', style: 'color:var(--warn)', textContent: m.problem + '.'})] : [contextPicker(m), enginePicker(m), chatsPicker(m), speedEl(m)])),
       h('div', {className: 'go'}, h('button', {className: m.loaded ? '' : 'pri', textContent: m.loaded ? 'Eject' : 'Load', disabled: !!stats.loading || !!m.problem, onclick: () => m.loaded ? eject(m.name) : load(m.name)}),
         h('button', {textContent: 'Delete', disabled: m.loaded || !!stats.loading, onclick: async () => { if (!confirm(`Delete ${m.name} (${gb(m.size)}) from disk? To use it again you would have to download it again.`)) return; const d = await post('/admin/delete', {name: m.name}); toast(d.ok ? m.name + ' deleted' : d.error); tick(); }})));
   }));
@@ -1588,13 +1588,26 @@ function contextPicker(m) {
   s.value = m.context_choice || 0;
   return h('label', {className: 'ctxpick'}, 'Context', s);
 }
+// Full-size models can also run in vLLM, which answers several chats at once.
+const usesVllm = m => !!m.vllm && !stats.vllm_problem && (m.engine_choice === 'vllm' || m.engine_choice === 'auto' && m.vllm === 'checked');
+function enginePicker(m) {
+  if (!m.vllm) return null;
+  const s = h('select', {onchange: async () => {
+    const d = await post('/admin/memory', {name: m.name, engine: s.value});
+    toast(!d.ok ? d.error : m.loaded || stats.loading?.name === m.name ? 'Saved. Eject and load the model again to use it.' : 'Saved. Used when the model loads.'); modelsKey = ''; tick(); }},
+    h('option', {value: 'auto', textContent: m.vllm === 'checked' ? 'Automatic, vLLM for several chats' : "Automatic, Studio's own"}),
+    h('option', {value: 'studio', textContent: "Studio's own, one chat at a time"}),
+    h('option', {value: 'vllm', disabled: !!stats.vllm_problem, textContent: stats.vllm_problem ? 'vLLM, not installed' : m.vllm === 'checked' ? 'vLLM, loads slower' : 'vLLM, not tested with this model'}));
+  s.value = m.engine_choice || 'auto';
+  return h('label', {className: 'ctxpick', title: stats.vllm_problem || 'vLLM answers several chats at once. It takes longer to load.'}, 'Engine', s);
+}
 // More chats at once: more tokens per second in total, fewer for each, and they share the context.
 function chatsPicker(m) {
-  if (m.engine !== 'llama.cpp') return null;
+  if (m.engine !== 'llama.cpp' && !usesVllm(m)) return null;
   const s = h('select', {onchange: async () => {
     const d = await post('/admin/memory', {name: m.name, chats: s.value});
     toast(!d.ok ? d.error : m.loaded || stats.loading?.name === m.name ? 'Saved. Eject and load the model again to use it.' : 'Saved. Used when the model loads.'); tick(); }},
-    ...[1, 2, 4, 8].map(n => h('option', {value: n, textContent: n === 1 ? '1, fastest for a single chat' : `${n}, each gets 1/${n} of the context`})));
+    ...[1, 2, 4, 8].map(n => h('option', {value: n, textContent: n === 1 ? '1, fastest for a single chat' : m.engine === 'llama.cpp' ? `${n}, each gets 1/${n} of the context` : `${n}, in vLLM`})));
   s.value = m.chats_choice || 1;
   return h('label', {className: 'ctxpick', title: 'How many chats or programs the model answers at the same time. With more than one, draft models are not used.'}, 'Chats at once', s);
 }

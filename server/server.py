@@ -55,6 +55,7 @@ import gguf_engine
 import gguf_file
 import memory_plan
 import turns
+import vllm_engine
 import older_engine
 import pictures
 import max_card
@@ -113,7 +114,7 @@ def _pick_card() -> None:
 
 
 _pick_card()
-ENGINES = (gguf_engine.Engine, max_engine.MaxEngine, older_engine.OlderEngine)     # same interface
+ENGINES = (gguf_engine.Engine, max_engine.MaxEngine, older_engine.OlderEngine, vllm_engine.VllmEngine)     # same interface
 
 
 def _models_dir() -> Path:
@@ -292,6 +293,7 @@ def describe(path: Path) -> dict:
         "context": context,
         "layers": text.get("num_hidden_layers"),
         "engine": "max" if tuned else "pytorch",
+        "vllm": vllm_engine.support(path),
         "custom_code": bool(cfg.get("auto_map")),
         "can_toggle_thinking": "enable_thinking" in template,
     }
@@ -477,7 +479,7 @@ def get_model(name: str):
     def current():
         entry = _loaded.get(name)
         # A llama-server that died is started again rather than reused.
-        if isinstance(entry, (gguf_engine.Engine, older_engine.OlderEngine)) and not entry.alive():
+        if isinstance(entry, (gguf_engine.Engine, older_engine.OlderEngine, vllm_engine.VllmEngine)) and not entry.alive():
             return None
         return entry
 
@@ -528,6 +530,12 @@ def _load(name: str, path: str, chats: int | None = None, context: int | None = 
         if engine.system_bytes:
             log("model", f"{name}: {engine.system_bytes / 2 ** 30:.1f} GB in system memory, replies will be slower")
         return engine
+
+    memory = memory_plan.settings()
+    wanted = chats or memory["chats"].get(name, 1)
+    if vllm_engine.choose(memory["engine"].get(name, "auto"), wanted, Path(path)):
+        log("model", f"{name}: starting vLLM for {wanted} chat{'s' * (wanted > 1)} at once")
+        return vllm_engine.VllmEngine(Path(path), name, Path(__file__).parent / "vllm.log", wanted)
 
     if max_engine.supports(Path(path)):
         return max_engine.MaxEngine(Path(path))
@@ -1078,7 +1086,7 @@ def stats():
         allocated = reserved = 0
 
     engine = next((e for e in list(_loaded.values())
-                   if isinstance(e, gguf_engine.Engine)), None)
+                   if isinstance(e, (gguf_engine.Engine, vllm_engine.VllmEngine))), None)
     if engine:
         allocated, total = _engine_memory()
         reserved = allocated
@@ -1117,16 +1125,19 @@ def stats():
                 "speed": speedcheck.saved(p, gguf_engine.SYCL_BIN) if p.suffix == ".gguf" else None,
                 "context_choice": memory["context"].get(n),
                 "chats_choice": memory["chats"].get(n, 1),
+                "engine_choice": memory["engine"].get(n, "auto"),
                 "max_context": describe(p).get("context"),
                 # A loaded GGUF reports the context that actually fitted.
                 **({"context": e.context, "device": max_card.NAME, "system_bytes": e.system_bytes, "chats": e.chats,
                     "can_see": bool(e.vision)}
                    if isinstance(e := _loaded.get(n), gguf_engine.Engine) else {}),
+                **({"context": e.context, "chats": e.chats, "in_vllm": True} if isinstance(e, vllm_engine.VllmEngine) else {}),
             }
             for n, p in models.items()
         ],
         "ram": os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE"),
         "mglru": _mglru(),
+        "vllm_problem": vllm_engine.problem(),
         "system_gb": memory["system_gb"],
         "system_gb_max": memory_plan.largest_limit(),
         "disk_free": shutil.disk_usage(MODELS_DIR).free if MODELS_DIR.exists() else 0,
@@ -1487,7 +1498,7 @@ def set_defaults(temperature: float | None = None, top_p: float | None = None,
 
 @app.post("/admin/memory")
 def set_memory(system_gb: int | None = None, name: str | None = None, context: int | None = None,
-               chats: int | None = None):
+               chats: int | None = None, engine: str | None = None):
     """How much system memory models may use, one model's context (0 is automatic) and how many
     chats it answers at once.
     Used from the next load on."""
@@ -1495,7 +1506,11 @@ def set_memory(system_gb: int | None = None, name: str | None = None, context: i
         return {"ok": False, "error": f"unknown model {name!r}"}
     if chats is not None and (name is None or chats not in memory_plan.CHATS):
         return {"ok": False, "error": f"name a model and choose one of {memory_plan.CHATS} chats"}
-    return {"ok": True, **memory_plan.save(system_gb, name, context, chats)}
+    if engine is not None and (name is None or engine not in vllm_engine.MODES):
+        return {"ok": False, "error": f"name a model and choose one of {vllm_engine.MODES}"}
+    if engine == "vllm" and (why := vllm_engine.problem(fresh=True) if vllm_engine.support(discover()[name]) else "vLLM is not offered for this model."):
+        return {"ok": False, "error": why}
+    return {"ok": True, **memory_plan.save(system_gb, name, context, chats, engine)}
 
 
 @app.post("/admin/load")

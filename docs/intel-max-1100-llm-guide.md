@@ -1432,6 +1432,43 @@ replies, four times each in eight tries. PyTorch asks oneDNN for repeatable math
 `torch.backends.mkldnn.deterministic` is on, and it is off by default. With it on, both questions gave the same reply six
 times out of six over two runs, at the same speed (about 39 tokens/s).
 
+## vLLM for several chats at full size
+
+Studio's own engine for full-size models answers one chat at a time. vLLM (0.36.0, its authors' container for Intel cards) answers
+several together. Its kernels include code compiled for the Max, although its authors list only Arc Pro cards as tested.
+
+Qwen3-8B at full size (bf16) on the Max 1100, each engine alone on the card:
+
+| | Studio's engine | vLLM |
+|---|---|---|
+| 1 chat | 39.9 tokens/s | 38.8 |
+| 2 chats together | one at a time | 76.6 |
+| 4 chats together | one at a time | 151.0 |
+| 8 chats together | one at a time (39.6) | 294.7 |
+| Reading 1,024 tokens | 7,076 tokens/s | 10,155 |
+| Reading 4,096 tokens | 6,150 tokens/s | 10,638 |
+| First word of a short question | 48 ms | 41 ms |
+| Loading | 16 s | 93 s, of which 28 s compiling |
+
+Loaded through Studio, with 4 and then 8 chats, it took 102 and 87 s. Each included about 23 s of compiling, because vLLM keeps
+compiled code for one number of chats and one context length. Each of 4 chats got 40,960 tokens of context, and each of 8 chats 23,296 (now
+rounded down to 22,528). All chats answered with their own code word, and the card's memory was free again after ejecting.
+
+So for one chat there is nothing to gain and the load takes longer. For several chats vLLM is about 7 times as fast.
+
+**Replies are not identical.** At temperature 0 the two engines' replies first differed after 28 to 200 tokens. In vLLM, 4 of 8 replies were
+the same with eight chats together as alone. Different batch sizes round differently in 16-bit maths, so this is expected, but
+it means a reply cannot be repeated exactly while other chats run.
+
+How Studio runs it (`server/vllm_engine.py`):
+
+- In a Podman container, because it needs newer Intel libraries than the rest. The kernel driver stays the computer's own.
+- Without a network. Studio talks to it through a socket file that only its own account can open. It sees the Max, the model's folder (read only)
+  and a folder for compiled code.
+- With a cache of a fixed size. vLLM's own way is to fill a share of the card, and a full card can hang the driver.
+- Automatically only for models whose replies we compared. vLLM's kernel tests skip the linear attention of Qwen4 on this
+  card, so Qwen4 needs a careful check first.
+
 ## The automatic speed check
 
 The first time a GGUF model is loaded, the server checks it in the background and saves the result. It runs again when the model

@@ -58,6 +58,9 @@ driver step has not been done on a new machine.
   Qwen4 and Inkling 2 Mini. The OpenCode coding assistant works with Qwen4. Ouro has no tool support, but does structured answers. Studio passes tool calls to your program and never
   runs them itself. Coding assistants need long contexts, which you can set for each model under Models
 - Up to 8 chats or programs answered at once by a compressed model
+- vLLM as an optional second engine, so full-size models can also answer up to 8 chats at once. Studio uses it by itself for Qwen3-8B when you
+  choose several chats, and you can pick the engine for each model. Ouro and a few other kinds can be tried in it but are not tested. It runs in a container without internet and needs about 17 GB of disk
+  space. Tools and swarms do not work with it yet
 - A Swarm page: a planner splits a job, up to 8 workers do the parts, and a checker writes the final answer. The workers go side by side,
   one at a time, or building on each other's results. Runs are saved, so you can compare them or run a plan again. You can build teams with your own roles. Each role can use its own model if they fit on the card together, tested
   on the Max with Qwen4 and Qwen3-8B. The workers can read the files in one folder that you choose, and create or change text files there

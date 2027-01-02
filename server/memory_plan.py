@@ -52,19 +52,20 @@ def largest_limit() -> int:
 
 def settings() -> dict:
     """{"system_gb": how much a model may put in system memory, "context": {model name: tokens},
-    "chats": {model name: chats answered at once}}"""
+    "chats": {model name: chats answered at once}, "engine": {model name: "studio" or "vllm"}}"""
     try:
         s = json.loads(SETTINGS.read_text())
         return {"system_gb": max(0, min(largest_limit(), int(s.get("system_gb", 0)))),
                 "context": {k: int(v) for k, v in s.get("context", {}).items()},
-                "chats": {k: int(v) for k, v in s.get("chats", {}).items() if int(v) in CHATS}}
+                "chats": {k: int(v) for k, v in s.get("chats", {}).items() if int(v) in CHATS},
+                "engine": {k: v for k, v in s.get("engine", {}).items() if v in ("studio", "vllm")}}
     except (OSError, ValueError, AttributeError, TypeError):
-        return {"system_gb": 0, "context": {}, "chats": {}}
+        return {"system_gb": 0, "context": {}, "chats": {}, "engine": {}}
 
 
 def save(system_gb: int | None = None, model: str | None = None, context: int | None = None,
-         chats: int | None = None) -> dict:
-    """Change what is given and keep the rest. A context of 0 is automatic."""
+         chats: int | None = None, engine: str | None = None) -> dict:
+    """Change what is given and keep the rest. A context of 0 and the engine "auto" are automatic."""
     s = settings()
     if system_gb is not None:
         s["system_gb"] = max(0, min(largest_limit(), system_gb))
@@ -76,6 +77,10 @@ def save(system_gb: int | None = None, model: str | None = None, context: int | 
         s["chats"].pop(model, None)
         if chats in CHATS and chats > 1:
             s["chats"][model] = chats
+    if model and engine is not None:
+        s["engine"].pop(model, None)
+        if engine in ("studio", "vllm"):
+            s["engine"][model] = engine
     tmp = SETTINGS.with_suffix(".tmp")
     tmp.write_text(json.dumps(s, indent=1))
     os.replace(tmp, SETTINGS)

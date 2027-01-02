@@ -98,7 +98,7 @@ assert longer(small, context=600_000, system_gb=30)[0] is None, "not with system
 
 mp.SETTINGS = Path("/tmp") / "memory-settings-test.json"
 mp.SETTINGS.unlink(missing_ok=True)
-assert mp.settings() == {"system_gb": 0, "context": {}, "chats": {}}
+assert mp.settings() == {"system_gb": 0, "context": {}, "chats": {}, "engine": {}}
 mp.save(system_gb=10 ** 6)
 assert mp.settings()["system_gb"] == mp.largest_limit()
 mp.save(model="a", context=50_000), mp.save(model="b", context=60_000), mp.save(model="a", context=0)

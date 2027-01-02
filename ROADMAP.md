@@ -39,8 +39,9 @@ The aim stays the same: run models as their authors designed them, as fast as a 
 - [x] A card test on the Card page that runs Intel's diagnostics (`xpu-smi diag`) one by one and says what the results mean. Tested
       on the Max
 - [ ] Make that small model faster on the card. Starting its many small steps takes longer than the maths in them
-- [ ] Try vLLM as an optional second engine, for full-size models and many chats at once. Studio would pick the engine for each model, only
-      where we have checked it on the Max, and you could choose yourself
+- [ ] vLLM as an optional second engine, for full-size models and several chats at once. Built, with Qwen3-8B chosen automatically. Still to
+      do: Ouro and Qwen4, and swarms with full-size models
+- [ ] Try OpenVINO's 8-bit models. Version 2026.2.1 is the last one that finds the Max, and Intel says it never supported the card officially
 - [ ] Using several Max cards together. Now models run on the first one
 
 ## Speed
