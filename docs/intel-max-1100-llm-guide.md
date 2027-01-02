@@ -1539,8 +1539,36 @@ standard error 0.0008), so it stays on there.
 - **Keeping results repeatable costs 3 to 4%** of the reading speed (`GGML_SYCL_DNN_DETERMINISTIC`). We leave it on.
 - **The separate test promised more** than the engine gave. The card lowers its clock under the heavier load, see
   [the peak-power limit](#short-slowdowns-at-the-peak-power-limit).
-- `GGML_SYCL_Q8_0_DNN_MIN_COLS` sets the smallest group, and 0 turns it off. It covers ordinary Q8_0 matrices, not expert layers or other
-  formats. A file named Q4_K_M can contain such matrices too, as with Qwen4. Qwen3-8B Q4_K_M has none.
+- `GGML_SYCL_Q8_0_DNN_MIN_COLS` sets the smallest group, and 0 turns it off. It covers ordinary Q8_0 matrices, not expert layers.
+  A file named Q4_K_M can contain such matrices too, as with Qwen4. Qwen3-8B Q4_K_M has none. Q4_K and Q6_K follow below.
+
+### The same for 4-bit and 6-bit weights
+
+Q4_K and Q6_K matrices use the same multiply from 256 tokens on. oneDNN cannot read their layout, so they are rewritten into temporary memory before
+every multiply: Q4_K stays in 4 bits with its halves of bytes in another order, and Q6_K becomes 8-bit. Q4_K also has an offset for every 32 weights.
+Those go through a second, 32 times smaller multiply with the sums of the inputs. Same load, kernels switched back and forth:
+
+| Tokens read | Qwen3-8B Q4_K_M before | after |
+|---|---|---|
+| 4,096 | 3,109 tok/s | 4,453 tok/s |
+| 1,024 | 3,226 tok/s | 4,815 tok/s |
+| 777 | 3,145 tok/s | 4,623 tok/s |
+| 512 | 3,074 tok/s | 4,024 tok/s |
+| 300 | 2,573 tok/s | 2,945 tok/s |
+| 256 | 2,750 tok/s | 2,752 tok/s |
+| fewer | no change | |
+
+Results repeat exactly, and the loss over 11,520 tokens of real text did not measurably change (1.7805 and 1.7794, standard error 0.0010). Used for
+fewer than about 200 tokens it would be slower, down to half the speed at 32.
+
+- **Three ways to rewrite Q4_K.** In a separate test at 1,024 tokens, rearranging in 4 bits was 1.9 to 2.2 times as fast as before, unpacking to 8 bits
+  1.9 to 2.1 times, and unpacking to 16 bits 1.0 to 1.5 times, because that writes four times as much memory.
+- The copy takes up to 50 MB for Qwen3-8B's layers. Matrices of more than 134 million weights, such as its output matrix, keep the old kernel.
+- `GGML_SYCL_QK_DNN_MIN_COLS` sets the smallest group, and 0 turns it off.
+
+**One scale per row is not worth a format of its own.** OpenVINO's int8 files have one scale for a whole row of weights, ours one for every 32. With the
+same multiply and 16-bit inputs, one per row was 0.93 to 1.09 times as fast at 1,024 tokens, 1.1 to 1.5 times at 300 and 1.1 to 1.3 times at 128. Rounding Qwen3-8B's
+8-bit weights to one scale per row would also move them by about 1%. We have not managed to test it with 8-bit inputs.
 
 ## The automatic speed check
 
