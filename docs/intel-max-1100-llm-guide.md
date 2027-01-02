@@ -1597,6 +1597,38 @@ with standard errors of 0.00011, 0.00030 and 0.00013.
 - A test that fails now and then: `MUL_MAT_FUSION(wtype=q4_0,...)` in `test-backend-ops` draws new random numbers each time and has a limit just above its
   usual error. It missed it in 5 of 40 runs with the engine before this change and in 1 of 40 after it. It does not use this step.
 
+### Cheaper copies around the attention
+
+For 32 or more tokens, attention runs in oneDNN's fused kernel, which wants the queries as 16-bit numbers in another order and returns its result that way.
+The two copies for that worked out the position of every single number with several 64-bit divisions. In a new chat they took 40 to 55% of the
+attention step. They now give each row a work-group of its own and divide only the row number, in 32 bits. Per layer, with Qwen3-8B's sizes:
+
+| Tokens read | Tokens before | Attention step before | after |
+|---|---|---|---|
+| 300 | 0 | 0.143 ms | 0.093 ms |
+| 512 | 0 | 0.214 ms | 0.131 ms |
+| 1,024 | 0 | 0.559 ms | 0.369 ms |
+| 1,024 | 3,072 | 1.355 ms | 1.181 ms |
+| 1,024 | 7,168 | 2.399 ms | 2.313 ms |
+
+In the engine, same load, switched back and forth:
+
+| Tokens read | Qwen3-8B Q8_0 before | after | Ouro 2.6B Q8_0 before | after |
+|---|---|---|---|---|
+| 4,096 | 5,905 tok/s | 6,226 tok/s | 1,717 tok/s | 1,781 tok/s |
+| 1,024 | 6,498 tok/s | 6,865 tok/s | | |
+| 512 | | | 1,905 tok/s | 2,013 tok/s |
+| 300 | 3,839 tok/s | 3,934 tok/s | 1,608 tok/s | 1,654 tok/s |
+
+The copies only move numbers, and the loss over 11,520 tokens of text came out the same. `GGML_SYCL_FA_ROW_COPY=0` goes back.
+
+What did not help, in the same separate test:
+
+- **Leaving out the cells that the mask hides.** Reading in groups of 512 tokens, each against only the cells it can see, was 6% faster for 1,024 tokens
+  in a new chat and 7% slower in both longer chats. Groups of 256 were slower everywhere.
+- **Attention from separate steps** (multiply, softmax, multiply, all with oneDNN's matrix-unit multiplies) was slower than the fused kernel everywhere, and took more
+  than twice as long with 4,096 or more cells.
+
 ## The automatic speed check
 
 The first time a GGUF model is loaded, the server checks it in the background and saves the result. It runs again when the model
