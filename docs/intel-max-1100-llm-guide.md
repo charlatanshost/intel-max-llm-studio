@@ -1469,6 +1469,45 @@ How Studio runs it (`server/vllm_engine.py`):
 - Automatically only for models whose replies we compared. vLLM's kernel tests skip the linear attention of Qwen4 on this
   card, so Qwen4 needs a careful check first.
 
+## OpenVINO's 8-bit models
+
+OpenVINO 2026.2.1 is the last version that finds the Max. From 2026.3.1 on it does not, and Intel has said that the card
+[was never officially supported](https://github.com/openvinotoolkit/openvino/issues/38274). We compared its own int8 Qwen3-8B
+with our Q8_0 file, with the same prompts, each alone on the card and ours without its draft model. Both store weights in 8 bits. Q8_0 has one scale for every 32 weights.
+
+| Qwen3-8B in 8 bits, Max 1100 | Our llama.cpp | OpenVINO 2026.2.1 |
+|---|---|---|
+| 1 chat | **59.4 tokens/s** | 41.2 |
+| 4 chats together, with reading | **176** | 140 |
+| 8 chats together, with reading | 237 | **277** |
+| Reading 1,024 tokens | 3,889 tokens/s | **8,657 to 9,485** |
+| Reading 4,096 tokens | 3,742 tokens/s | **6,405 to 8,062** |
+
+The ranges are OpenVINO's two ways of running attention. The first words of the three replies we compared were the same in both engines, and both found a word hidden in a
+3,200-token prompt.
+
+So OpenVINO is no replacement, but it shows that our engine reads prompts at less than half the speed the card allows. vLLM reads the full-size
+model at about 10,000 tokens/s too.
+
+Timing every step while reading 1,024 tokens shows where the difference is (ours on one line, OpenVINO's on the other, all in ms):
+
+| | Large multiplies | Attention | Everything else | Sum of the steps |
+|---|---|---|---|---|
+| Our llama.cpp | 219 | 20 | 21 | 260 |
+| OpenVINO | 74 | 17 | 29 | 120 |
+
+One feed-forward multiply takes ours 1.5 ms and OpenVINO 0.5 ms. That is about 68 and 216 trillion operations per second, of a calculated peak of about 356.
+
+The likely reason is the arithmetic around the matrix units. Q8_0 has a scale for every 32 weights, and the inputs are rounded with a scale for
+every 32 values too. So after each matrix instruction, which takes about 8 cycles for 8 tokens, our kernel converts the sums to floating point and multiplies them twice,
+about 24 cycles of ordinary work. The matrix units then wait two thirds of the time. We worked this out from the code and the speeds, and have not tested a faster way yet.
+
+Starting a different chat takes another 20 to 70 ms before reading begins, because llama.cpp first saves the previous chat to system memory. Continuing the
+same chat does not have this wait.
+
+For finding passages by meaning, OpenVINO read 179 passages of 150 words per second with Qwen3-Embedding-0.6B (int8), against 99 for EmbeddingGemma 2 in
+our engine. The models differ, and OpenVINO's is the larger one. Those shorter passages are also why 99 is more than the 71 given above.
+
 ## The automatic speed check
 
 The first time a GGUF model is loaded, the server checks it in the background and saves the result. It runs again when the model

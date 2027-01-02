@@ -41,7 +41,8 @@ The aim stays the same: run models as their authors designed them, as fast as a 
 - [ ] Make that small model faster on the card. Starting its many small steps takes longer than the maths in them
 - [ ] vLLM as an optional second engine, for full-size models and several chats at once. Built, with Qwen3-8B chosen automatically. Still to
       do: Ouro and Qwen4, and swarms with full-size models
-- [ ] Try OpenVINO's 8-bit models. Version 2026.2.1 is the last one that finds the Max, and Intel says it never supported the card officially
+- [x] Compare with OpenVINO's 8-bit models. It is slower for one chat, but reads prompts more than twice as fast
+- [ ] Read prompts faster. OpenVINO and vLLM read Qwen3-8B at 8,000 to 10,000 tokens/s on the Max, our engine at about 3,900
 - [ ] Using several Max cards together. Now models run on the first one
 
 ## Speed
