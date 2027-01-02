@@ -1570,6 +1570,33 @@ fewer than about 200 tokens it would be slower, down to half the speed at 32.
 same multiply and 16-bit inputs, one per row was 0.93 to 1.09 times as fast at 1,024 tokens, 1.1 to 1.5 times at 300 and 1.1 to 1.3 times at 128. Rounding Qwen3-8B's
 8-bit weights to one scale per row would also move them by about 1%. We have not managed to test it with 8-bit inputs.
 
+### The activation inside the multiplies
+
+A feed-forward block is three multiplies: gate and up, then the gate's activation times up, then down. From 256 tokens on, all of it is now one combined
+step. oneDNN applies the activation to each gate result, and the multiplication by it to each up result, before storing them. What passes between the
+multiplies stays in bf16 instead of 32 bits. Same load, switched back and forth:
+
+| Tokens read | Qwen3-8B Q8_0 before | after | Qwen3-8B Q4_K_M before | after | Ouro 2.6B Q8_0 before | after |
+|---|---|---|---|---|---|---|
+| 4,096 | 5,328 tok/s | 5,844 tok/s | 4,396 tok/s | 4,602 tok/s | 1,614 tok/s | 1,730 tok/s |
+| 1,024 | 5,791 tok/s | 6,445 tok/s | 4,776 tok/s | 4,922 tok/s | | |
+| 777 | 5,538 tok/s | 6,086 tok/s | 4,585 tok/s | 4,686 tok/s | 1,668 tok/s | 1,791 tok/s |
+| 512 | 5,135 tok/s | 5,539 tok/s | 4,039 tok/s | 4,218 tok/s | 1,783 tok/s | 1,935 tok/s |
+| 256 | 3,469 tok/s | 3,636 tok/s | 2,744 tok/s | 2,832 tok/s | 1,580 tok/s | 1,636 tok/s |
+| fewer | no change | | no change | | no change | |
+
+Results repeat exactly. Over 11,520 tokens of real text the loss did not measurably change: by -0.00003, +0.00016 and -0.00001 for the three files,
+with standard errors of 0.00011, 0.00030 and 0.00013.
+
+- It needs a SwiGLU feed-forward whose three matrices all use the multiplies above (Q8_0, Q4_K or Q6_K, also mixed). Anything else runs step by step.
+- The offsets of Q4_K are multiplied first and added in 32 bits inside the large multiply, because the activation needs the complete sum. That
+  extra multiply is why 4-bit gains less.
+- **Building the addition after the block in as well gained nothing** in a separate test: 11.5% less time than step by step at 1,024 tokens, against
+  14.3% without it. Only storing 16-bit results, with the activation as its own step, saved 7.3%.
+- `GGML_SYCL_GLU_DNN_MIN_COLS` sets the smallest group, and 0 turns it off.
+- A test that fails now and then: `MUL_MAT_FUSION(wtype=q4_0,...)` in `test-backend-ops` draws new random numbers each time and has a limit just above its
+  usual error. It missed it in 5 of 40 runs with the engine before this change and in 1 of 40 after it. It does not use this step.
+
 ## The automatic speed check
 
 The first time a GGUF model is loaded, the server checks it in the background and saves the result. It runs again when the model
