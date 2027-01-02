@@ -1498,15 +1498,49 @@ Timing every step while reading 1,024 tokens shows where the difference is (ours
 
 One feed-forward multiply takes ours 1.5 ms and OpenVINO 0.5 ms. That is about 68 and 216 trillion operations per second, of a calculated peak of about 356.
 
-The likely reason is the arithmetic around the matrix units. Q8_0 has a scale for every 32 weights, and the inputs are rounded with a scale for
-every 32 values too. So after each matrix instruction, which takes about 8 cycles for 8 tokens, our kernel converts the sums to floating point and multiplies them twice,
-about 24 cycles of ordinary work. The matrix units then wait two thirds of the time. We worked this out from the code and the speeds, and have not tested a faster way yet.
+We first blamed the arithmetic around the matrix units: our kernel rounds the inputs with a scale for every 32 values, and converts and scales the sums
+after every matrix instruction. Kernels of our own with less of that work were only 1.1 to 1.3 times as fast, so it is a small part of the answer.
+oneDNN's multiply was 2.7 to 3.2 times as fast at 1,024 tokens on the same weights. It is now in the engine, see the next section.
 
 Starting a different chat takes another 20 to 70 ms before reading begins, because llama.cpp first saves the previous chat to system memory. Continuing the
 same chat does not have this wait.
 
 For finding passages by meaning, OpenVINO read 179 passages of 150 words per second with Qwen3-Embedding-0.6B (int8), against 99 for EmbeddingGemma 2 in
 our engine. The models differ, and OpenVINO's is the larger one. Those shorter passages are also why 99 is more than the 71 given above.
+
+### A faster multiply for reading with 8-bit weights
+
+Groups of 224 or more tokens now go through oneDNN. The weights stay in 8 bits, and the inputs become 16-bit floating point (bf16) instead of 8-bit whole
+numbers. That is both faster and closer to the exact result: an error of 0.4% per multiply instead of 1%. Smaller groups and single-token replies
+use the same kernels as before. Same load, kernels switched back and forth:
+
+| Tokens read | Qwen3-8B Q8_0 before | after | Ouro 2.6B Q8_0 before | after |
+|---|---|---|---|---|
+| 4,096 | 3,686 tok/s | 5,381 tok/s | 1,477 tok/s | 1,620 tok/s |
+| 1,024 | 3,870 tok/s | 5,824 tok/s | | |
+| 777 | 3,700 tok/s | 5,621 tok/s | 1,455 tok/s | 1,675 tok/s |
+| 512 | 3,659 tok/s | 5,081 tok/s | 1,590 tok/s | 1,786 tok/s |
+| 300 | 2,977 tok/s | 3,693 tok/s | 1,254 tok/s | 1,558 tok/s |
+| 224 | 2,861 tok/s | 3,464 tok/s | 1,166 tok/s | 1,365 tok/s |
+| 223 and fewer | no change | | no change | |
+
+Results still repeat exactly. Over 5,760 tokens of real text, Qwen3-8B predicted very slightly better (a loss of 1.5141 instead of 1.5159) and Ouro
+the same within the error of the test (1.8241 and 1.8233). Both versions put the same token first in nearly 99% of places.
+
+**Qwen4 does not use it.** Its Q4_K_M file has 413 Q8_0 matrices. With the faster multiply it read 7% faster (3,807 instead of 3,564 tok/s at 2,048
+tokens), but over 11,520 tokens of text its loss was 1.4503 instead of 1.4442, a difference of 0.0061 with a standard error of 0.0035. It also
+repeated 30 of 40 code words instead of 32. Both can be chance, but the gain is too small to risk it, so Studio turns the multiply off for Qwen4.
+Inkling read 4 to 6% faster (2,316 instead of 2,188 tok/s at 1,024 tokens) with no measurable change in its loss (1.2555 and 1.2547,
+standard error 0.0008), so it stays on there.
+
+- **oneDNN reads the scales in its own order.** For 8-bit weights with one scale per 32 values it takes them as `[blocks][rows]`, whatever format tag
+  they are given, and returns wrong numbers without an error if they are `[rows][blocks]`. Ours are turned round before each multiply, in 8 to 20 us for
+  most matrices.
+- **Keeping results repeatable costs 3 to 4%** of the reading speed (`GGML_SYCL_DNN_DETERMINISTIC`). We leave it on.
+- **The separate test promised more** than the engine gave. The card lowers its clock under the heavier load, see
+  [the peak-power limit](#short-slowdowns-at-the-peak-power-limit).
+- `GGML_SYCL_Q8_0_DNN_MIN_COLS` sets the smallest group, and 0 turns it off. It covers ordinary Q8_0 matrices, not expert layers or other
+  formats. A file named Q4_K_M can contain such matrices too, as with Qwen4. Qwen3-8B Q4_K_M has none.
 
 ## The automatic speed check
 
@@ -1665,10 +1699,14 @@ When a model starts working, the card can report `prochot`, sometimes with `pl4`
 
 The likely reason is the limit on short power peaks. Intel's datasheet (document 817799) gives the Max 1100 a TDP of 300 W and
 a programmable peak of 1.2 to 2.0 times that, 1.52 by default. On the test card the driver's `curr1_crit` reads 37.8 A, which
-is about 453 W if the supply is 12 V, or 1.51 times the TDP. The slowdowns cost almost no speed, and the replies averaged about
+is about 453 W if the supply is 12 V, or 1.51 times the TDP. During replies the slowdowns cost almost no speed, and the replies averaged about
 240 W or less, so we left the limit alone. Raising it does not raise the 300 W sustained limit, and it allows spikes of up to
 600 W that the power supply must handle. PROCHOT can also come from outside the GPU chip, and the log cannot tell which.
 We have found no link between these slowdowns and the freezes above.
+
+Reading long prompts is different. With [the faster 8-bit multiply](#a-faster-multiply-for-reading-with-8-bit-weights), Qwen3-8B made the card slow down
+up to 20 times in 5 seconds, to as low as 1,150 MHz, at an average of 235 to 273 W. Steps that had not been changed took about 30% longer, which is
+what the lower clock predicts. So for this work the limit does cost speed. We still left it alone, because of the spikes described above.
 
 ## Why new models start slow on Intel
 

@@ -31,7 +31,7 @@ import pictures
 ROOT = Path(__file__).resolve().parent.parent
 GGUF_DIR = Path(os.environ.get("GGUF_DIR", ROOT / "gguf"))
 # llama.cpp with server/ouro-llama.cpp.patch, made by setup.sh. setup.sh reads the folder's name from this line.
-SYCL_BIN = ROOT / "llama.cpp/build-wide/bin/llama-server"
+SYCL_BIN = ROOT / "llama.cpp/build-onem/bin/llama-server"
 SETVARS = "/opt/intel/oneapi/setvars.sh"
 # Ouro caches every loop separately, about 1.6 MB per token of context, so its
 # full 65536 would need over 100 GB. This cap takes about 26 GB.
@@ -42,6 +42,9 @@ CONTEXT_CAP = {"ouro": 16384}
 # The fast expert multiply takes 64 tokens per expert on average: Inkling's 128 experts end at 1,024.
 # Qwen3 has no experts and gains about 5%, all of it at 1,024.
 READ_STEP = {"qwen4exp": (2048, 1024), "inkling2_loop": (1024,), "qwen3": (1024,)}
+# Engine settings for one kind of model. Qwen4's file has many 8-bit matrices, but the faster multiply for them gains it
+# only 7% when reading, and it predicted real text slightly worse, by an amount too close to chance to be sure.
+ENGINE_SETTINGS = {"qwen4exp": {"GGML_SYCL_Q8_0_DNN_MIN_COLS": "0"}}
 
 
 # Draft models: gguf/draft/<model name>.<type>.gguf is used with every model file whose
@@ -210,6 +213,8 @@ class Engine:
                 "-np", str(self.chats), "--reasoning-format", "none",
                 "--fit-target", str(memory_plan.CARD_RESERVE)]
         env = dict(os.environ)
+        for name, value in ENGINE_SETTINGS.get(self.arch, {}).items():
+            env.setdefault(name, value)
         env["ZES_ENABLE_SYSMAN"] = "1"          # lets it read free GPU memory
         env.setdefault("ONEAPI_DEVICE_SELECTOR", "level_zero:gpu")   # server.py names one of several
         # Several chats fill the passes by themselves, and draft models are only tested with one.

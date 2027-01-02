@@ -42,7 +42,9 @@ The aim stays the same: run models as their authors designed them, as fast as a 
 - [ ] vLLM as an optional second engine, for full-size models and several chats at once. Built, with Qwen3-8B chosen automatically. Still to
       do: Ouro and Qwen4, and swarms with full-size models
 - [x] Compare with OpenVINO's 8-bit models. It is slower for one chat, but reads prompts more than twice as fast
-- [ ] Read prompts faster. OpenVINO and vLLM read Qwen3-8B at 8,000 to 10,000 tokens/s on the Max, our engine at about 3,900
+- [x] Read prompts faster with 8-bit models. Qwen3-8B went from about 3,900 to 5,800 tokens/s, Ouro from about 1,590 to 1,790
+- [ ] Close the rest of the gap. OpenVINO and vLLM read Qwen3-8B at 8,000 to 10,000 tokens/s on the Max
+- [ ] A faster multiply for 4-bit models. Check Qwen4's text prediction closely, its result with the 8-bit one was not clear
 - [ ] Using several Max cards together. Now models run on the first one
 
 ## Speed

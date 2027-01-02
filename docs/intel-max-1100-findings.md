@@ -123,6 +123,20 @@ registers together, or use 128 for short kernels. In long kernels the cost hardl
 256 can be faster: with a tiny kernel after each, a 2,048 x 256 multiply of four tokens took 13.1 us with 256 and 7.0 us with 128, but a feed-forward of 2 x 50
 million 4-bit weights and five tokens took 95.7 us with 256 and 107.1 us with 128.
 
+## Starting an ESIMD kernel can cost more than it saves
+
+Turning a table of 16-bit numbers round (rows to columns), one value at a time in plain SYCL against tiles of 16 x 32 in ESIMD, each launched repeatedly:
+
+| Table | Plain SYCL | ESIMD tiles |
+|---|---|---|
+| 0.06 MB | **4 us** | 14 us |
+| 0.26 MB | **8 us** | 14 us |
+| 0.72 MB | 10 to 14 us | 15 us |
+| 1.05 MB | 18 us | 16 us |
+| 3.15 MB | 43 to 50 us | **20 us** |
+
+Even the smallest table took the ESIMD kernel about 12 us. We do not know why. We use it from about 1 MB.
+
 ## 64-bit division is very slow
 
 The card has no hardware for 64-bit integer division. It is easy to cause by accident in SYCL, because `get_group()` and `get_global_id()` return 64-bit
@@ -165,7 +179,11 @@ So put other work between the kernels you compare, and use separate tests to fin
 ## Behavior to know about
 
 - **Short slowdowns.** When work starts, the card can report `prochot` and drop from 1,550 to about 1,400 MHz for 0.1 to 0.3 seconds, even below 50 C.
-  The likely reason is the limit on short power peaks. It cost almost no speed.
+  The likely reason is the limit on short power peaks. While writing replies it cost almost no speed.
+- **Dense matrix work lowers the clock.** With large 8-bit by 16-bit matrix multiplies one after another, the card slowed down up to 20 times in
+  5 seconds, to between 1,150 and 1,300 MHz, and gave `prochot` and sometimes `pl4` (the limit on short power peaks) as the reason. The average was
+  235 to 273 W, below the 300 W limit. Everything else running between those multiplies took about 30% longer too. So a kernel can look slower
+  only because of what ran before it, and a faster multiply gains less in a program than in a short test.
 - **Asking for too much memory can hang the driver** for minutes instead of failing. Keep some free. We leave 4 GB.
 - **Shared local memory is rounded up.** A kernel that reserves too little can still work at most sizes and give wrong results at a few. One of ours failed
   only for rows of 481-496 and 961-1,008 values, so test many sizes.
